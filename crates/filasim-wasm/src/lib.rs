@@ -2959,6 +2959,9 @@ impl Model {
         let mut summary_v = serde_json::json!({
             "iterations": oc.total_iters,
             "converged": oc.design_converged,
+            "verifyIters": oc.verify_iters,
+            "uniformIters": oc.uniform_iters,
+            "solidIters": oc.solid_iters,
             "bins": oc.centers.iter().zip(&bin_counts).map(|(&d, &n)| serde_json::json!({
                 "density": d, "cells": n,
             })).collect::<Vec<_>>(),

@@ -40,6 +40,8 @@ for (const [t, l] of phases) console.log("t=" + t + "s", l);
 console.log("optimize wall time s:", ((Date.now() - t0) / 1000).toFixed(1), "| last progress:", lastIter.replace(/\s+/g, " ").slice(0, 80));
 await page.waitForTimeout(2000);
 console.log((await page.locator(".panel").first().innerText()).replace(/\s+/g, " ").slice(0, 600));
+const bodyTxt = await page.locator("body").innerText().catch(() => "");
+console.log((bodyTxt.match(/re-solve MGCG it:[^\n]*/) ?? ["(log line not visible)"])[0]);
 await page.screenshot({ path: `${out}/result.png` });
 console.log(logs.filter((l) => /engine:|error|panic/i.test(l)).slice(0, 6).join("\n"));
 await browser.close();

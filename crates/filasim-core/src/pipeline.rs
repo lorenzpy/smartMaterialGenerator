@@ -217,6 +217,10 @@ pub struct OptOutcome {
     /// Real convergence of the binned verification solve (not assumed).
     pub verify_converged: bool,
     pub verify_residual: f64,
+    /// MGCG iterations of the verification / uniform / solid solves (diagnostics).
+    pub verify_iters: usize,
+    pub uniform_iters: usize,
+    pub solid_iters: usize,
     pub c_binned: f64,
     pub c_uniform: f64,
     /// §26 frequency goal (all 0.0 when the goal is off): fundamental frequency
@@ -797,7 +801,7 @@ pub fn run_optimization(
     // the equal-mass uniform and fully-solid baselines are surfaced as
     // selectable results in the Results view, and the optimizer already pays
     // for the solves. Their eps (for stress recovery) is rebuilt from x.
-    let (c_uniform, max_disp_uniform, u_uniform) = evaluate_cached(
+    let (c_uniform, max_disp_uniform, u_uniform, st_uniform) = evaluate_cached_stats(
         slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
         &result.skin_frac, &x_uniform, eval_exp, eval_coeff, loads,
     )?;
@@ -831,7 +835,7 @@ pub fn run_optimization(
 
     status(PipelinePhase::SolidSolve);
     let x_solid = vec![1.0; x_binned.len()];
-    let (c_solid, max_disp_solid, u_solid) = evaluate_cached(
+    let (c_solid, max_disp_solid, u_solid, st_solid) = evaluate_cached_stats(
         slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
         &result.skin_frac, &x_solid, eval_exp, eval_coeff, loads,
     )?;
@@ -895,6 +899,9 @@ pub fn run_optimization(
         effective_budget: result.effective_budget,
         verify_converged: verify_stats.converged,
         verify_residual: verify_stats.rel_residual,
+        verify_iters: verify_stats.iterations,
+        uniform_iters: st_uniform.iterations,
+        solid_iters: st_solid.iterations,
         c_binned,
         c_uniform,
         f1_design: result.f1_hz,

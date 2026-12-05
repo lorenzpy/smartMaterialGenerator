@@ -1402,6 +1402,10 @@ export interface OptIterSample {
   it: number;
   compliance: number;
   massFrac: number;
+  /** MGCG iterations of the verify / uniform / solid re-solves (diagnostics). */
+  verifyIters?: number;
+  uniformIters?: number;
+  solidIters?: number;
   meanInfill: number;
   change: number;
   meanChange: number;
@@ -7546,7 +7550,8 @@ export const useStore = create<AppState>((set, get) => ({
           (out.summary.solid
             ? `retained volume ${(out.summary.meanInfill * 100).toFixed(1)}%`
             : `levels ${out.summary.bins.map((b) => `${Math.round(b.density * 100)}%`).join("/")} · mean infill ${(out.summary.meanInfill * 100).toFixed(1)}%`) +
-          ` · mass ${out.summary.massGrams.toFixed(1)} g (${Math.round(out.summary.massFrac * 100)}% of solid)`
+          ` · mass ${out.summary.massGrams.toFixed(1)} g (${Math.round(out.summary.massFrac * 100)}% of solid)` +
+          ` · re-solve MGCG it: verify ${out.summary.verifyIters ?? "?"} / uniform ${out.summary.uniformIters ?? "?"} / solid ${out.summary.solidIters ?? "?"}`
       );
       appendLog(
         set,
