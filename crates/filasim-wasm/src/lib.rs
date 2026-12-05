@@ -1510,6 +1510,17 @@ impl Model {
     /// [`analysis_h`] for an explicit cell target / fixed size (the
     /// multi-material run uses its own coarse grid without touching the
     /// model's analysis grid).
+    /// Cell size for a multi-material run: hits `target_cells` solid cells.
+    /// Unlike the analysis grid it is NOT snapped to the wall thickness (that
+    /// snap forced ~0.9 mm cells and ignored the target).
+    fn mm_h_for(&self, target_cells: f64) -> Result<f64, JsValue> {
+        let (lo, hi) = self.mesh.bounds().ok_or_else(|| err("empty mesh"))?;
+        let bbox_vol = (hi[0] - lo[0]).max(1e-6) * (hi[1] - lo[1]).max(1e-6) * (hi[2] - lo[2]).max(1e-6);
+        let part_vol = self.mesh.volume().abs();
+        let fill_vol = if part_vol.is_finite() && part_vol > 1e-9 { part_vol.clamp(bbox_vol * 0.02, bbox_vol) } else { bbox_vol };
+        Ok(filasim_core::voxel::pick_voxel_size(fill_vol, bbox_vol, target_cells, 0.0))
+    }
+
     fn analysis_h_for(&self, target_cells: f64, fixed_h: Option<f64>) -> Result<f64, JsValue> {
         let (lo, hi) = self.mesh.bounds().ok_or_else(|| err("empty mesh"))?;
         let bbox_vol =
@@ -5552,7 +5563,7 @@ impl Model {
         let prep = |cells: usize| -> Result<(VoxelGrid, usize, _, MaterialMap, MgConfig), JsValue> {
             // Own grid for this run: the multi-material optimizer solves twice per
             // iteration, so it needs a much coarser grid than the analysis one.
-            let h = self.analysis_h_for(cells.clamp(500, 100_000) as f64, None)?;
+            let h = self.mm_h_for(cells.clamp(500, 100_000) as f64)?;
             let raw = VoxelGrid::voxelize(&self.mesh_orig, h);
             if raw.solid_count() == 0 {
                 return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
@@ -5751,6 +5762,7 @@ impl Model {
             "materials": opts.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
             "budgetUsage": res.primary.budget_usage,
             "coarseToFine": staged,
+            "gridCells": grid.solid_count(), "gridH": grid.h,
         });
         Ok(out.to_string())
     }
