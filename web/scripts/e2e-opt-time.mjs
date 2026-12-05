@@ -21,6 +21,9 @@ await dismiss();
 console.log("crossOriginIsolated:", await page.evaluate(() => self.crossOriginIsolated), " cores:", await page.evaluate(() => navigator.hardwareConcurrency));
 await page.locator("button.station").filter({ hasText: /Optimize/i }).first().click();
 await page.waitForTimeout(1000);
+for (const [env, label] of [["NOVERIFY", /Verify the printable design/], ["NOBASE", /Compare with uniform/], ["NOFAST", /Fast check solves/]]) {
+  if (process.env[env]) await page.locator("label.rowcheck").filter({ hasText: label }).locator("input").uncheck();
+}
 const t0 = Date.now();
 await page.locator("button.primary").filter({ hasText: /^Optimize (infill|shape)$/ }).click();
 for (let i = 0; i < 120 && !(await page.locator(".progress").count()); i++) await page.waitForTimeout(500);

@@ -197,7 +197,9 @@ function OptResults() {
         ? entry.loadStepName
         : undefined;
   const [defl, deflUnit] = fmtDispParts(entry?.maxDisplacement ?? o.maxDisplacement);
-  const hasBars = !!o.hasBaselines && o.uniformMaxDisp != null && o.solidMaxDisp != null;
+  // Skipped baselines serialize as null/NaN — then there is nothing to compare.
+  const hasCmp = Number.isFinite(o.stiffnessVsSolid) && Number.isFinite(o.gainVsUniform);
+  const hasBars = hasCmp && !!o.hasBaselines && o.uniformMaxDisp != null && o.solidMaxDisp != null;
   // One-click binding view (DESIGN §17 dec. 6): the SF field of the run's
   // measure, banded in two colors with the boundary AT the target — every
   // red cell is below the required safety factor.
@@ -344,7 +346,30 @@ function OptResults() {
         </div>
       </div>
 
-      {hasBars ? (
+      {o.verified === false && (
+        <div className="cmpcard">
+          <div className="cmp-notes noline">
+            <div>
+              <b>Not verified</b> — numbers are the optimizer&apos;s own (continuous field),
+              the printable design was not re-solved.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!hasCmp ? (
+        <div className="cmpcard">
+          <div className="cmp-head">
+            <span>How it compares</span>
+          </div>
+          <div className="cmp-notes noline">
+            <div>
+              Baselines were not solved. Enable “Compare with uniform &amp; solid baselines”
+              in the Optimize step and run again for this card.
+            </div>
+          </div>
+        </div>
+      ) : hasBars ? (
         <div className="cmpcard">
           <div className="cmp-head">
             <span>How it compares</span>
@@ -392,6 +417,7 @@ function OptResults() {
         </div>
       )}
 
+      {hasCmp && (
       <div className="cmpcard">
         <div className="cmp-head">
           <span>Efficiency</span>
@@ -409,6 +435,7 @@ function OptResults() {
           </div>
         ))}
       </div>
+      )}
 
       {sfRows.length > 0 && (
         <div

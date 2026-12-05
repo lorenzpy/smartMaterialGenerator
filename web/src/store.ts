@@ -792,6 +792,12 @@ interface AppState {
   /** Part Topo: keep the cells under loads/supports solid (default on). Off =
    *  pure topology optimization that may carve those regions too. */
   retainBc: boolean;
+  /** Check solves after the optimization: re-solve the binned design. */
+  verifyDesign: boolean;
+  /** Solve the uniform + solid baselines for the comparison card. */
+  baselines: boolean;
+  /** Looser tolerances for the check solves (faster, compliance unchanged to ~1e-7). */
+  fastCheck: boolean;
   /** Solid-mode self-supporting overhang filter (prints without supports). */
   selfSupport: boolean;
   /** Overhang angle from horizontal (degrees) for the self-supporting filter. */
@@ -1273,6 +1279,7 @@ interface AppState {
   setSfMeasure(m: "material" | "layer" | "both"): void;
   setOptMode(m: "graded" | "binary" | "solid"): void;
   setRetainBc(on: boolean): void;
+  setCheckOpts(p: Partial<Pick<AppState, "verifyDesign" | "baselines" | "fastCheck">>): void;
   setSelfSupport(on: boolean): void;
   setOverhangDeg(deg: number): void;
   setSolidPattern(p: "rectilinear" | "concentric"): void;
@@ -1841,7 +1848,12 @@ function logTime(): string {
 
 type SetState = (p: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void;
 
+/** Wall-clock of the last log line — the heartbeat below stays quiet while
+ *  the log is already moving (iteration lines, phase changes). */
+let lastLogAt = Date.now();
+
 function appendLog(set: SetState, msg: string) {
+  lastLogAt = Date.now();
   set((s) => ({
     logLines: [...s.logLines.slice(-(MAX_LOG_LINES - 1)), { t: logTime(), msg }],
   }));
@@ -4471,6 +4483,9 @@ export const useStore = create<AppState>((set, get) => ({
   symC: 0,
   optMode: "graded",
   retainBc: true,
+  verifyDesign: true,
+  baselines: true,
+  fastCheck: true,
   selfSupport: false,
   overhangDeg: 45,
   solidPattern: "rectilinear",
@@ -6249,6 +6264,9 @@ export const useStore = create<AppState>((set, get) => ({
     set({ retainBc: on });
     markResultsStale(set, get, "opt");
   },
+  setCheckOpts(p) {
+    set(p);
+  },
   setSelfSupport(on) {
     set({ selfSupport: on });
     markResultsStale(set, get, "opt");
@@ -7464,6 +7482,9 @@ export const useStore = create<AppState>((set, get) => ({
           binary,
           solid,
           retainBc: st.retainBc,
+          verifyDesign: st.verifyDesign,
+          baselines: st.baselines,
+          fastCheck: st.fastCheck,
           selfSupport: st.selfSupport,
           overhangDeg: st.overhangDeg,
           // Binary mode always pins the pattern (rectilinear/concentric) on the
@@ -7543,6 +7564,9 @@ export const useStore = create<AppState>((set, get) => ({
           sceneEvents.onOptShape?.(skelPositions ?? null, skelIndices ?? null, skelDensity ?? null);
         }
       );
+      console.info(
+        `engine: re-solve MGCG it verify=${out.summary.verifyIters} uniform=${out.summary.uniformIters} solid=${out.summary.solidIters}`
+      );
       appendLog(
         set,
         `Optimize ${out.summary.converged ? `converged in ${out.summary.iterations} iterations` : `stopped at the ${out.summary.iterations}-iteration cap`} ` +
@@ -7553,9 +7577,17 @@ export const useStore = create<AppState>((set, get) => ({
           ` · mass ${out.summary.massGrams.toFixed(1)} g (${Math.round(out.summary.massFrac * 100)}% of solid)` +
           ` · re-solve MGCG it: verify ${out.summary.verifyIters ?? "?"} / uniform ${out.summary.uniformIters ?? "?"} / solid ${out.summary.solidIters ?? "?"}`
       );
+      if (!Number.isFinite(out.summary.stiffnessVsSolid) || !Number.isFinite(out.summary.gainVsUniform)) {
+        appendLog(
+          set,
+          out.summary.verified === false
+            ? "  verification and baselines skipped (options in the Optimize step) — numbers are the optimizer's own"
+            : "  baselines skipped (option in the Optimize step) — no comparison card"
+        );
+      } else
       appendLog(
         set,
-        `  verification: stiffness ${Math.round(out.summary.stiffnessVsSolid * 100)}% of solid · ` +
+        `  verification${out.summary.verified === false ? " (skipped — optimizer's own numbers)" : ""}: stiffness ${Math.round(out.summary.stiffnessVsSolid * 100)}% of solid · ` +
           (out.summary.solid
             ? `+${(out.summary.gainVsUniform * 100).toFixed(1)}% stiffer than the same material spread uniformly`
             : `+${(out.summary.gainVsUniform * 100).toFixed(1)}% stiffer than uniform ${Math.round(out.summary.meanInfill * 100)}% infill at equal weight`)
@@ -8488,3 +8520,30 @@ export const useStore = create<AppState>((set, get) => ({
     sceneEvents.onAnimateMode?.(null);
   },
 }));
+
+// ---- Heartbeat: a long compute step (verification re-solve, baselines, big
+// meshes) is silent between phase changes — say once in a while that the
+// engine is still working and for how long, so it never reads as a hang.
+// The engine runs in a worker, so these timers keep firing during a solve.
+{
+  const HEARTBEAT_MS = 20_000;
+  let opStart = 0;
+  setInterval(() => {
+    const st = useStore.getState();
+    const busy = st.busy;
+    if (!busy) {
+      opStart = 0;
+      return;
+    }
+    const now = Date.now();
+    if (!opStart) opStart = now;
+    if (now - lastLogAt < HEARTBEAT_MS) return;
+    const sec = Math.round((now - opStart) / 1000);
+    const mm = Math.floor(sec / 60);
+    const ss = String(sec % 60).padStart(2, "0");
+    appendLog(
+      useStore.setState as unknown as SetState,
+      `  … still running (${mm}:${ss} since start): ${String(busy).replace(/…$/, "")}`
+    );
+  }, 5_000);
+}

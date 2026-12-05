@@ -248,6 +248,13 @@ struct OptimizeOpts {
     /// Solid mode: keep the cells under loads/supports solid (default true).
     /// Off ⇒ pure topology optimization that may carve those regions too.
     retain_bc: bool,
+    /// Re-solve the binned design (default true). Off: report the optimizer's
+    /// own numbers, marked unverified. Always on for match/strength/frequency.
+    verify_design: bool,
+    /// Solve the uniform + solid baselines for the comparison card (default true).
+    baselines: bool,
+    /// Looser residual tolerances for the check solves (default false).
+    fast_check: bool,
     /// Self-supporting (AM) overhang filter — only used in solid mode.
     self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
@@ -298,6 +305,9 @@ impl Default for OptimizeOpts {
             binary: false,
             solid: false,
             retain_bc: true,
+            verify_design: true,
+            baselines: true,
+            fast_check: false,
             self_support: false,
             overhang_deg: 45.0,
             solid_pattern: None,
@@ -2864,6 +2874,11 @@ impl Model {
             levels_pct: levels_clean.as_deref(),
             smooth_iters,
             bc_excl: &bc_excl,
+            checks: filasim_core::pipeline::CheckCfg {
+                verify: opts.verify_design,
+                baselines: opts.baselines,
+                fast_tol: opts.fast_check,
+            },
         };
         let tris = &self.mesh.tris;
         let max_iter = params.max_iter;
@@ -2975,15 +2990,18 @@ impl Model {
             "meanInfill": oc.mean_binned,
             // Requested budget after printable-floor/cap clamping.
             "targetInfill": oc.effective_budget,
+            // NaN (a skipped baseline) serializes as null; the UI hides the card row.
             "stiffnessVsSolid": oc.c_solid / oc.c_binned,
             "gainVsUniform": oc.c_uniform / oc.c_binned - 1.0,
+            "verified": oc.verified,
+            "baselinesSolved": opts.baselines,
             "maxDisplacement": oc.max_disp,
             // Max |u| of the equal-mass uniform + fully-solid baseline solves,
             // for the Results-view provenance card. Baselines are stashed (and
             // selectable) for infill modes only — see the stash block below.
             "uniformMaxDisp": oc.max_disp_uniform,
             "solidMaxDisp": oc.max_disp_solid,
-            "hasBaselines": !solid,
+            "hasBaselines": !solid && opts.baselines,
             // DESIGN §16 dec. 10: with acceleration active every design carries
             // its OWN self-weight (the fully-solid baseline is heavier and sags
             // more) — the comparison card shows a fine-print note.
@@ -3121,7 +3139,7 @@ impl Model {
         // (Part Topo) mode the baselines live on the full envelope, not the
         // carved body, so they would be misleading — drop any stale ones.
         // The optimized solution itself is stashed by the caller (stash_result).
-        if !solid {
+        if !solid && opts.baselines {
             let active = active_nodes(grid);
             let (gh, gorigin) = (grid.h, grid.origin);
             let mk = |u: &[f64], eps: &[f32]| StashedResult {

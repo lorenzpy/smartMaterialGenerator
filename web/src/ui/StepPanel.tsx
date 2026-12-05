@@ -2590,6 +2590,10 @@ function StepOptimize() {
       setOverhangDeg: s.setOverhangDeg,
       retainBc: s.retainBc,
       setRetainBc: s.setRetainBc,
+      verifyDesign: s.verifyDesign,
+      baselines: s.baselines,
+      fastCheck: s.fastCheck,
+      setCheckOpts: s.setCheckOpts,
       perimeters: s.perimeters,
       lineWidth: s.lineWidth,
       pattern: s.pattern,
@@ -2822,6 +2826,41 @@ function StepOptimize() {
             </select>
           </div>
         )}
+
+        <div className="group">
+          <div className="g-label">
+            <span>Check solves after optimizing</span>
+          </div>
+          <label className="rowcheck">
+            <input
+              type="checkbox"
+              checked={s.verifyDesign}
+              onChange={(e) => s.setCheckOpts({ verifyDesign: e.target.checked })}
+            />
+            <span>Verify the printable design (re-solve)</span>
+          </label>
+          <label className="rowcheck">
+            <input
+              type="checkbox"
+              checked={s.baselines}
+              onChange={(e) => s.setCheckOpts({ baselines: e.target.checked })}
+            />
+            <span>Compare with uniform &amp; solid baselines</span>
+          </label>
+          <label className="rowcheck">
+            <input
+              type="checkbox"
+              checked={s.fastCheck}
+              onChange={(e) => s.setCheckOpts({ fastCheck: e.target.checked })}
+            />
+            <span>Fast check solves (looser tolerance)</span>
+          </label>
+          <div className="dim small">
+            Unchecking skips the step: far shorter runs on complex parts. Without
+            verification the numbers are the optimizer&apos;s own; goals other than
+            "budget" always verify.
+          </div>
+        </div>
 
         {solid ? (
           <div className="group">

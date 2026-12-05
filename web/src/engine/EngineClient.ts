@@ -792,6 +792,12 @@ export interface OptimizeOptions {
   solid: boolean;
   /** Solid mode: keep the cells under loads/supports solid (default true). */
   retainBc: boolean;
+  /** Re-solve the binned design (default true); always on for match/strength/frequency goals. */
+  verifyDesign?: boolean;
+  /** Solve the uniform + solid baselines for the comparison card (default true). */
+  baselines?: boolean;
+  /** Looser residual tolerances for the check solves (default false). */
+  fastCheck?: boolean;
   /** Self-supporting overhang filter. */
   selfSupport: boolean;
   /** Overhang angle from horizontal in degrees for the self-supporting filter. */
@@ -882,6 +888,13 @@ export interface OptRegion {
 }
 
 export interface OptSummary {
+  /** MGCG iterations of the verify / uniform / solid re-solves (diagnostics). */
+  verifyIters?: number;
+  /** False when the verification re-solve was skipped (numbers are the optimizer's own). */
+  verified?: boolean;
+  baselinesSolved?: boolean;
+  uniformIters?: number;
+  solidIters?: number;
   iterations: number;
   converged: boolean;
   bins: { density: number; cells: number }[];
