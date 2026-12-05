@@ -653,7 +653,7 @@ pub fn run_optimization(
             || cfg.freq.is_some()
             || result.u.is_empty();
         let verify_settings = if cfg.checks.fast_tol {
-            SolveSettings { tol: settings.tol.max(1e-4), ..*settings }
+            SolveSettings { tol: settings.tol.max(1e-3), ..*settings }
         } else {
             *settings
         };
@@ -847,7 +847,7 @@ pub fn run_optimization(
     // Uniform + solid reference solves at a relaxed tolerance — they only feed
     // the comparison card and compliance converges faster than the residual.
     // (The cache doesn't key on tol, so warm starts survive.)
-    let ref_tol = if cfg.checks.fast_tol { 2e-3 } else { 5e-4 };
+    let ref_tol = if cfg.checks.fast_tol { 1e-2 } else { 5e-4 };
     let ref_settings = SolveSettings { tol: settings.tol.max(ref_tol), ..*settings };
     let x_uniform = vec![mean_binned; x_binned.len()];
     let do_baselines = cfg.checks.baselines;
