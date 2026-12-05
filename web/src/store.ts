@@ -1031,6 +1031,12 @@ interface AppState {
   /** Multi-material fork: Fusion simulation setup (.sdz) waiting for its
    *  geometry. Applied automatically as soon as a STEP model is loaded. */
   sdzPending: SdzSetup | null;
+  /** Status of the Fusion load case for the import hints in the UI. */
+  sdzState: SdzState;
+  /** Apply the waiting load case although not every referenced face was found. */
+  applySdzAnyway(): Promise<void>;
+  /** Drop the waiting load case. */
+  discardSdz(): void;
   /** Multi-material settings (Properties: which library materials take part;
    *  Optimize: objectives, budgets, run). */
   mm: MmSettings;
@@ -2174,18 +2180,28 @@ function inactiveBcIds(step: LoadStep | undefined): Set<string> {
   return set;
 }
 
+/** Where the Fusion load case stands (drives the hints on the import page). */
+export interface SdzState {
+  status: "none" | "waiting" | "needs-step" | "mismatch" | "applied" | "error";
+  study: string;
+  detail: string;
+}
+
 /** Push the active step's BC glyphs to the viewport. */
 /** Multi-material fork: apply a Fusion simulation setup (.sdz) to the loaded
  *  STEP model — material, supports, forces and moments — by finding the CAD
  *  faces the study refers to on the STEP mesh. */
-async function applySdzSetup(set: SetState, get: () => AppState, strict = false) {
+async function applySdzSetup(set: SetState, get: () => AppState, strict = false, force = false) {
   const setup = get().sdzPending;
   if (!setup) return;
   const st = get();
   const waiting =
     "Setup aus der .sdz gelesen. Zum Anwenden wird die zugehörige STEP-Datei desselben Körpers gebraucht (aus Fusion exportieren und hier laden, oder beide Dateien zusammen hineinziehen).";
   if (!st.model || !st.stepInfo?.faces || st.isSample) {
-    set({ notice: waiting });
+    const detail = !st.model || st.isSample
+      ? "Zuerst das eigene Modell laden (STEP aus Fusion exportieren). Der Lastfall wird dann automatisch angewendet."
+      : "Das geladene Modell ist keine STEP-Datei. Lastfälle aus Fusion brauchen die STEP-Flächen desselben Körpers: STEP aus Fusion exportieren und laden.";
+    set({ notice: waiting, sdzState: { status: "needs-step", study: setup.studyName, detail } });
     return;
   }
   const { matches, problems } = matchFaces(setup.faces, setup.faceCount, st.stepInfo.faces);
@@ -2195,8 +2211,16 @@ async function applySdzSetup(set: SetState, get: () => AppState, strict = false)
   const wanted = new Set<number>();
   for (const c of setup.constraints) c.faces.forEach((f) => wanted.add(f));
   for (const l of setup.loads) l.faces.forEach((f) => wanted.add(f));
-  if (matches.size === 0 || (strict && matches.size < wanted.size)) {
+  if (matches.size === 0 || (strict && !force && matches.size < wanted.size)) {
     set({
+      sdzState: {
+        status: "mismatch",
+        study: setup.studyName,
+        detail:
+          matches.size === 0
+            ? "Keine der Flächen des Lastfalls wurde im geladenen Modell gefunden. Vermutlich stammt das Modell nicht vom selben Körper (oder wurde skaliert/verschoben). STEP desselben Körpers aus Fusion laden."
+            : `Nur ${matches.size} von ${wanted.size} Flächen des Lastfalls wurden im Modell gefunden. Passt das Modell zum Lastfall? Mit „Trotzdem anwenden“ werden nur die gefundenen Flächen belegt.`,
+      },
       notice:
         "Setup aus der .sdz gelesen, passt aber nicht zum geladenen Modell (die Flächen werden nicht gefunden). Bitte die STEP-Datei desselben Körpers aus Fusion laden.",
     });
@@ -2313,11 +2337,20 @@ async function applySdzSetup(set: SetState, get: () => AppState, strict = false)
     }
   }
 
+  const replaced = get().bcs.filter((b) => b.tris.length > 0).length;
   set({
     bcs,
     activeBcId: null,
     activeStep: 2,
     sdzPending: null,
+    sdzState: {
+      status: "applied",
+      study: setup.studyName,
+      detail:
+        `${bcs.length} Randbedingung${bcs.length === 1 ? "" : "en"} gesetzt (${matches.size} von ${wanted.size} Flächen gefunden).` +
+        (replaced > 0 && !st.isSample ? ` ${replaced} vorhandene Randbedingung${replaced === 1 ? "" : "en"} wurde${replaced === 1 ? "" : "n"} ersetzt.` : "") +
+        (report.length ? ` Nicht übernommen: ${report.join("; ")}.` : ""),
+    },
     notice:
       `Setup aus "${setup.studyName}" übernommen: ${bcs.length} Randbedingung${bcs.length === 1 ? "" : "en"}.` +
       materialNote +
@@ -4374,6 +4407,7 @@ export const useStore = create<AppState>((set, get) => ({
   loadSteps: [initialStep],
   activeLoadStepId: initialStep.id,
   sdzPending: null,
+  sdzState: { status: "none", study: "", detail: "" },
   mm: loadMm(),
   mmRun: emptyMmRun(),
   material: initialSettings.materials[0],
@@ -4742,6 +4776,7 @@ export const useStore = create<AppState>((set, get) => ({
       }
       // Multi-material fork: a Fusion setup (.sdz) waiting for its geometry.
       if (get().sdzPending) await applySdzSetup(set, get);
+      else set({ sdzState: { status: "none", study: "", detail: "" } });
     } catch (e) {
       const emsg = e instanceof Error ? e.message : String(e);
       // A cancelled STEP conversion is the user's Stop, not an error.
@@ -4806,9 +4841,10 @@ export const useStore = create<AppState>((set, get) => ({
     try {
       set({ busy: "Reading Fusion setup (.sdz)…", error: null });
       const setup = await parseSdz(await sdz.arrayBuffer());
-      set({ sdzPending: setup, busy: null });
+      set({ sdzPending: setup, busy: null, sdzState: { status: "waiting", study: setup.studyName, detail: "" } });
     } catch (e) {
-      set({ busy: null, error: `.sdz konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}` });
+      const msg = `.sdz konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`;
+      set({ busy: null, error: msg, sdzState: { status: "error", study: "", detail: msg } });
       return;
     }
     if (geo) {
@@ -4820,8 +4856,21 @@ export const useStore = create<AppState>((set, get) => ({
       set({
         notice:
           "Setup aus der .sdz gelesen. Jetzt die STEP-Datei desselben Körpers laden (oder beide Dateien zusammen hineinziehen), dann werden Material, Lasten und Lager automatisch gesetzt.",
+        sdzState: {
+          status: "waiting",
+          study: get().sdzPending?.studyName ?? "",
+          detail: "Lastfall gelesen. Als Nächstes das passende Modell (STEP desselben Körpers) laden. Der Lastfall wird dann automatisch angewendet.",
+        },
       });
     }
+  },
+
+  async applySdzAnyway() {
+    if (get().sdzPending) await applySdzSetup(set, get, true, true);
+  },
+
+  discardSdz() {
+    set({ sdzPending: null, sdzState: { status: "none", study: "", detail: "" } });
   },
 
   setMm(patch) {

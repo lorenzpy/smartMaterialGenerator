@@ -26,6 +26,7 @@ import { BC_HELP, bcLabel, KIND_DOT, KIND_LABEL, SUPPORT_KINDS } from "./bcmeta"
 import { HelpTip, InfoTip } from "./HelpTip";
 import { Section } from "./Section";
 import { MaterialMixGroup, StepOptimizeMulti } from "./MultiMaterial";
+import { FusionLoadCase } from "./FusionLoadCase";
 import { ANALYZE_HELP, BUILD_HELP, EXPORT_HELP, MODEL_HELP, OPT_HELP, PROP_HELP } from "./helptext";
 import { SettingsOptimizer } from "./SettingsOptimizer";
 import { ValidateOrientation } from "./ValidateOrientation";
@@ -309,6 +310,7 @@ function StepModel() {
       ) : (
         <div className="dim drophint">…or drop a file into the viewport. STL units set on import.</div>
       )}
+      <FusionLoadCase />
       {s.model && <AssemblyComponents />}
       {s.model && (
         <>
@@ -595,6 +597,7 @@ function StepBcs() {
   const loads = s.bcs.filter((bc) => !SUPPORT_KINDS.includes(bc.kind));
   return (
     <>
+      <FusionLoadCase />
       {/* Multi-step setups only: the pill bar decides which case the lists
           below are editing, so it has to lead. The "+ Add load step" offer for
           single-case setups is the opposite — it belongs after the loads, and

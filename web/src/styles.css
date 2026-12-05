@@ -3434,3 +3434,11 @@ button.linkbtn {
 .mmpick { margin: 6px 0; }
 .mmpickrow { display: flex; align-items: center; gap: 6px; }
 .mmpickrow select { flex: 1; min-width: 0; }
+
+/* Fusion load case import (fork) */
+.fusioncase .fc-line { font-size: 12px; margin: 2px 0; }
+.fusioncase .fc-line b { display: inline-block; width: 1.2em; text-align: center; }
+.fusioncase .fc-line.ok { color: #2e7d4f; }
+.fusioncase .fc-line.warn { color: #b25e00; }
+.fusioncase .fc-line.todo { color: #6b7076; }
+.fusioncase .toolrow { margin: 6px 0; }
