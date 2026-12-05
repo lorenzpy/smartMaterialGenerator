@@ -36,9 +36,17 @@ npm install
 npm run dev:st      # http://localhost:5173
 ```
 
-Use `npm run dev:st`, not `npm run dev`: it leaves out the cross-origin-isolation
-service worker (which looks for a multi-threaded WASM build that is not part of
-this repository). `npm run build:st` creates the matching production build.
+Two ways to start:
+
+- `npm run dev` runs the **multi-threaded** WASM (`web/public/wasm-mt`, prebuilt). The dev
+  server sends the cross-origin-isolation headers that threads need. Measured on 4 cores:
+  one infill optimization of the sample part took 280 s instead of 403 s (about 1.4x; the
+  pure solver scales about 2.4x to 2.6x natively).
+- `npm run dev:st` runs the single-threaded build without the service worker; use it if
+  threads do not start. `npm run build:st` creates the matching production build.
+
+To rebuild the threaded module you need Rust nightly with `rust-src`, the
+`wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.123: `npm run wasm:mt`.
 
 On Windows PowerShell, clone with `git clone -c core.autocrlf=false ...`.
 
@@ -67,7 +75,11 @@ material and only adds the Fusion material to the list.
 2. Step 5 *Optimize*: with at least one additional material the step shows the
    material distribution: objective weights (deformation vs cracking risk), maximum
    share per material, which material stays at supports and loads, and run
-   settings (grid cells, iterations, filter radius, several starts).
+   settings (grid cells, iterations, filter radius, several starts). The run uses its
+   own grid with about the requested number of solid cells (not snapped to the wall
+   thickness). From 2400 cells on it first optimizes on a grid with 1/6 of the cells and
+   continues on the fine grid (coarse to fine). Coarse grids are fast but less accurate
+   (the all-PLA deflection differed by about 15 % between 1500 and 3000 cells).
 3. Optional, section **Printing** in the same step:
    - **Printed skin stays \<keep material\>:** the walls from Properties (perimeters ×
      line width) are fixed to the material kept at supports and loads, so the other
@@ -104,7 +116,7 @@ in step 2 before running anything. Tested with one sample file only.
   material usually wins. A clear advantage appeared only with imposed deformation
   (e.g. a short TPU hinge in series with a stiff spring); displacement-controlled
   and multi-load cases are not implemented.
-- **Slow.** Single-threaded WASM: roughly 10 s per iteration at 2500 cells.
+- **Speed.** A multi-material run on the sample part (3000 cells, 4 threads) took about 80 s. Large parts and fine grids are slow; the infill optimization needs minutes.
 - **Linear elastic.** Soft materials at large strain are approximate.
 - **No multi-material 3MF export** for slicers yet.
 - Only tested on Linux/Chromium; Windows start steps are untested.
