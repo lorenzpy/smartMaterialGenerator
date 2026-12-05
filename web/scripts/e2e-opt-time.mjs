@@ -25,10 +25,18 @@ const t0 = Date.now();
 await page.locator("button.primary").filter({ hasText: /^Optimize (infill|shape)$/ }).click();
 for (let i = 0; i < 120 && !(await page.locator(".progress").count()); i++) await page.waitForTimeout(500);
 let lastIter = "";
-for (let i = 0; i < 3000 && (await page.locator(".progress").count()); i++) {
+let lastPhase = "";
+const phases = [];
+const PH = /Setting up|uniform reference|Pre-flight|safety-factor|Optimizing|Grouping|Thresholding|Verifying|uniform-infill|solid-material|Recovering|Extracting|Smoothing|Preparing/;
+for (let i = 0; i < 6000 && (await page.locator(".progress").count()); i++) {
   lastIter = ((await page.locator(".progress").first().innerText().catch(() => "")) || lastIter);
-  await page.waitForTimeout(1000);
+  const body = await page.locator("body").innerText().catch(() => "");
+  const m = body.split("\n").find((l) => PH.test(l) && l.length < 120);
+  const key = (m ?? "").replace(/\d+/g, "#").trim();
+  if (key && key !== lastPhase) { lastPhase = key; phases.push([((Date.now() - t0) / 1000).toFixed(1), (m ?? "").trim()]); }
+  await page.waitForTimeout(500);
 }
+for (const [t, l] of phases) console.log("t=" + t + "s", l);
 console.log("optimize wall time s:", ((Date.now() - t0) / 1000).toFixed(1), "| last progress:", lastIter.replace(/\s+/g, " ").slice(0, 80));
 await page.waitForTimeout(2000);
 console.log((await page.locator(".panel").first().innerText()).replace(/\s+/g, " ").slice(0, 600));
