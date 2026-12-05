@@ -698,6 +698,10 @@ pub struct MgConfig {
     /// Layer-adhesion check (grid z = build direction); `None` = off, `Some`
     /// = bond factor κ between different materials in z-neighbour cells.
     pub layer_bond: Option<f64>,
+    /// Initial shares of EVERY cell, flat `[cell * n_mat + m]` (length
+    /// `n_cells * n_mat`): used to continue on a finer grid from a coarse
+    /// result. Empty = use `init_share` / uniform. Fixed cells ignore it.
+    pub init_field: Vec<f64>,
 }
 
 impl MgConfig {
@@ -723,6 +727,7 @@ impl MgConfig {
             inner_max_iter: 300,
             init_share: Vec::new(),
             layer_bond: None,
+            init_field: Vec::new(),
         }
     }
 }
@@ -870,6 +875,11 @@ pub fn optimize_multi_material_with(
         if fixed[i] >= 0 {
             for m in 0..nm {
                 x[i * nm + m] = if m as i16 == fixed[i] { 1.0 - (nm - 1) as f64 * RHO_MIN } else { RHO_MIN };
+            }
+        } else if cfg.init_field.len() == n * nm {
+            let z: f64 = (0..nm).map(|m| cfg.init_field[i * nm + m]).sum::<f64>().max(1e-12);
+            for m in 0..nm {
+                x[i * nm + m] = (cfg.init_field[i * nm + m] / z).max(RHO_MIN);
             }
         } else if cfg.init_share.len() == nm {
             let z: f64 = cfg.init_share.iter().sum();
@@ -1240,6 +1250,7 @@ pub fn optimize_best_of(
             let mut init = vec![0.001; nm];
             init[m] = 1.0;
             c.init_share = init;
+            c.init_field = Vec::new();
             let r = optimize_multi_material_with(grid, levels, problem, start, &c, base, &mut |_| true)?;
             cands.push(score(format!("optimized (start {})", start.table[m].name), r.map, r.metrics));
         }

@@ -5410,6 +5410,54 @@ struct MmField {
     id: Vec<u8>,
 }
 
+/// Shares of a coarse run mapped onto a finer grid: every fine solid cell takes
+/// the shares of the coarse cell holding its centre (nearest solid coarse cell
+/// within two cells if that one is void, uniform otherwise).
+fn mm_prolong(coarse: &VoxelGrid, shares: &[f64], fine: &VoxelGrid, nm: usize) -> Vec<f64> {
+    let mut out = vec![1.0 / nm as f64; fine.cell_count() * nm];
+    for ci in 0..fine.cell_count() {
+        if fine.scale[ci] <= 0.0 {
+            continue;
+        }
+        let (cx, cy, cz) = (ci % fine.nx, (ci / fine.nx) % fine.ny, ci / (fine.nx * fine.ny));
+        let p = [
+            fine.origin[0] + (cx as f64 + 0.5) * fine.h,
+            fine.origin[1] + (cy as f64 + 0.5) * fine.h,
+            fine.origin[2] + (cz as f64 + 0.5) * fine.h,
+        ];
+        let ix = ((p[0] - coarse.origin[0]) / coarse.h).floor() as i64;
+        let iy = ((p[1] - coarse.origin[1]) / coarse.h).floor() as i64;
+        let iz = ((p[2] - coarse.origin[2]) / coarse.h).floor() as i64;
+        let at = |x: i64, y: i64, z: i64| -> Option<usize> {
+            if x < 0 || y < 0 || z < 0 || x >= coarse.nx as i64 || y >= coarse.ny as i64 || z >= coarse.nz as i64 {
+                return None;
+            }
+            let k = (z as usize * coarse.ny + y as usize) * coarse.nx + x as usize;
+            if coarse.scale[k] > 0.0 { Some(k) } else { None }
+        };
+        let mut found = at(ix, iy, iz);
+        'r: for r in 1..=2i64 {
+            if found.is_some() {
+                break;
+            }
+            for dz in -r..=r {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if let Some(k) = at(ix + dx, iy + dy, iz + dz) {
+                            found = Some(k);
+                            break 'r;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(k) = found {
+            out[ci * nm..(ci + 1) * nm].copy_from_slice(&shares[k * nm..(k + 1) * nm]);
+        }
+    }
+    out
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MmMaterialOpt {
@@ -5494,60 +5542,63 @@ impl Model {
     /// `progress` is called as `progress(jsonString)` once per iteration.
     pub fn mm_run(&mut self, opts_json: &str, progress: &js_sys::Function) -> Result<String, JsValue> {
         use filasim_core::materials::{MaterialMap, MaterialProps};
-        use filasim_core::mmgen::{optimize_best_of, Budget, MgConfig};
+        use filasim_core::mmgen::{optimize_best_of, optimize_multi_material_with, Budget, MgConfig};
 
         let opts: MmOpts = serde_json::from_str(opts_json).map_err(err)?;
         if opts.materials.len() < 2 {
             return Err(err("need at least two materials"));
         }
-        // Own grid for this run: the multi-material optimizer solves twice per
-        // iteration, so it needs a much coarser grid than the analysis one.
-        let h = self.analysis_h_for(opts.cells.clamp(500, 100_000) as f64, None)?;
-        let raw = VoxelGrid::voxelize(&self.mesh_orig, h);
-        if raw.solid_count() == 0 {
-            return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
-        }
-        let (grid, levels) = pad_for_levels(&raw, self.settings.max_levels);
-        let asm = assemble(&self.mesh, &grid, &self.bcs, None, &self.settings).map_err(err)?;
-        let report = check_problem(&grid, &asm);
-        if !report.ok {
-            return Err(err("model is under-constrained — fix the setup first (run Check)"));
-        }
-        let table: Vec<MaterialProps> = opts
-            .materials
-            .iter()
-            .map(|m| {
-                MaterialProps::new(&m.name, m.e, m.nu, m.density)
-                    .with_limits(m.stress_allow.unwrap_or(f64::INFINITY), m.strain_allow.unwrap_or(f64::INFINITY))
-                    .with_layer_limit(m.stress_allow_z.unwrap_or(f64::INFINITY))
-            })
-            .collect();
-        let nm = table.len();
-        let keep = opts.keep_material.min(nm - 1);
-        // Reference material = the first one (its E scales the weights).
-        let start = MaterialMap::uniform(&grid, table, 0, 0);
+        // One setup for any grid size: used for the coarse and the fine stage.
+        let prep = |cells: usize| -> Result<(VoxelGrid, usize, _, MaterialMap, MgConfig), JsValue> {
+            // Own grid for this run: the multi-material optimizer solves twice per
+            // iteration, so it needs a much coarser grid than the analysis one.
+            let h = self.analysis_h_for(cells.clamp(500, 100_000) as f64, None)?;
+            let raw = VoxelGrid::voxelize(&self.mesh_orig, h);
+            if raw.solid_count() == 0 {
+                return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
+            }
+            let (grid, levels) = pad_for_levels(&raw, self.settings.max_levels);
+            let asm = assemble(&self.mesh, &grid, &self.bcs, None, &self.settings).map_err(err)?;
+            let report = check_problem(&grid, &asm);
+            if !report.ok {
+                return Err(err("model is under-constrained — fix the setup first (run Check)"));
+            }
+            let table: Vec<MaterialProps> = opts
+                .materials
+                .iter()
+                .map(|m| {
+                    MaterialProps::new(&m.name, m.e, m.nu, m.density)
+                        .with_limits(m.stress_allow.unwrap_or(f64::INFINITY), m.strain_allow.unwrap_or(f64::INFINITY))
+                        .with_layer_limit(m.stress_allow_z.unwrap_or(f64::INFINITY))
+                })
+                .collect();
+            let nm = table.len();
+            let keep = opts.keep_material.min(nm - 1);
+            // Reference material = the first one (its E scales the weights).
+            let start = MaterialMap::uniform(&grid, table, 0, 0);
 
-        // Cells touching a support/load node stay `keep` and are left out of
-        // the risk (stress singularities at constraints are not design
-        // information); the risk mask is dilated by one cell.
-        let n = grid.cell_count();
-        let (mx, my) = (grid.nx + 1, grid.ny + 1);
-        let mut fixed = vec![-1i16; n];
-        let mut near_bc = vec![false; n];
-        for nodes in &asm.bc_nodes {
-            for &nd in nodes {
-                let nd = nd as usize;
-                let (x, y, z) = (nd % mx, (nd / mx) % my, nd / (mx * my));
-                for dz in 0..2usize {
-                    for dy in 0..2usize {
-                        for dx in 0..2usize {
-                            if x >= dx && y >= dy && z >= dz {
-                                let (cx, cy, cz) = (x - dx, y - dy, z - dz);
-                                if cx < grid.nx && cy < grid.ny && cz < grid.nz {
-                                    let ci = (cz * grid.ny + cy) * grid.nx + cx;
-                                    if grid.scale[ci] > 0.0 {
-                                        fixed[ci] = keep as i16;
-                                        near_bc[ci] = true;
+            // Cells touching a support/load node stay `keep` and are left out of
+            // the risk (stress singularities at constraints are not design
+            // information); the risk mask is dilated by one cell.
+            let n = grid.cell_count();
+            let (mx, my) = (grid.nx + 1, grid.ny + 1);
+            let mut fixed = vec![-1i16; n];
+            let mut near_bc = vec![false; n];
+            for nodes in &asm.bc_nodes {
+                for &nd in nodes {
+                    let nd = nd as usize;
+                    let (x, y, z) = (nd % mx, (nd / mx) % my, nd / (mx * my));
+                    for dz in 0..2usize {
+                        for dy in 0..2usize {
+                            for dx in 0..2usize {
+                                if x >= dx && y >= dy && z >= dz {
+                                    let (cx, cy, cz) = (x - dx, y - dy, z - dz);
+                                    if cx < grid.nx && cy < grid.ny && cz < grid.nz {
+                                        let ci = (cz * grid.ny + cy) * grid.nx + cx;
+                                        if grid.scale[ci] > 0.0 {
+                                            fixed[ci] = keep as i16;
+                                            near_bc[ci] = true;
+                                        }
                                     }
                                 }
                             }
@@ -5555,75 +5606,78 @@ impl Model {
                     }
                 }
             }
-        }
-        // Printed skin: cells within `skin_mm` of the surface (void or the
-        // grid edge) stay the keep material. Chebyshev distance in cells.
-        let skin_cells = if opts.skin_mm > 0.0 { ((opts.skin_mm / grid.h).ceil() as usize).max(1) } else { 0 };
-        if skin_cells > 0 {
-            let r = skin_cells as i64;
+            // Printed skin: cells within `skin_mm` of the surface (void or the
+            // grid edge) stay the keep material. Chebyshev distance in cells.
+            let skin_cells = if opts.skin_mm > 0.0 { ((opts.skin_mm / grid.h).ceil() as usize).max(1) } else { 0 };
+            if skin_cells > 0 {
+                let r = skin_cells as i64;
+                for cz in 0..grid.nz {
+                    for cy in 0..grid.ny {
+                        for cx in 0..grid.nx {
+                            let ci = (cz * grid.ny + cy) * grid.nx + cx;
+                            if grid.scale[ci] <= 0.0 || fixed[ci] >= 0 {
+                                continue;
+                            }
+                            let mut near_surface = false;
+                            'scan: for dz in -r..=r {
+                                for dy in -r..=r {
+                                    for dx in -r..=r {
+                                        let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
+                                        let outside = x < 0 || y < 0 || z < 0 || x >= grid.nx as i64 || y >= grid.ny as i64 || z >= grid.nz as i64;
+                                        if outside || grid.scale[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] <= 0.0 {
+                                            near_surface = true;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            }
+                            if near_surface {
+                                fixed[ci] = keep as i16;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut excluded = near_bc.clone();
             for cz in 0..grid.nz {
                 for cy in 0..grid.ny {
                     for cx in 0..grid.nx {
                         let ci = (cz * grid.ny + cy) * grid.nx + cx;
-                        if grid.scale[ci] <= 0.0 || fixed[ci] >= 0 {
+                        if !near_bc[ci] {
                             continue;
                         }
-                        let mut near_surface = false;
-                        'scan: for dz in -r..=r {
-                            for dy in -r..=r {
-                                for dx in -r..=r {
-                                    let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
-                                    let outside = x < 0 || y < 0 || z < 0 || x >= grid.nx as i64 || y >= grid.ny as i64 || z >= grid.nz as i64;
-                                    if outside || grid.scale[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] <= 0.0 {
-                                        near_surface = true;
-                                        break 'scan;
-                                    }
-                                }
+                        for (dx, dy, dz) in [(1i64, 0i64, 0i64), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                            let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
+                            if x >= 0 && y >= 0 && z >= 0 && (x as usize) < grid.nx && (y as usize) < grid.ny && (z as usize) < grid.nz {
+                                excluded[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] = true;
                             }
                         }
-                        if near_surface {
-                            fixed[ci] = keep as i16;
-                        }
                     }
                 }
             }
-        }
-        let mut excluded = near_bc.clone();
-        for cz in 0..grid.nz {
-            for cy in 0..grid.ny {
-                for cx in 0..grid.nx {
-                    let ci = (cz * grid.ny + cy) * grid.nx + cx;
-                    if !near_bc[ci] {
-                        continue;
-                    }
-                    for (dx, dy, dz) in [(1i64, 0i64, 0i64), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
-                        let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
-                        if x >= 0 && y >= 0 && z >= 0 && (x as usize) < grid.nx && (y as usize) < grid.ny && (z as usize) < grid.nz {
-                            excluded[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] = true;
-                        }
-                    }
-                }
-            }
-        }
-        let risk_mask: Vec<bool> = (0..n).map(|i| grid.scale[i] > 0.0 && !excluded[i]).collect();
+            let risk_mask: Vec<bool> = (0..n).map(|i| grid.scale[i] > 0.0 && !excluded[i]).collect();
 
-        let total: f64 = (0..n).map(|i| grid.scale[i].max(0.0) as f64).sum();
-        let mut cfg = MgConfig::new();
-        cfg.w_compliance = opts.w_compliance;
-        cfg.w_risk = opts.w_risk;
-        cfg.risk_exponent = opts.risk_exponent.clamp(2.0, 20.0);
-        cfg.filter_radius_cells = opts.filter_radius.clamp(1.0, 4.0);
-        cfg.max_iter = opts.max_iter.clamp(5, 1000);
-        cfg.fixed_material = fixed;
-        cfg.layer_bond = if opts.layer_adhesion { Some(opts.bond_factor.clamp(0.05, 1.0)) } else { None };
-        cfg.risk_mask = risk_mask.clone();
-        for (m, mf) in opts.max_fraction.iter().enumerate().take(nm) {
-            if let Some(f) = mf {
-                let mut coeff = vec![0.0; nm];
-                coeff[m] = 1.0;
-                cfg.budgets.push(Budget { coeff, max: f.clamp(0.0, 1.0) * total });
+            let total: f64 = (0..n).map(|i| grid.scale[i].max(0.0) as f64).sum();
+            let mut cfg = MgConfig::new();
+            cfg.w_compliance = opts.w_compliance;
+            cfg.w_risk = opts.w_risk;
+            cfg.risk_exponent = opts.risk_exponent.clamp(2.0, 20.0);
+            cfg.filter_radius_cells = opts.filter_radius.clamp(1.0, 4.0);
+            cfg.max_iter = opts.max_iter.clamp(5, 1000);
+            cfg.fixed_material = fixed;
+            cfg.layer_bond = if opts.layer_adhesion { Some(opts.bond_factor.clamp(0.05, 1.0)) } else { None };
+            cfg.risk_mask = risk_mask.clone();
+            for (m, mf) in opts.max_fraction.iter().enumerate().take(nm) {
+                if let Some(f) = mf {
+                    let mut coeff = vec![0.0; nm];
+                    coeff[m] = 1.0;
+                    cfg.budgets.push(Budget { coeff, max: f.clamp(0.0, 1.0) * total });
+                }
             }
-        }
+            Ok((grid, levels, asm, start, cfg))
+        };
+        let nm = opts.materials.len();
+        let keep = opts.keep_material.min(nm - 1);
         let base = self.settings;
 
         let mut cb = |it: &filasim_core::mmgen::MgIter| -> bool {
@@ -5634,6 +5688,20 @@ impl Model {
             let _ = progress.call1(&JsValue::NULL, &JsValue::from_str(&v.to_string()));
             true
         };
+        // Coarse to fine: for a big grid first optimize on ~1/6 of the cells, then
+        // continue on the fine grid from that result at full penalty. Most of the
+        // design is found where each iteration is cheap.
+        let (grid, levels, asm, start, mut cfg) = prep(opts.cells)?;
+        let mut staged = false;
+        if opts.cells >= 2400 && !opts.multi_start {
+            let (cg, cl, casm, cstart, mut ccfg) = prep((opts.cells / 6).max(500))?;
+            ccfg.max_iter = ((opts.max_iter as f64 * 0.6) as usize).clamp(5, 60);
+            let cres = optimize_multi_material_with(&cg, cl, &casm.problem, &cstart, &ccfg, base, &mut cb).map_err(err)?;
+            cfg.init_field = mm_prolong(&cg, &cres.shares, &grid, nm);
+            cfg.penalty_start = cfg.penalty_end;
+            cfg.max_iter = cfg.max_iter.min(40);
+            staged = true;
+        }
         let res = optimize_best_of(&grid, levels, &asm.problem, &start, &cfg, base, opts.multi_start, &mut cb)
             .map_err(err)?;
         let best = &res.best;
@@ -5682,6 +5750,7 @@ impl Model {
             "baselines": baselines,
             "materials": opts.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
             "budgetUsage": res.primary.budget_usage,
+            "coarseToFine": staged,
         });
         Ok(out.to_string())
     }
