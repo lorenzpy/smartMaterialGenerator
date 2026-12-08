@@ -103,6 +103,12 @@ Load the `.sdz` and the matching `.step` together (top bar or drop both files).
 Face matching uses plane/cylinder geometry. Check the imported supports and forces
 in step 2 before running anything. Tested with one sample file only.
 
+## AI assistant sets the loads (MCP)
+
+An MCP server in [`mcp/`](mcp/README.md) lets an AI assistant read the model's faces and
+place supports, forces, pressures and moments through the running app (local only,
+opt-in switch in the Loads step). See [mcp/README.md](mcp/README.md).
+
 ## Known limits
 
 - **Test values.** Material data (including TPU 95A) are placeholders. Replace them
@@ -130,6 +136,8 @@ crates/filasim-wasm    wasm-bindgen API (mm_run, mm_region_* added)
 web/                   Vite + React + three.js app
 web/src/engine/sdz/    .sdz reader (ZIP + ACIS faces) and face matching
 web/src/mm/            multi-material settings and types
+web/src/bridge/        app side of the MCP bridge (AI sets loads)
+mcp/                   MCP server (stdio <-> local WebSocket <-> app)
 web/src/ui/MultiMaterial.tsx   material mix and Optimize-step UI
 docs/                  theory and verification manuals (upstream) + notes
 ```

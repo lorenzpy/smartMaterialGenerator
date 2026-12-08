@@ -27,6 +27,7 @@ import { HelpTip, InfoTip } from "./HelpTip";
 import { Section } from "./Section";
 import { MaterialMixGroup, StepOptimizeMulti } from "./MultiMaterial";
 import { FusionLoadCase } from "./FusionLoadCase";
+import { AgentBridge } from "./AgentBridge";
 import { ANALYZE_HELP, BUILD_HELP, EXPORT_HELP, MODEL_HELP, OPT_HELP, PROP_HELP } from "./helptext";
 import { SettingsOptimizer } from "./SettingsOptimizer";
 import { ValidateOrientation } from "./ValidateOrientation";
@@ -598,6 +599,7 @@ function StepBcs() {
   return (
     <>
       <FusionLoadCase />
+      <AgentBridge />
       {/* Multi-step setups only: the pill bar decides which case the lists
           below are editing, so it has to lead. The "+ Add load step" offer for
           single-case setups is the opposite — it belongs after the loads, and

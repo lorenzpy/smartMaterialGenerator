@@ -1,0 +1,15 @@
+{
+  "name": "filasim-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server that lets an AI assistant place supports and loads in the running filaSim app",
+  "license": "AGPL-3.0-only",
+  "bin": { "filasim-mcp": "server.mjs" },
+  "scripts": { "start": "node server.mjs", "test": "node test/bridge.test.mjs" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0",
+    "zod": "^3.25.0"
+  }
+}

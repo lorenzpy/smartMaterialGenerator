@@ -2391,6 +2391,338 @@ async function pushBcs(get: () => AppState) {
   await engine.setBcs(effectiveBcs(get().bcs, activeStep(get())).filter((b) => !b.bodyOff));
 }
 
+// ---- Agent API (MCP bridge) -------------------------------------------------
+// A small, validated surface an AI assistant can drive through the local MCP
+// server (see /mcp and web/src/bridge/agentBridge.ts): list the model's faces,
+// place supports / forces / pressures / moments on them, inspect and check the
+// setup. Units: mm, N, MPa, N·mm. Coordinates: the model's CURRENT world frame
+// (Z is the build direction). Every function validates and throws a plain
+// Error whose message is returned to the assistant.
+
+export interface AgentFace {
+  id: number;
+  type: string;
+  areaMm2: number;
+  centroid: [number, number, number];
+  /** Unit, area-weighted outward normal (meaningless for closed/curved faces — see `type`). */
+  normal: [number, number, number];
+  bboxMin: [number, number, number];
+  bboxMax: [number, number, number];
+  triCount: number;
+  radiusMm?: number;
+}
+
+export type AgentBcKind = "fixed" | "frictionless" | "displacement" | "force" | "pressure" | "moment";
+
+export interface AgentBcSpec {
+  kind: AgentBcKind;
+  faces: number[];
+  name?: string;
+  /** displacement support: which global axes are held, and the prescribed values (mm). */
+  axes?: [boolean, boolean, boolean];
+  disp?: [number, number, number];
+  /** force: vector in N, OR `direction` + `magnitudeN`. */
+  force?: [number, number, number];
+  direction?: [number, number, number] | "into_surface" | "out_of_surface";
+  magnitudeN?: number;
+  /** pressure in MPa, positive pushes onto the surface. */
+  pressureMpa?: number;
+  /** moment vector in N·mm. */
+  momentNmm?: [number, number, number];
+}
+
+function agentPatches(st: AppState): { ids: Uint32Array; source: "cad" | "patch" } {
+  if (!st.model) throw new Error("No model loaded in the app.");
+  const tri = st.model.positions.length / 9;
+  const cad = st.stepInfo?.cadPatchIds;
+  if (cad && cad.length === tri) return { ids: cad, source: "cad" };
+  if (st.model.patchIds.length === tri) return { ids: st.model.patchIds, source: "patch" };
+  throw new Error("The model has no face segmentation to select from.");
+}
+
+export function agentFaces(): AgentFace[] {
+  const st = useStore.getState();
+  const { ids, source } = agentPatches(st);
+  const pos = st.model!.positions;
+  type Acc = { a: number; c: [number, number, number]; n: [number, number, number]; lo: number[]; hi: number[]; k: number };
+  const acc = new Map<number, Acc>();
+  for (let t = 0; t < ids.length; t++) {
+    const o = 9 * t;
+    const ax = pos[o], ay = pos[o + 1], az = pos[o + 2];
+    const ux = pos[o + 3] - ax, uy = pos[o + 4] - ay, uz = pos[o + 5] - az;
+    const vx = pos[o + 6] - ax, vy = pos[o + 7] - ay, vz = pos[o + 8] - az;
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    const area = Math.hypot(nx, ny, nz);
+    let r = acc.get(ids[t]);
+    if (!r) {
+      r = { a: 0, c: [0, 0, 0], n: [0, 0, 0], lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity], k: 0 };
+      acc.set(ids[t], r);
+    }
+    r.a += area;
+    r.k++;
+    r.n[0] += nx; r.n[1] += ny; r.n[2] += nz;
+    for (let d = 0; d < 3; d++) {
+      r.c[d] += area * (pos[o + d] + pos[o + 3 + d] + pos[o + 6 + d]) / 3;
+      for (let v = 0; v < 3; v++) {
+        const q = pos[o + 3 * v + d];
+        if (q < r.lo[d]) r.lo[d] = q;
+        if (q > r.hi[d]) r.hi[d] = q;
+      }
+    }
+  }
+  const meta = source === "cad" ? st.stepInfo?.faces ?? null : null;
+  const rd = (x: number) => Math.round(x * 1000) / 1000;
+  const out: AgentFace[] = [];
+  for (const [id, r] of [...acc.entries()].sort((a, b) => a[0] - b[0])) {
+    const nl = Math.hypot(r.n[0], r.n[1], r.n[2]);
+    const m = meta?.[id];
+    out.push({
+      id,
+      type: m?.type ?? "patch",
+      areaMm2: rd(r.a),
+      centroid: [rd(r.c[0] / r.a), rd(r.c[1] / r.a), rd(r.c[2] / r.a)],
+      normal: nl > 1e-9 * Math.max(r.a, 1e-12) ? [rd(r.n[0] / nl), rd(r.n[1] / nl), rd(r.n[2] / nl)] : [0, 0, 0],
+      bboxMin: [rd(r.lo[0]), rd(r.lo[1]), rd(r.lo[2])],
+      bboxMax: [rd(r.hi[0]), rd(r.hi[1]), rd(r.hi[2])],
+      triCount: r.k,
+      ...(m?.radius != null ? { radiusMm: rd(m.radius) } : {}),
+    });
+  }
+  return out;
+}
+
+export function agentModelInfo() {
+  const st = useStore.getState();
+  if (!st.model) return { loaded: false as const };
+  const [x0, y0, z0, x1, y1, z1] = st.model.bbox;
+  return {
+    loaded: true as const,
+    isSample: st.isSample,
+    units: { length: "mm", force: "N", pressure: "MPa", moment: "N·mm" },
+    zIsBuildDirection: true,
+    bboxMin: [x0, y0, z0],
+    bboxMax: [x1, y1, z1],
+    sizeMm: [x1 - x0, y1 - y0, z1 - z0],
+    triangles: st.model.triCount,
+    faceSource: st.stepInfo?.cadPatchIds?.length ? "STEP faces" : "surface patches",
+    material: st.material.name,
+    loadCount: st.bcs.filter((b) => b.tris.length > 0 || b.kind === "accel").length,
+  };
+}
+
+function unit3(v: [number, number, number], what: string): [number, number, number] {
+  const l = Math.hypot(v[0], v[1], v[2]);
+  if (!(l > 1e-12) || !v.every(Number.isFinite)) throw new Error(`${what}: vector must be finite and non-zero.`);
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+const fin3 = (v: unknown, what: string): [number, number, number] => {
+  if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === "number" && Number.isFinite(x)))
+    throw new Error(`${what} must be an array of 3 finite numbers.`);
+  return v as [number, number, number];
+};
+
+export async function agentAddBc(spec: AgentBcSpec) {
+  const st = useStore.getState();
+  const { ids } = agentPatches(st);
+  if (!Array.isArray(spec.faces) || spec.faces.length === 0) throw new Error("`faces` must list at least one face id (see list_faces).");
+  const want = new Set<number>(spec.faces);
+  const known = new Set<number>();
+  for (let t = 0; t < ids.length; t++) if (want.has(ids[t])) known.add(ids[t]);
+  const missing = [...want].filter((f) => !known.has(f));
+  if (missing.length) throw new Error(`Unknown face id(s): ${missing.join(", ")} (see list_faces).`);
+  const triList: number[] = [];
+  for (let t = 0; t < ids.length; t++) if (want.has(ids[t])) triList.push(t);
+  const tris = Uint32Array.from(triList);
+
+  // Area-weighted outward normal of the selection (for into/out-of-surface).
+  const pos = st.model!.positions;
+  const nrm: [number, number, number] = [0, 0, 0];
+  let area = 0;
+  for (const t of triList) {
+    const o = 9 * t;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    nrm[0] += nx; nrm[1] += ny; nrm[2] += nz;
+    area += Math.hypot(nx, ny, nz);
+  }
+
+  const kindName: Record<AgentBcKind, string> = {
+    fixed: "Fixed support",
+    frictionless: "Frictionless support",
+    displacement: "Displacement support",
+    force: "Force",
+    pressure: "Pressure",
+    moment: "Moment",
+  };
+  const base: Bc = {
+    id: `bc${++bcCounter}`,
+    kind: spec.kind,
+    name: spec.name?.trim() || `${kindName[spec.kind]} (AI)`,
+    tris,
+  };
+  let bc: Bc;
+  switch (spec.kind) {
+    case "fixed":
+    case "frictionless":
+      bc = base;
+      break;
+    case "displacement": {
+      const axes = spec.axes ? (spec.axes.map(Boolean) as [boolean, boolean, boolean]) : ([false, false, true] as [boolean, boolean, boolean]);
+      if (axes.length !== 3) throw new Error("`axes` must be [x,y,z] booleans.");
+      if (!axes.some(Boolean)) throw new Error("`axes`: at least one axis must be held.");
+      bc = { ...base, axes, disp: spec.disp ? fin3(spec.disp, "disp") : [0, 0, 0] };
+      break;
+    }
+    case "force": {
+      let dir: [number, number, number];
+      let mag: number;
+      if (spec.force) {
+        const f = fin3(spec.force, "force");
+        mag = Math.hypot(f[0], f[1], f[2]);
+        dir = unit3(f, "force");
+      } else {
+        if (typeof spec.magnitudeN !== "number" || !Number.isFinite(spec.magnitudeN) || spec.magnitudeN <= 0)
+          throw new Error("Give `force` [Fx,Fy,Fz] in N, or `direction` plus a positive `magnitudeN`.");
+        mag = spec.magnitudeN;
+        if (spec.direction === "into_surface" || spec.direction === "out_of_surface") {
+          const n = unit3(nrm, "Selected faces have no defined normal; give an explicit direction.");
+          dir = spec.direction === "into_surface" ? [-n[0], -n[1], -n[2]] : n;
+        } else {
+          dir = unit3(fin3(spec.direction, "direction"), "direction");
+        }
+      }
+      if (mag > 1e6) throw new Error("Force above 1 MN rejected — check units (N).");
+      bc = {
+        ...base,
+        force: [dir[0] * mag, dir[1] * mag, dir[2] * mag],
+        forceMode: "direction",
+        forceDir: dir,
+        forceMag: mag,
+        forceDirAuto: false,
+      };
+      break;
+    }
+    case "pressure": {
+      const p = spec.pressureMpa;
+      if (typeof p !== "number" || !Number.isFinite(p) || p === 0) throw new Error("`pressureMpa` must be a non-zero number (MPa).");
+      if (Math.abs(p) > 1000) throw new Error("Pressure above 1000 MPa rejected — check units (MPa).");
+      bc = { ...base, pressure: p };
+      break;
+    }
+    case "moment": {
+      const m = fin3(spec.momentNmm, "momentNmm");
+      const mag = Math.hypot(m[0], m[1], m[2]);
+      if (!(mag > 0)) throw new Error("`momentNmm` must be non-zero (N·mm).");
+      bc = { ...base, moment: m, momentMode: "components", momentDir: unit3(m, "momentNmm"), momentMag: mag };
+      break;
+    }
+    default:
+      throw new Error(`Unsupported kind "${String((spec as { kind: unknown }).kind)}".`);
+  }
+
+  const set = useStore.setState as unknown as SetState;
+  const get = useStore.getState as () => AppState;
+  dropUnassignedBc(set, get, null);
+  pristineBcId = null;
+  useStore.setState({ bcs: [...useStore.getState().bcs, bc], activeBcId: bc.id });
+  markResultsStale(set, get, "loads");
+  await pushBcs(get);
+  pushBcGlyphs(get, bc.id);
+  appendLog(set, `AI assistant: ${bc.name} on face${known.size === 1 ? "" : "s"} ${[...known].join(", ")}`);
+  return { id: bc.id, name: bc.name, kind: bc.kind, faces: [...known], areaMm2: Math.round(area * 1000) / 1000 };
+}
+
+export async function agentRemoveBc(id: string) {
+  const st = useStore.getState();
+  if (!st.bcs.some((b) => b.id === id)) throw new Error(`No load/support with id "${id}" (see list_loads).`);
+  st.removeBc(id);
+  return { removed: id };
+}
+
+export async function agentClearBcs() {
+  const set = useStore.setState as unknown as SetState;
+  const get = useStore.getState as () => AppState;
+  const n = useStore.getState().bcs.length;
+  pristineBcId = null;
+  useStore.setState({ bcs: [], activeBcId: null });
+  markResultsStale(set, get, "loads");
+  await pushBcs(get);
+  pushBcGlyphs(get, null);
+  appendLog(set, `AI assistant: cleared ${n} load/support entr${n === 1 ? "y" : "ies"}`);
+  return { cleared: n };
+}
+
+function agentFacesOfTris(st: AppState, tris: Uint32Array): number[] {
+  const { ids } = agentPatches(st);
+  const out = new Set<number>();
+  for (const t of tris) if (t < ids.length) out.add(ids[t]);
+  return [...out].sort((a, b) => a - b);
+}
+
+export function agentListBcs() {
+  const st = useStore.getState();
+  return st.bcs
+    .filter((b) => b.tris.length > 0 || b.kind === "accel")
+    .map((b) => ({
+      id: b.id,
+      name: b.name,
+      kind: b.kind,
+      faces: b.tris.length ? agentFacesOfTris(st, b.tris) : [],
+      ...(b.force ? { forceN: b.force } : {}),
+      ...(b.pressure != null && b.kind === "pressure" ? { pressureMpa: b.pressure } : {}),
+      ...(b.moment ? { momentNmm: b.moment } : {}),
+      ...(b.axes ? { axes: b.axes, dispMm: b.disp } : {}),
+      ...(b.accel ? { accelMmS2: b.accel } : {}),
+    }));
+}
+
+/** Sanity check an assistant can run before the user optimizes: supports
+ *  present, loads present, net applied force / moment, and warnings. */
+export function agentCheckSetup() {
+  const st = useStore.getState();
+  const warnings: string[] = [];
+  const bcs = st.bcs.filter((b) => b.tris.length > 0);
+  const supports = bcs.filter((b) => ["fixed", "frictionless", "displacement", "cylindrical", "elastic"].includes(b.kind));
+  const loads = bcs.filter((b) => ["force", "pressure", "moment", "bearing"].includes(b.kind));
+  if (!st.model) return { ok: false, warnings: ["No model loaded."], supports: 0, loads: 0 };
+  if (supports.length === 0) warnings.push("No support: the part is free-floating — add a fixed support.");
+  if (loads.length === 0) warnings.push("No load: add a force, pressure or moment.");
+  const pos = st.model.positions;
+  const net: [number, number, number] = [0, 0, 0];
+  for (const b of loads) {
+    if (b.kind === "force" || b.kind === "bearing") {
+      if (b.force) for (let d = 0; d < 3; d++) net[d] += b.force[d];
+    } else if (b.kind === "pressure" && b.pressure != null) {
+      for (const t of b.tris) {
+        const o = 9 * t;
+        const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+        const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+        // positive pressure pushes onto the surface: force = -p · (area · outward normal)
+        net[0] -= b.pressure * ((uy * vz - uz * vy) / 2);
+        net[1] -= b.pressure * ((uz * vx - ux * vz) / 2);
+        net[2] -= b.pressure * ((ux * vy - uy * vx) / 2);
+      }
+    }
+  }
+  const r = (x: number) => Math.round(x * 1000) / 1000;
+  const mag = Math.hypot(...net);
+  const [x0, y0, z0, x1, y1, z1] = st.model.bbox;
+  const diag = Math.hypot(x1 - x0, y1 - y0, z1 - z0);
+  const heavy = bcs.some((b) => b.force && Math.hypot(...b.force) > 5e5);
+  if (heavy) warnings.push("A force above 500 kN — check that the value is in N.");
+  return {
+    ok: warnings.length === 0,
+    supports: supports.length,
+    loads: loads.length,
+    netForceN: [r(net[0]), r(net[1]), r(net[2])],
+    netForceMagnitudeN: r(mag),
+    modelDiagonalMm: r(diag),
+    warnings,
+  };
+}
+
 // ---- assembly component list (multi-body activate / deactivate) ----
 
 /** One row of the component list. */
