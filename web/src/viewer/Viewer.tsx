@@ -126,6 +126,7 @@ export function Viewer() {
     sceneEvents.onOptShape = (p, i, d) => scene.setOptShape(p, i, d);
     sceneEvents.onResultSolid = (solid) => scene.setResultSolid(solid);
     sceneEvents.captureThumbnail = () => scene.captureThumbnail();
+    sceneEvents.captureForAgent = (o) => scene.captureForAgent(o);
     sceneEvents.onRegionVisibility = (vis) => scene.setRegionVisibility(vis);
     sceneEvents.onScalarField = (v, flip, signed, range) =>
       scene.setScalarField(v, flip ?? false, signed ?? false, range ?? null);

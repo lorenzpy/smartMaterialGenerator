@@ -30,7 +30,7 @@ await client.connect(transport);
 
 const text = (r) => r.content[0].text;
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["add_force", "add_moment", "add_pressure", "add_support", "check_setup", "clear_loads", "export", "get_model", "get_stiffness", "import_load_case", "import_model", "list_faces", "list_loads", "remove_load", "run_analysis", "run_optimization", "run_pipeline"]);
+assert.deepEqual(tools, ["add_force", "add_moment", "add_pressure", "add_support", "check_setup", "clear_loads", "export", "get_model", "get_stiffness", "get_viewport", "import_load_case", "import_model", "list_faces", "list_loads", "remove_load", "run_analysis", "run_optimization", "run_pipeline"]);
 
 // 1) no app connected -> clear, actionable error
 let r = await client.callTool({ name: "get_model", arguments: {} });
@@ -55,6 +55,8 @@ ws.on("message", (raw) => {
     ws.send(JSON.stringify({ id: m.id, progress: "Solving — iteration 5…" }));
     return setTimeout(() => ws.send(JSON.stringify({ id: m.id, result: { kind: "analysis", loads: [{ name: "Top", stiffness: 1234.5, stiffnessUnit: "N/mm" }] } })), 300);
   }
+  if (m.method === "get_viewport")
+    return ws.send(JSON.stringify({ id: m.id, result: { image: { dataBase64: Buffer.from("IMG").toString("base64"), mime: "image/jpeg", width: 900, height: 600 }, markers: [{ n: 1, id: "bc3" }], views: [{ name: "iso", mmPerPixel: 0.08 }], readingGuide: "x" } }));
   if (m.method === "export") return ws.send(JSON.stringify({ id: m.id, result: { name: `part_${m.params.kind}.filasim`, mime: "x", sizeBytes: 5, dataBase64: Buffer.from("hello").toString("base64") } }));
   ws.send(JSON.stringify({ id: m.id, result: { echo: m.method, params: m.params } }));
 });
@@ -106,6 +108,16 @@ r = await client.callTool({ name: "import_model", arguments: { path: path.join(w
 assert.deepEqual(JSON.parse(text(r)).files, [["part.stl", 19]]);
 r = await client.callTool({ name: "import_load_case", arguments: { path: path.join(work, "part.stl") } });
 assert.match(text(r), /Fusion \.sdz/);
+
+// 5b2) viewport: an image block plus a JSON text block
+r = await client.callTool({ name: "get_viewport", arguments: { view: "sheet", faceLabels: true } });
+assert.equal(r.content[0].type, "image");
+assert.equal(r.content[0].mimeType, "image/jpeg");
+assert.equal(Buffer.from(r.content[0].data, "base64").toString(), "IMG");
+assert.equal(JSON.parse(r.content[1].text).markers[0].id, "bc3");
+assert.equal(calls.at(-1).params.view, "sheet");
+r = await client.callTool({ name: "get_viewport", arguments: { view: "diagonal" } }).catch((e) => ({ isError: true, content: [{ text: String(e) }] }));
+assert.equal(r.isError, true);
 
 // 5c) export lands in the export folder, never outside it
 r = await client.callTool({ name: "export", arguments: { kind: "project", filename: "../../evil" } });

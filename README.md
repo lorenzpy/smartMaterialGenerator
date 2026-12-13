@@ -108,6 +108,7 @@ in step 2 before running anything. Tested with one sample file only.
 An MCP server in [`mcp/`](mcp/README.md) lets an AI assistant read the model's faces and
 place supports, forces, pressures and moments through the running app (local only,
 opt-in switch in the Loads step). See [mcp/README.md](mcp/README.md).
+The tool `get_viewport` returns annotated views (loads, face ids, scale bar, result legend) for the assistant.
 
 ## Known limits
 

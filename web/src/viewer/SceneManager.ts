@@ -13,7 +13,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { Bc, LoadedModel, ReactionDisplay } from "../types";
 import type { Tool, ViewMode } from "../store";
-import { ramp } from "./colormaps";
+import { ramp, jet } from "./colormaps";
 import type { OptRegion } from "../engine/EngineClient";
 import { BC_COLORS, ColorManager } from "./ColorManager";
 import { GizmoController } from "./GizmoController";
@@ -53,6 +53,56 @@ function pngBytesFromCanvas(c: HTMLCanvasElement): Uint8Array | null {
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+/** Overlay items the AI-oriented capture draws on top of the 3D render. */
+export interface AgentMarker {
+  label: string;
+  world: [number, number, number];
+  /** Force direction: draws an arrow from the marker. */
+  dir?: [number, number, number];
+  color: string;
+}
+export interface AgentFaceLabel {
+  id: number;
+  world: [number, number, number];
+  normal: [number, number, number];
+}
+export interface AgentLegend {
+  title: string;
+  unit: string;
+  min: number;
+  max: number;
+  /** Safety-factor fields flip the ramp (red = critical low). */
+  flip: boolean;
+}
+export interface AgentCaptureOpts {
+  /** Presets to render; "current" keeps the live camera. >1 view makes a 2×2 sheet. */
+  views: (CameraView | "current")[];
+  maxDim: number;
+  format: "jpeg" | "png";
+  markers: AgentMarker[];
+  faces: AgentFaceLabel[];
+  legend: AgentLegend | null;
+}
+export interface AgentCaptureView {
+  name: string;
+  /** Tile rectangle inside the image, pixels. */
+  rect: { x: number; y: number; w: number; h: number };
+  mmPerPixel: number;
+  /** Unit vectors in world space. */
+  towardCamera: [number, number, number];
+  screenRight: [number, number, number];
+  screenUp: [number, number, number];
+  markers: { label: string; px: number; py: number; visible: boolean }[];
+  faceLabels: number[];
+}
+export interface AgentCapture {
+  dataBase64: string;
+  mime: string;
+  width: number;
+  height: number;
+  views: AgentCaptureView[];
 }
 
 export interface SceneCallbacks {
@@ -2702,6 +2752,256 @@ export class SceneManager {
     } catch {
       return null;
     }
+  }
+
+
+  /** AI-oriented capture of the viewport: renders one or four camera presets
+   *  off the live canvas, then annotates the image (numbered load markers and
+   *  force arrows, face ids, axes triad, scale bar, colour legend) so an
+   *  assistant can read positions and values without hover or DOM labels.
+   *  The user's camera is restored afterwards. Null if the viewport has no size. */
+  captureForAgent(opts: AgentCaptureOpts): AgentCapture | null {
+    const r = this.renderer;
+    if (!r || !this.camera || !this.controls || this.viewW <= 0 || this.viewH <= 0) return null;
+    const cam = this.camera;
+    const saved = {
+      pos: cam.position.clone(),
+      up: cam.up.clone(),
+      zoom: cam.zoom,
+      half: this.orthoHalf,
+      target: this.controls.target.clone(),
+      near: cam.near,
+      far: cam.far,
+    };
+    const n = opts.views.length;
+    const cols = n > 1 ? 2 : 1;
+    const rows = n > 1 ? Math.ceil(n / 2) : 1;
+    const aspect = this.viewW / this.viewH;
+    // Tile size: the whole image fits maxDim on its longer side.
+    let tw = Math.floor(opts.maxDim / cols);
+    let th = Math.round(tw / aspect);
+    if (th * rows > opts.maxDim) {
+      th = Math.floor(opts.maxDim / rows);
+      tw = Math.round(th * aspect);
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = tw * cols;
+    canvas.height = th * rows;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = "#dedcd6";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const outViews: AgentCaptureView[] = [];
+    const v3 = new THREE.Vector3();
+    try {
+      opts.views.forEach((view, vi) => {
+        if (view !== "current") this.setCameraView(view);
+        cam.updateMatrixWorld();
+        cam.updateProjectionMatrix();
+        r.setScissorTest(false);
+        r.setViewport(0, 0, this.viewW, this.viewH);
+        r.clear();
+        r.render(this.scene, cam);
+        const ox = (vi % cols) * tw;
+        const oy = Math.floor(vi / cols) * th;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(ox, oy, tw, th);
+        ctx.clip();
+        ctx.drawImage(r.domElement, 0, 0, r.domElement.width, r.domElement.height, ox, oy, tw, th);
+
+        const right = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+        const up = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+        const toCam = cam.position.clone().sub(this.controls.target).normalize();
+        const toPx = (w: [number, number, number]) => {
+          v3.set(w[0], w[1], w[2]).project(cam);
+          return {
+            x: ox + (v3.x * 0.5 + 0.5) * tw,
+            y: oy + (1 - (v3.y * 0.5 + 0.5)) * th,
+            inside: Math.abs(v3.x) <= 1 && Math.abs(v3.y) <= 1,
+          };
+        };
+        const mmPerPixel = (cam.top - cam.bottom) / cam.zoom / th;
+        const fs = Math.max(11, Math.round(th / 38));
+        ctx.font = `600 ${fs}px sans-serif`;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "center";
+        const halo = (text: string, x: number, y: number, fill: string) => {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "rgba(255,255,255,0.92)";
+          ctx.strokeText(text, x, y);
+          ctx.fillStyle = fill;
+          ctx.fillText(text, x, y);
+        };
+
+        // Face ids (front-facing faces only; backs would just be clutter).
+        const faceDrawn: number[] = [];
+        ctx.font = `500 ${Math.max(9, fs - 3)}px sans-serif`;
+        for (const f of opts.faces) {
+          const facing = f.normal[0] * toCam.x + f.normal[1] * toCam.y + f.normal[2] * toCam.z;
+          if (facing < 0.2) continue;
+          const p = toPx(f.world);
+          if (!p.inside) continue;
+          halo(String(f.id), p.x, p.y, "#334155");
+          faceDrawn.push(f.id);
+        }
+
+        // Load / support markers with force arrows.
+        ctx.font = `700 ${fs}px sans-serif`;
+        const markerOut: AgentCaptureView["markers"] = [];
+        const arrowLen = this.bboxDiag * 0.16;
+        for (const m of opts.markers) {
+          const p = toPx(m.world);
+          if (m.dir && p.inside) {
+            const l = Math.hypot(m.dir[0], m.dir[1], m.dir[2]) || 1;
+            const tip = toPx([
+              m.world[0] + (m.dir[0] / l) * arrowLen,
+              m.world[1] + (m.dir[1] / l) * arrowLen,
+              m.world[2] + (m.dir[2] / l) * arrowLen,
+            ]);
+            const ang = Math.atan2(tip.y - p.y, tip.x - p.x);
+            ctx.strokeStyle = m.color;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(tip.x, tip.y);
+            ctx.stroke();
+            ctx.fillStyle = m.color;
+            ctx.beginPath();
+            ctx.moveTo(tip.x, tip.y);
+            ctx.lineTo(tip.x - 9 * Math.cos(ang - 0.4), tip.y - 9 * Math.sin(ang - 0.4));
+            ctx.lineTo(tip.x - 9 * Math.cos(ang + 0.4), tip.y - 9 * Math.sin(ang + 0.4));
+            ctx.closePath();
+            ctx.fill();
+          }
+          if (p.inside) {
+            const rad = fs * 0.8;
+            ctx.fillStyle = m.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(m.label, p.x, p.y + 0.5);
+          }
+          markerOut.push({ label: m.label, px: Math.round(p.x - ox), py: Math.round(p.y - oy), visible: p.inside });
+        }
+
+        // Axes triad (bottom-left) + view name (top-left).
+        const cx = ox + 38;
+        const cy = oy + th - 38;
+        const axes: [string, [number, number, number], string][] = [
+          ["X", [1, 0, 0], "#d33"],
+          ["Y", [0, 1, 0], "#2a2"],
+          ["Z", [0, 0, 1], "#27c"],
+        ];
+        ctx.lineWidth = 2.5;
+        for (const [name, a, col] of axes) {
+          const dx = a[0] * right.x + a[1] * right.y + a[2] * right.z;
+          const dy = a[0] * up.x + a[1] * up.y + a[2] * up.z;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.08) {
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+            continue; // axis points at / away from the viewer
+          }
+          ctx.strokeStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + dx * 26, cy - dy * 26);
+          ctx.stroke();
+          ctx.font = `700 ${Math.max(10, fs - 1)}px sans-serif`;
+          halo(name, cx + dx * 34, cy - dy * 34, col);
+        }
+        ctx.font = `700 ${fs}px sans-serif`;
+        ctx.textAlign = "left";
+        halo(view === "current" ? "current view" : view === "default" ? "iso" : view, ox + 8, oy + fs, "#111827");
+        ctx.textAlign = "center";
+
+        // Scale bar (bottom-center): a round number of mm ≈ 20 % of the width.
+        const target = mmPerPixel * tw * 0.2;
+        const pow = Math.pow(10, Math.floor(Math.log10(target)));
+        const nice = [1, 2, 5, 10].map((k) => k * pow).reduce((a, b) => (Math.abs(b - target) < Math.abs(a - target) ? b : a));
+        const barPx = nice / mmPerPixel;
+        const bx = ox + tw / 2 - barPx / 2;
+        const by = oy + th - 14;
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + barPx, by);
+        ctx.moveTo(bx, by - 4);
+        ctx.lineTo(bx, by + 4);
+        ctx.moveTo(bx + barPx, by - 4);
+        ctx.lineTo(bx + barPx, by + 4);
+        ctx.stroke();
+        ctx.font = `600 ${Math.max(10, fs - 1)}px sans-serif`;
+        halo(`${nice} mm`, bx + barPx / 2, by - 11, "#111827");
+
+        // Colour legend (right edge), once per image.
+        if (opts.legend && vi === 0) {
+          const lg = opts.legend;
+          const bw = Math.max(12, Math.round(tw / 45));
+          const bh = Math.round(th * 0.55);
+          const lx = ox + tw - bw - Math.round(tw * 0.1);
+          const ly = oy + Math.round(th * 0.2);
+          for (let i = 0; i < bh; i++) {
+            let t = 1 - i / (bh - 1);
+            if (lg.flip) t = 1 - t;
+            const c = jet(t);
+            ctx.fillStyle = `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)})`;
+            ctx.fillRect(lx, ly + i, bw, 1);
+          }
+          ctx.strokeStyle = "#111827";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(lx, ly, bw, bh);
+          const fmt = (x: number) => (Math.abs(x) >= 1000 || (x !== 0 && Math.abs(x) < 0.01) ? x.toExponential(2) : Number(x.toPrecision(3)).toString());
+          ctx.textAlign = "right";
+          ctx.font = `600 ${Math.max(10, fs - 1)}px sans-serif`;
+          halo(fmt(lg.max), lx - 4, ly, "#111827");
+          halo(fmt((lg.max + lg.min) / 2), lx - 4, ly + bh / 2, "#111827");
+          halo(fmt(lg.min), lx - 4, ly + bh, "#111827");
+          halo(`${lg.title}${lg.unit ? " [" + lg.unit + "]" : ""}`, lx + bw, ly - fs, "#111827");
+          ctx.textAlign = "center";
+        }
+        ctx.restore();
+
+        outViews.push({
+          name: view === "default" ? "iso" : view,
+          rect: { x: ox, y: oy, w: tw, h: th },
+          mmPerPixel: Math.round(mmPerPixel * 1e4) / 1e4,
+          towardCamera: [toCam.x, toCam.y, toCam.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          screenRight: [right.x, right.y, right.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          screenUp: [up.x, up.y, up.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          markers: markerOut,
+          faceLabels: faceDrawn,
+        });
+      });
+    } finally {
+      cam.position.copy(saved.pos);
+      cam.up.copy(saved.up);
+      cam.zoom = saved.zoom;
+      cam.near = saved.near;
+      cam.far = saved.far;
+      this.orthoHalf = saved.half;
+      this.controls.target.copy(saved.target);
+      this.updateFrustum();
+      cam.lookAt(saved.target);
+      this.controls.update();
+    }
+    const mime = opts.format === "png" ? "image/png" : "image/jpeg";
+    const url = canvas.toDataURL(mime, 0.86);
+    return {
+      dataBase64: url.slice(url.indexOf(",") + 1),
+      mime,
+      width: canvas.width,
+      height: canvas.height,
+      views: outViews,
+    };
   }
 
   /** Multi-material fork: show one colored surface per material in place of

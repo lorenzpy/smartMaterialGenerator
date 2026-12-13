@@ -16,11 +16,13 @@ import {
   agentRemoveBc,
   agentRunAnalysis,
   agentRunOptimization,
+  agentViewport,
   agentStiffnessReport,
   useStore,
   type AgentBcSpec,
   type AgentExportKind,
   type AgentFace,
+  type AgentViewportOpts,
 } from "../store";
 
 export type BridgeStatus = "off" | "connecting" | "connected";
@@ -106,6 +108,8 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       return agentRunAnalysis(params as { asPrinted?: boolean; infillPct?: number });
     case "run_optimization":
       return agentRunOptimization(params as { budgetPct?: number; mode?: "graded" | "binary" | "solid" });
+    case "get_viewport":
+      return agentViewport(params as AgentViewportOpts);
     case "get_results":
       return agentStiffnessReport();
     case "export":

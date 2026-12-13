@@ -62,6 +62,7 @@ The port is remembered in the browser.
 | `run_analysis` | verify the setup with a static solve; returns the stiffness report (below) |
 | `run_optimization` | optimize infill/shape for the loads and verify it; returns mass, levels, stiffness vs. solid/uniform |
 | `get_stiffness` | the stiffness report of the solution currently in the app, no new solve |
+| `get_viewport` | annotated picture of the 3D view (see below) |
 | `export` | `project` (model + **all loads/supports**, load steps, settings), `project_with_results`, `slicer_3mf`, `shape_stl`, `modifiers_zip` → file in the export folder |
 | `run_pipeline` | all of the above in one call; writes the files and a JSON report |
 
@@ -131,3 +132,22 @@ assistant calls `get_model`, `list_faces` (normalNear ±Z), `add_support`,
 - Tests: `npm test` (server with a simulated app) and, with the app running,
   `node web/scripts/e2e-agent.mjs <app-url>` (loads) and
   `OPT=1 node web/scripts/e2e-pipeline.mjs <app-url> <model.step> <case.sdz>` (whole pipeline).
+
+
+## Viewport for the assistant (`get_viewport`)
+
+Returns an image content block plus a JSON block. Arguments (all optional):
+`view` (`current`, `iso`, `front`, `back`, `top`, `bottom`, `left`, `right`, `sheet` = iso/front/top/right in one image),
+`mode` (`setup`, `result`, ...), `field` (`u`, `vm`, `sf`, ... ; needs a result in the app),
+`loads` (draw markers, default true), `faceLabels` (face ids from `list_faces`, largest 60 faces, front-facing only),
+`maxDim` (longest image side in px), `format` (`jpeg`, `png`).
+
+What is drawn: numbered discs per load (blue = support, orange = force/bearing with arrow,
+violet = pressure, green = moment), an axes triad, a scale bar in mm, and a colour legend with
+numeric range for result fields. The JSON block lists the markers (number, name, kind), the legend text,
+and per view `mmPerPixel`, the viewing direction and the screen axes in model coordinates, so pixel
+positions can be converted to mm.
+
+Notes: `mode`/`field` change the visible view in the app; the camera is restored afterwards.
+Face labels overlap in views that look along thin parts (front/right); use `top` or `iso` for labelled faces.
+The support marker sits at the centroid of its faces and can lie outside the material for ring-shaped faces.

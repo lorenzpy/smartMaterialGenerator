@@ -86,6 +86,7 @@ import {
 } from "./infillProps";
 import { shrinkFromPhysics, ROOM_TEMP_C } from "./materials";
 import { fitCylinderFromSelection } from "./cylinderFit";
+import type { AgentCapture, AgentCaptureOpts, CameraView } from "./viewer/SceneManager";
 import { CONTOUR_BANDS, CONTOUR_BANDS_MIN, CONTOUR_BANDS_MAX, jet, bandHexColors } from "./viewer/colormaps";
 import {
   type QuantityKind,
@@ -2001,6 +2002,8 @@ export interface SceneEvents {
   onResultSolid?: (solid: boolean) => void;
   /** Snapshot the current view to a square PNG for the 3MF plate thumbnail. */
   captureThumbnail?: () => Uint8Array | null;
+  /** AI-oriented annotated viewport capture (MCP bridge). */
+  captureForAgent?: (o: AgentCaptureOpts) => AgentCapture | null;
   onViewState?: (mode: ViewMode, deformScale: number) => void;
   onVoxelMesh?: (
     hull: Float32Array | null,
@@ -2959,6 +2962,205 @@ export async function agentExport(kind: AgentExportKind) {
   const f = out[0];
   if (!f) throw new Error("The export produced no file.");
   return { name: f.name, mime: f.mime, sizeBytes: f.bytes.length, dataBase64: bytesToB64(f.bytes) };
+}
+
+// ---- Agent API: viewport for the assistant ---------------------------------
+
+export interface AgentViewportOpts {
+  view?: "iso" | "front" | "back" | "left" | "right" | "top" | "bottom" | "current" | "sheet";
+  /** "setup" shows the part with loads; "result" the colored result view. */
+  mode?: "setup" | "result";
+  /** Result field to show (see RESULT_FIELDS values, e.g. "u", "vm", "sf"); implies mode "result". */
+  field?: string;
+  /** Draw numbered load/support markers and force arrows (default true). */
+  loads?: boolean;
+  /** Draw face ids on front-facing faces (default false). */
+  faceLabels?: boolean;
+  minFaceAreaMm2?: number;
+  /** Longest image side in px (default 900; sheet 1400). */
+  maxDim?: number;
+  format?: "jpeg" | "png";
+}
+
+const AGENT_VIEWS: Record<string, CameraView> = {
+  iso: "default",
+  front: "front",
+  back: "behind",
+  left: "left",
+  right: "right",
+  top: "top",
+  bottom: "bottom",
+};
+
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+/** Face anchors: a point ON each face (the triangle nearest its centroid) with that
+ *  triangle's normal — curved faces have centroids inside the part. */
+function agentFaceAnchors(st: AppState, faces: AgentFace[]) {
+  const { ids } = agentPatches(st);
+  const pos = st.model!.positions;
+  const cen = new Map(faces.map((f) => [f.id, f.centroid]));
+  const best = new Map<number, { d: number; p: [number, number, number]; n: [number, number, number] }>();
+  for (let t = 0; t < ids.length; t++) {
+    const c = cen.get(ids[t]);
+    if (!c) continue;
+    const o = 9 * t;
+    const px = (pos[o] + pos[o + 3] + pos[o + 6]) / 3;
+    const py = (pos[o + 1] + pos[o + 4] + pos[o + 7]) / 3;
+    const pz = (pos[o + 2] + pos[o + 5] + pos[o + 8]) / 3;
+    const d = (px - c[0]) ** 2 + (py - c[1]) ** 2 + (pz - c[2]) ** 2;
+    const cur = best.get(ids[t]);
+    if (cur && cur.d <= d) continue;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    best.set(ids[t], { d, p: [px, py, pz], n: [nx / l, ny / l, nz / l] });
+  }
+  return best;
+}
+
+/** Area-weighted centroid and outward normal of a triangle selection. */
+function selectionPoint(st: AppState, tris: Uint32Array) {
+  const pos = st.model!.positions;
+  const c = [0, 0, 0];
+  const n = [0, 0, 0];
+  let area = 0;
+  for (const t of tris) {
+    const o = 9 * t;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    const a = Math.hypot(nx, ny, nz);
+    area += a;
+    n[0] += nx; n[1] += ny; n[2] += nz;
+    for (let d = 0; d < 3; d++) c[d] += (a * (pos[o + d] + pos[o + 3 + d] + pos[o + 6 + d])) / 3;
+  }
+  const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+  return {
+    world: [c[0] / (area || 1), c[1] / (area || 1), c[2] / (area || 1)] as [number, number, number],
+    normal: [n[0] / nl, n[1] / nl, n[2] / nl] as [number, number, number],
+  };
+}
+
+const MARKER_COLOR: Record<string, string> = {
+  fixed: "#1d4ed8",
+  frictionless: "#1d4ed8",
+  displacement: "#1d4ed8",
+  cylindrical: "#1d4ed8",
+  elastic: "#1d4ed8",
+  force: "#ea580c",
+  bearing: "#ea580c",
+  pressure: "#7c3aed",
+  moment: "#059669",
+};
+
+/** Annotated, token-efficient picture of the viewport plus everything needed to
+ *  read it numerically (pixel → mm, marker table, legend). */
+export async function agentViewport(o: AgentViewportOpts = {}) {
+  const st0 = useStore.getState();
+  if (!st0.model) throw new Error("No model loaded.");
+  if (!sceneEvents.captureForAgent) throw new Error("The 3D viewport is not available (hidden tab?).");
+  const view = o.view ?? "iso";
+  if (view !== "current" && view !== "sheet" && !AGENT_VIEWS[view]) throw new Error(`Unknown view "${view}".`);
+  const wantResult = o.mode === "result" || !!o.field;
+  if (wantResult && !st0.hasResult && !st0.optSummary)
+    throw new Error("No results yet — run run_analysis or run_optimization first, or use mode \"setup\".");
+  if (o.mode === "setup" && st0.viewMode !== "setup") await st0.setViewMode("setup");
+  if (wantResult && st0.viewMode !== "deformed") await st0.setViewMode("deformed");
+  if (o.field) {
+    if (!RESULT_FIELDS.some((f) => f.value === o.field))
+      throw new Error(`Unknown field "${o.field}". Use one of: ${RESULT_FIELDS.map((f) => f.value).join(", ")}.`);
+    await useStore.getState().setResultField(o.field);
+  }
+  await nextFrame();
+  await nextFrame();
+  const st = useStore.getState();
+
+  // Markers: one per load/support, numbered in list order.
+  const bcs = effectiveBcs(st.bcs, activeStep(st)).filter((b) => b.tris.length > 0 && !b.bodyOff);
+  const showLoads = o.loads !== false;
+  const markerInfo = bcs.map((b, i) => {
+    const g = selectionPoint(st, b.tris);
+    const dir =
+      b.kind === "force" || b.kind === "bearing"
+        ? b.force
+        : b.kind === "pressure" && b.pressure != null
+          ? ((b.pressure >= 0 ? g.normal.map((v) => -v) : g.normal) as [number, number, number])
+          : undefined;
+    return { n: i + 1, bc: b, world: g.world, dir };
+  });
+  const faceList = o.faceLabels ? agentFaces() : [];
+  const minArea = o.minFaceAreaMm2 ?? 0;
+  const labelFaces = faceList
+    .filter((f) => f.areaMm2 >= minArea)
+    .sort((a, b) => b.areaMm2 - a.areaMm2)
+    .slice(0, 60);
+  const anchors = o.faceLabels ? agentFaceAnchors(st, labelFaces) : new Map();
+
+  // Legend of the active result field.
+  let legend: AgentCaptureOpts["legend"] = null;
+  let legendText: string | null = null;
+  if (st.viewMode === "deformed" && st.hasResult && st.resultField !== "reaction") {
+    const lo = st.legendMin ?? st.fieldRange?.min;
+    const hi = st.legendMax ?? st.fieldRange?.max;
+    if (typeof lo === "number" && typeof hi === "number" && hi > lo) {
+      const def = RESULT_FIELDS.find((f) => f.value === st.resultField);
+      legend = { title: def?.label ?? st.resultField, unit: def?.unit ?? "", min: lo, max: hi, flip: st.resultField.startsWith("sf") };
+      legendText = `${legend.title}: blue = ${sig(lo)}, red = ${sig(hi)} ${legend.unit}`.trim() + (legend.flip ? " (flipped: red = low = critical)" : "");
+    }
+  }
+
+  const views: (CameraView | "current")[] =
+    view === "sheet" ? ["default", "front", "top", "right"] : view === "current" ? ["current"] : [AGENT_VIEWS[view]];
+  const cap = sceneEvents.captureForAgent({
+    views,
+    maxDim: Math.min(2000, Math.max(300, o.maxDim ?? (view === "sheet" ? 1400 : 900))),
+    format: o.format ?? "jpeg",
+    markers: showLoads
+      ? markerInfo.map((m) => ({
+          label: String(m.n),
+          world: m.world,
+          dir: m.dir,
+          color: MARKER_COLOR[m.bc.kind] ?? "#64748b",
+        }))
+      : [],
+    faces: labelFaces.flatMap((f) => {
+      const a = anchors.get(f.id);
+      return a ? [{ id: f.id, world: a.p, normal: a.n }] : [];
+    }),
+    legend,
+  });
+  if (!cap) throw new Error("The viewport has no size (is the 3D view visible?).");
+
+  return {
+    image: { dataBase64: cap.dataBase64, mime: cap.mime, width: cap.width, height: cap.height },
+    state: {
+      viewMode: st.viewMode,
+      resultField: st.viewMode === "deformed" ? st.resultField : null,
+      deformScale: st.viewMode === "deformed" ? st.deformScale : null,
+      material: st.material.name,
+    },
+    legend: legendText,
+    views: cap.views,
+    markers: markerInfo.map((m) => ({
+      n: m.n,
+      id: m.bc.id,
+      name: m.bc.name,
+      kind: m.bc.kind,
+      faces: agentFacesOfTris(st, m.bc.tris),
+      colour: MARKER_COLOR[m.bc.kind] ?? "grey",
+      ...(m.bc.force ? { forceN: m.bc.force } : {}),
+      ...(m.bc.kind === "pressure" ? { pressureMpa: m.bc.pressure } : {}),
+      ...(m.bc.kind === "moment" ? { momentNmm: m.bc.moment } : {}),
+      worldMm: m.world.map((v) => Math.round(v * 100) / 100),
+    })),
+    readingGuide:
+      "Numbered discs = loads/supports (blue = support, orange = force with arrow in force direction, violet = pressure, green = moment); the number matches `markers`. " +
+      "Small grey-blue numbers on faces (if enabled) are face ids for add_support/add_force. Bottom-left triad = world X (red), Y (green), Z (blue = build direction); " +
+      "a dot means that axis points at or away from you. Bottom bar = scale in mm. Colour bar (result views) = field range. " +
+      "To convert a pixel to mm use `views[i].mmPerPixel` (orthographic; 1 px = that many mm in the image plane) with `screenRight`/`screenUp` as the world directions of image x and up.",
+  };
 }
 
 // ---- assembly component list (multi-body activate / deactivate) ----

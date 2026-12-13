@@ -313,6 +313,38 @@ export function buildServer() {
     tool("check_setup")
   );
 
+  server.registerTool(
+    "get_viewport",
+    {
+      description:
+        'See the 3D viewport as an annotated image plus numbers. Returns a picture (loads/supports as numbered discs, force arrows, optional face ids, axes triad, scale bar, colour legend for results) and a JSON text with the pixel-to-mm scale, camera axes, a marker table (number -> load id, faces, values) and a reading guide. view: "iso" (default), front/back/left/right/top/bottom, "current" (the user\'s camera) or "sheet" (iso + front + top + right in one image — cheapest way to understand the part). Use faceLabels to read face ids off the picture before add_support/add_force. mode "result" or field (e.g. "u" displacement, "vm" von Mises, "sf" safety factor) shows a result after run_analysis/run_optimization. Note: mode/field switch the app\'s view; the camera is restored.',
+      inputSchema: {
+        view: z.enum(["iso", "front", "back", "left", "right", "top", "bottom", "current", "sheet"]).optional(),
+        mode: z.enum(["setup", "result"]).optional(),
+        field: z.string().max(12).optional().describe('Result field id, e.g. "u", "vm", "sf", "s1", "reaction"'),
+        loads: z.boolean().optional().describe("Draw numbered load/support markers (default true)"),
+        faceLabels: z.boolean().optional().describe("Draw face ids on front-facing faces (default false)"),
+        minFaceAreaMm2: z.number().nonnegative().optional().describe("Skip small faces when labelling"),
+        maxDim: z.number().int().min(300).max(2000).optional().describe("Longest image side in px (default 900, sheet 1400)"),
+        format: z.enum(["jpeg", "png"]).optional().describe("Default jpeg (smaller)"),
+      },
+    },
+    async (args, extra) => {
+      try {
+        const r = await callApp("get_viewport", args, { silenceMs: TIMEOUT_MS * 2, onProgress: progressSink(extra) });
+        const { image, ...rest } = r;
+        return {
+          content: [
+            { type: "image", data: image.dataBase64, mimeType: image.mime },
+            { type: "text", text: JSON.stringify({ image: { width: image.width, height: image.height, mime: image.mime }, ...rest }, null, 2) },
+          ],
+        };
+      } catch (e) {
+        return asError(e);
+      }
+    }
+  );
+
   // ---- pipeline tools -------------------------------------------------------
   const LONG = { silenceMs: SILENCE_MS };
 
