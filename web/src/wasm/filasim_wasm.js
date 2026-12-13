@@ -585,6 +585,37 @@ export class Model {
         return v1;
     }
     /**
+     * Stiffness of the current ANALYSIS solution as seen by each applied load:
+     * a JSON object `{ complianceNmm, strainEnergyNmm, loads: [...] }`. One
+     * `loads` entry per current BC in `bcs` order — `null` for supports.
+     * For a load: its resultant force (N) and moment about the mean node
+     * (N·mm), the WORK it does on the solution `w = Σ f·u` (N·mm), the
+     * force-weighted mean displacement (mm), the peak displacement among its
+     * nodes, and the equivalent stiffness `k = |F|² / w` (N/mm; for a pure
+     * couple `|M|² / w`, N·mm/rad). For a single load `w = F·δ`, so `k` is the
+     * familiar F/δ along the load. `compliance` is the work of ALL forces
+     * (loads + self-weight): 2 × strain energy.
+     * @returns {string}
+     */
+    load_stiffness() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.model_load_stiffness(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Number of mesh objects found in the imported file (UI warns when >1).
      * @returns {number}
      */

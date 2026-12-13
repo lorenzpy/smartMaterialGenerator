@@ -224,6 +224,19 @@ export class Model {
      */
     layer_sf_voxel_field(a: number, b: number, c: number, ids: Array<any>): Float32Array;
     /**
+     * Stiffness of the current ANALYSIS solution as seen by each applied load:
+     * a JSON object `{ complianceNmm, strainEnergyNmm, loads: [...] }`. One
+     * `loads` entry per current BC in `bcs` order — `null` for supports.
+     * For a load: its resultant force (N) and moment about the mean node
+     * (N·mm), the WORK it does on the solution `w = Σ f·u` (N·mm), the
+     * force-weighted mean displacement (mm), the peak displacement among its
+     * nodes, and the equivalent stiffness `k = |F|² / w` (N/mm; for a pure
+     * couple `|M|² / w`, N·mm/rad). For a single load `w = F·δ`, so `k` is the
+     * familiar F/δ along the load. `compliance` is the work of ALL forces
+     * (loads + self-weight): 2 × strain energy.
+     */
+    load_stiffness(): string;
+    /**
      * Number of mesh objects found in the imported file (UI warns when >1).
      */
     mesh_object_count(): number;
@@ -706,6 +719,7 @@ export interface InitOutput {
     readonly model_inherent_strain_voxels: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly model_layer_sf_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly model_layer_sf_voxel_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
+    readonly model_load_stiffness: (a: number) => [number, number, number, number];
     readonly model_mesh_object_count: (a: number) => number;
     readonly model_mm_region_count: (a: number) => number;
     readonly model_mm_region_indices: (a: number, b: number) => [number, number];

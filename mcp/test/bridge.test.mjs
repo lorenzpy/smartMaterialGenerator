@@ -5,20 +5,32 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import WebSocket from "ws";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-const PORT = 18765;
+const work = mkdtempSync(path.join(tmpdir(), "filasim-mcp-test-"));
+const exportDir = path.join(work, "out");
+writeFileSync(path.join(work, "part.stl"), "solid x\nendsolid x\n");
+writeFileSync(path.join(work, "case.sdz"), "PK");
+writeFileSync(path.join(work, "notes.txt"), "no");
+
+const PORT = 20000 + Math.floor(Math.random() * 20000);
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [fileURLToPath(new URL("../server.mjs", import.meta.url))],
-  env: { ...process.env, FILASIM_PORT: String(PORT), FILASIM_TIMEOUT_MS: "2000" },
+  env: { ...process.env, FILASIM_PORT: String(PORT), FILASIM_TIMEOUT_MS: "2000", FILASIM_SILENCE_MS: "1500", FILASIM_EXPORT_DIR: exportDir },
   stderr: "pipe",
 });
+transport.stderr?.on("data", (d) => process.stderr.write("[srv] " + d));
 const client = new Client({ name: "test", version: "0" });
+process.on("exit", () => { try { transport.close(); } catch {} });
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
 await client.connect(transport);
 
 const text = (r) => r.content[0].text;
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["add_force", "add_moment", "add_pressure", "add_support", "check_setup", "clear_loads", "get_model", "list_faces", "list_loads", "remove_load"]);
+assert.deepEqual(tools, ["add_force", "add_moment", "add_pressure", "add_support", "check_setup", "clear_loads", "export", "get_model", "get_stiffness", "import_load_case", "import_model", "list_faces", "list_loads", "remove_load", "run_analysis", "run_optimization", "run_pipeline"]);
 
 // 1) no app connected -> clear, actionable error
 let r = await client.callTool({ name: "get_model", arguments: {} });
@@ -35,7 +47,15 @@ ws.on("message", (raw) => {
   calls.push(m);
   if (m.method === "add_load" && m.params.kind === "force" && m.params.magnitudeN === 999)
     return ws.send(JSON.stringify({ id: m.id, error: "Unknown face id(s): 77 (see list_faces)." }));
-  if (m.method === "check_setup") return; // never answers -> timeout path
+  if (m.method === "check_setup" && calls.some((c) => c.method === "__silent")) return;
+  if (m.method === "check_setup" && globalThis.__silentCheck) return; // never answers -> timeout path
+  if (m.method === "import_files") return ws.send(JSON.stringify({ id: m.id, result: { files: m.params.files.map((f) => [f.name, Buffer.from(f.dataBase64, "base64").length]) } }));
+  if (m.method === "list_faces") return ws.send(JSON.stringify({ id: m.id, result: { total: 2, faces: [{ id: 11, areaMm2: 90 }, { id: 4, areaMm2: 40 }] } }));
+  if (m.method === "run_analysis") { // long call: progress first, then result
+    ws.send(JSON.stringify({ id: m.id, progress: "Solving — iteration 5…" }));
+    return setTimeout(() => ws.send(JSON.stringify({ id: m.id, result: { kind: "analysis", loads: [{ name: "Top", stiffness: 1234.5, stiffnessUnit: "N/mm" }] } })), 300);
+  }
+  if (m.method === "export") return ws.send(JSON.stringify({ id: m.id, result: { name: `part_${m.params.kind}.filasim`, mime: "x", sizeBytes: 5, dataBase64: Buffer.from("hello").toString("base64") } }));
   ws.send(JSON.stringify({ id: m.id, result: { echo: m.method, params: m.params } }));
 });
 await new Promise((r) => setTimeout(r, 200));
@@ -69,9 +89,61 @@ assert.equal(r.isError, true);
 assert.match(text(r), /Unknown face id/);
 
 // 5) timeout
+globalThis.__silentCheck = true;
 r = await client.callTool({ name: "check_setup", arguments: {} });
 assert.equal(r.isError, true);
 assert.match(text(r), /did not answer/);
+
+globalThis.__silentCheck = false;
+
+// 5b) import tools: type whitelist, then the file reaches the app as base64
+r = await client.callTool({ name: "import_model", arguments: { path: path.join(work, "notes.txt") } });
+assert.equal(r.isError, true);
+assert.match(text(r), /Model must be/);
+r = await client.callTool({ name: "import_model", arguments: { path: path.join(work, "nope.stl") } });
+assert.match(text(r), /File not found/);
+r = await client.callTool({ name: "import_model", arguments: { path: path.join(work, "part.stl") } });
+assert.deepEqual(JSON.parse(text(r)).files, [["part.stl", 19]]);
+r = await client.callTool({ name: "import_load_case", arguments: { path: path.join(work, "part.stl") } });
+assert.match(text(r), /Fusion \.sdz/);
+
+// 5c) export lands in the export folder, never outside it
+r = await client.callTool({ name: "export", arguments: { kind: "project", filename: "../../evil" } });
+const exported = JSON.parse(text(r));
+assert.ok(exported.path.startsWith(exportDir + path.sep), exported.path);
+assert.equal(readFileSync(exported.path, "utf8"), "hello");
+
+// 5d) whole pipeline: import -> loads picked by geometry -> analysis (with progress) -> export -> report
+const progress = [];
+r = await client.callTool(
+  {
+    name: "run_pipeline",
+    arguments: {
+      modelPath: path.join(work, "part.stl"),
+      loads: [
+        { kind: "fixed", select: { normalNear: { direction: [0, 0, -1] } } },
+        { kind: "force", select: { normalNear: { direction: [0, 0, 1] }, pick: "all" }, direction: "into_surface", magnitudeN: 40 },
+      ],
+      exports: ["project"],
+      name: "demo",
+    },
+  },
+  undefined,
+  { onprogress: (p) => progress.push(p.message), timeout: 20000 }
+);
+const pipe = JSON.parse(text(r));
+assert.equal(pipe.ok, true, text(r));
+const addCalls = calls.filter((c) => c.method === "add_load");
+assert.deepEqual(addCalls.at(-2).params.faces, [11], "largest matching face is picked by default");
+assert.deepEqual(addCalls.at(-1).params.faces, [11, 4], 'pick "all" takes every match');
+assert.equal(pipe.analysis.loads[0].stiffness, 1234.5);
+assert.ok(progress.some((m) => /Solving/.test(m)), "progress from the app is forwarded: " + progress.join("|"));
+assert.ok(existsSync(pipe.files[0].path));
+assert.equal(JSON.parse(readFileSync(pipe.reportPath, "utf8")).analysis.loads[0].stiffness, 1234.5);
+
+// pipeline stops at the failing step and still returns the partial result
+r = await client.callTool({ name: "run_pipeline", arguments: { modelPath: path.join(work, "notes.txt") } });
+assert.equal(r.isError, true);
 
 // 6) browser origin from a foreign site is refused
 const evil = new WebSocket(`ws://127.0.0.1:${PORT}`, { origin: "https://evil.example" });

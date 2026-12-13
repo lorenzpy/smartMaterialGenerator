@@ -8,11 +8,18 @@ import {
   agentAddBc,
   agentCheckSetup,
   agentClearBcs,
+  agentExport,
   agentFaces,
+  agentImportFiles,
   agentListBcs,
   agentModelInfo,
   agentRemoveBc,
+  agentRunAnalysis,
+  agentRunOptimization,
+  agentStiffnessReport,
+  useStore,
   type AgentBcSpec,
+  type AgentExportKind,
   type AgentFace,
 } from "../store";
 
@@ -93,6 +100,16 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       return agentClearBcs();
     case "check_setup":
       return agentCheckSetup();
+    case "import_files":
+      return agentImportFiles(params.files as { name: string; dataBase64: string }[]);
+    case "run_analysis":
+      return agentRunAnalysis(params as { asPrinted?: boolean; infillPct?: number });
+    case "run_optimization":
+      return agentRunOptimization(params as { budgetPct?: number; mode?: "graded" | "binary" | "solid" });
+    case "get_results":
+      return agentStiffnessReport();
+    case "export":
+      return agentExport(params.kind as AgentExportKind);
     default:
       throw new Error(`Unknown method "${method}".`);
   }
@@ -122,12 +139,22 @@ function connect() {
       return;
     }
     if (typeof msg.id !== "number" || typeof msg.method !== "string") return;
+    // Long calls (import, solve, optimize, export) report what the app is
+    // doing every few seconds, so the assistant can show progress and the
+    // client does not time the call out.
+    const id = msg.id;
+    const beat = window.setInterval(() => {
+      const busy = useStore.getState().busy;
+      if (busy && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id, progress: busy }));
+    }, 4000);
     try {
       const result = await handle(msg.method, msg.params ?? {});
+      window.clearInterval(beat);
       ws.send(JSON.stringify({ id: msg.id, result }));
       if (msg.method === "add_load" || msg.method === "remove_load" || msg.method === "clear_loads")
         setStatus("connected", `last: ${msg.method}`);
     } catch (e) {
+      window.clearInterval(beat);
       ws.send(JSON.stringify({ id: msg.id, error: (e as Error).message }));
     }
   };

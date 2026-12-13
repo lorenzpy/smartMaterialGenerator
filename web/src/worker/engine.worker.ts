@@ -585,6 +585,10 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
         reply(msg, values, [values.buffer]);
         return;
       }
+      case "loadStiffness": {
+        reply(msg, JSON.parse(requireModel().load_stiffness()));
+        return;
+      }
       case "reactionForces": {
         reply(msg, JSON.parse(requireModel().reaction_forces()));
         return;

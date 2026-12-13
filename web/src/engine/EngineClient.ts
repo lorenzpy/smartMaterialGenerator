@@ -16,6 +16,7 @@ import type {
   CriterionSfResult,
   OrientationSweepResult,
   ReactionForce,
+  LoadStiffnessResult,
   SectionVolume,
   SettingsSweepOptions,
   SettingsSweepProgress,
@@ -474,6 +475,12 @@ export class EngineClient {
    *  (`null` entries are loads). Read-only — no solve, nothing invalidated. */
   reactionForces(): Promise<(ReactionForce | null)[]> {
     return this.call({ op: "reactionForces" });
+  }
+
+  /** Stiffness of the live solution as seen by each applied load (see
+   *  `LoadStiffnessResult`). Read-only — no solve, nothing invalidated. */
+  loadStiffness(): Promise<LoadStiffnessResult> {
+    return this.call({ op: "loadStiffness" });
   }
 
   /** Volumetric section payload (nodal field over the full solution grid +

@@ -12,9 +12,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const PORT = Number(process.env.FILASIM_PORT ?? 8765);
 const TIMEOUT_MS = Number(process.env.FILASIM_TIMEOUT_MS ?? 30000);
+// Long steps report progress every few seconds; they only time out when the app goes silent.
+const SILENCE_MS = Number(process.env.FILASIM_SILENCE_MS ?? 120000);
+const EXPORT_DIR = path.resolve(process.env.FILASIM_EXPORT_DIR ?? path.join(os.homedir(), "filasim-exports"));
+const IMPORT_DIRS = (process.env.FILASIM_IMPORT_DIRS ?? "").split(path.delimiter).map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
+const MAX_IMPORT_BYTES = 300 * 1024 * 1024;
 const EXTRA_ORIGINS = (process.env.FILASIM_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const log = (...a) => console.error("[filasim-mcp]", ...a);
 
@@ -38,6 +46,7 @@ export function startBridge(port = PORT) {
   const wss = new WebSocketServer({
     host: "127.0.0.1",
     port,
+    maxPayload: 1024 * 1024 * 1024,
     verifyClient: (info) => originAllowed(info.origin),
   });
   wss.on("connection", (ws) => {
@@ -56,6 +65,11 @@ export function startBridge(port = PORT) {
       }
       const p = pending.get(msg.id);
       if (!p) return;
+      if (msg.progress !== undefined) {
+        p.arm(); // the app is alive and working: restart the silence timer
+        p.onProgress?.(String(msg.progress));
+        return;
+      }
       pending.delete(msg.id);
       clearTimeout(p.timer);
       if (msg.error !== undefined) p.reject(new Error(String(msg.error)));
@@ -77,7 +91,7 @@ export function startBridge(port = PORT) {
   return wss;
 }
 
-export function callApp(method, params = {}) {
+export function callApp(method, params = {}, { silenceMs = TIMEOUT_MS, onProgress } = {}) {
   if (!app || app.readyState !== 1) {
     return Promise.reject(
       new Error(
@@ -87,11 +101,16 @@ export function callApp(method, params = {}) {
   }
   const id = nextId++;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`The app did not answer "${method}" within ${TIMEOUT_MS / 1000} s.`));
-    }, TIMEOUT_MS);
-    pending.set(id, { resolve, reject, timer });
+    const entry = { resolve, reject, onProgress, timer: undefined, arm: undefined };
+    entry.arm = () => {
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`The app did not answer "${method}" (no sign of life for ${Math.round(silenceMs / 1000)} s).`));
+      }, silenceMs);
+    };
+    entry.arm();
+    pending.set(id, entry);
     app.send(JSON.stringify({ id, method, params }));
   });
 }
@@ -103,13 +122,83 @@ const name = z.string().max(80).optional().describe("Optional label shown in the
 
 const asText = (v) => ({ content: [{ type: "text", text: JSON.stringify(v, null, 2) }] });
 const asError = (e) => ({ isError: true, content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }] });
-const tool = (method, build = (a) => a) => async (args) => {
+// Forward MCP progress notifications when the client asked for them.
+const progressSink = (extra) => {
+  const token = extra?._meta?.progressToken;
+  if (token === undefined || !extra?.sendNotification) return undefined;
+  let n = 0;
+  return (message) =>
+    extra
+      .sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: ++n, message } })
+      .catch(() => {});
+};
+const tool = (method, build = (a) => a, opts = {}) => async (args, extra) => {
   try {
-    return asText(await callApp(method, build(args)));
+    return asText(await callApp(method, build(args), { ...opts, onProgress: progressSink(extra) }));
   } catch (e) {
     return asError(e);
   }
 };
+
+// ---- files ------------------------------------------------------------------
+const IMPORT_EXT = { model: /\.(stl|3mf|step|stp|filasim)$/i, loadCase: /\.sdz$/i };
+
+async function readImport(file, kind) {
+  const abs = path.resolve(String(file));
+  if (!IMPORT_EXT[kind].test(abs))
+    throw new Error(kind === "model" ? "Model must be .stl, .3mf, .step, .stp or a .filasim project." : "Load case must be a Fusion .sdz file.");
+  if (IMPORT_DIRS.length && !IMPORT_DIRS.some((d) => abs === d || abs.startsWith(d + path.sep)))
+    throw new Error(`Import is restricted to: ${IMPORT_DIRS.join(", ")} (FILASIM_IMPORT_DIRS).`);
+  const st = await fs.stat(abs).catch(() => null);
+  if (!st || !st.isFile()) throw new Error(`File not found: ${abs}`);
+  if (st.size > MAX_IMPORT_BYTES) throw new Error(`File is larger than ${MAX_IMPORT_BYTES / 1048576} MB.`);
+  return { name: path.basename(abs), dataBase64: (await fs.readFile(abs)).toString("base64") };
+}
+
+const safeName = (n) => String(n).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "_").slice(0, 120) || "export";
+
+async function saveExport(result, filename) {
+  await fs.mkdir(EXPORT_DIR, { recursive: true });
+  const ext = path.extname(result.name);
+  const name = filename ? safeName(filename.endsWith(ext) ? filename : filename + ext) : safeName(result.name);
+  const target = path.join(EXPORT_DIR, name);
+  await fs.writeFile(target, Buffer.from(result.dataBase64, "base64"));
+  return { path: target, sizeBytes: result.sizeBytes };
+}
+
+// ---- face selection for pipelines (ids are only known after import) ----------
+const faceSelect = z
+  .object({
+    type: z.string().optional(),
+    minAreaMm2: z.number().nonnegative().optional(),
+    normalNear: z.object({ direction: vec3, toleranceDeg: z.number().min(0).max(90).optional() }).optional(),
+    near: z.object({ point: vec3, radiusMm: z.number().positive() }).optional(),
+    pick: z.enum(["largest", "all"]).optional().describe('"largest" (default) takes the biggest matching face, "all" every match'),
+  })
+  .describe("Pick faces by geometry instead of by id (resolved after the model is imported)");
+
+const loadSpec = z.object({
+  kind: z.enum(["fixed", "frictionless", "displacement", "force", "pressure", "moment"]),
+  faces: z.array(z.number().int().nonnegative()).optional(),
+  select: faceSelect.optional(),
+  name: z.string().max(80).optional(),
+  axes: z.tuple([z.boolean(), z.boolean(), z.boolean()]).optional(),
+  disp: vec3.optional(),
+  force: vec3.optional(),
+  direction: z.union([vec3, z.enum(["into_surface", "out_of_surface"])]).optional(),
+  magnitudeN: z.number().positive().optional(),
+  pressureMpa: z.number().optional(),
+  momentNmm: vec3.optional(),
+});
+
+async function resolveFaces(spec) {
+  if (spec.faces?.length) return spec.faces;
+  if (!spec.select) throw new Error("A load needs `faces` or `select`.");
+  const { pick, ...q } = spec.select;
+  const r = await callApp("list_faces", { ...q, limit: 500 });
+  if (!r.faces.length) throw new Error(`No face matches the selection ${JSON.stringify(spec.select)} — loosen it or check list_faces.`);
+  return pick === "all" ? r.faces.map((f) => f.id) : [r.faces[0].id];
+}
 
 export function buildServer() {
   const server = new McpServer({ name: "filasim", version: "0.1.0" });
@@ -224,8 +313,196 @@ export function buildServer() {
     tool("check_setup")
   );
 
+  // ---- pipeline tools -------------------------------------------------------
+  const LONG = { silenceMs: SILENCE_MS };
+
+  server.registerTool(
+    "import_model",
+    {
+      description:
+        "Load a model into filaSim from a file on this computer (.stl, .3mf, .step/.stp, or a saved .filasim project). Replaces the current model and its loads. STEP is needed for Fusion load cases. Returns the model summary.",
+      inputSchema: { path: z.string().describe("Absolute path of the file") },
+    },
+    async ({ path: file }, extra) => {
+      try {
+        const f = await readImport(file, "model");
+        return asText(await callApp("import_files", { files: [f] }, { ...LONG, onProgress: progressSink(extra) }));
+      } catch (e) {
+        return asError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "import_load_case",
+    {
+      description:
+        "Apply a Fusion simulation setup (.sdz) to the loaded STEP model: supports, forces, moments and material. The matching STEP of the same body must already be imported. Replaces existing loads. Returns what was applied and what was not.",
+      inputSchema: { path: z.string().describe("Absolute path of the .sdz file") },
+    },
+    async ({ path: file }, extra) => {
+      try {
+        const f = await readImport(file, "loadCase");
+        return asText(await callApp("import_files", { files: [f] }, { ...LONG, onProgress: progressSink(extra) }));
+      } catch (e) {
+        return asError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "run_analysis",
+    {
+      description:
+        "Verify the current setup with a static analysis (Analyze step): solves the model under all supports and loads and returns stiffness values: per load stiffness (N/mm), displacements, compliance, support reactions and the force balance. asPrinted=true models the print (walls + infill); false uses solid material.",
+      inputSchema: {
+        asPrinted: z.boolean().optional().describe("Default: the app's current setting"),
+        infillPct: z.number().min(1).max(100).optional().describe("Uniform infill for an as-printed analysis"),
+      },
+    },
+    tool("run_analysis", (a) => a, LONG)
+  );
+
+  server.registerTool(
+    "run_optimization",
+    {
+      description:
+        "Optimize the infill (graded/binary) or the shape (solid) for the current loads and verify the result. Can take minutes to hours on large parts; progress is reported. Returns mass, infill levels, stiffness compared with solid and uniform infill, and the stiffness values per load of the optimized design.",
+      inputSchema: {
+        budgetPct: z.number().min(1).max(100).optional().describe("Target mean infill (or retained volume) in percent"),
+        mode: z.enum(["graded", "binary", "solid"]).optional(),
+      },
+    },
+    tool("run_optimization", (a) => a, LONG)
+  );
+
+  server.registerTool(
+    "get_stiffness",
+    {
+      description: "Stiffness report of the solution currently in the app (last analysis or optimization) without solving again.",
+      inputSchema: {},
+    },
+    tool("get_results")
+  );
+
+  server.registerTool(
+    "export",
+    {
+      description:
+        'Export a file into the export folder and return its path. "project" = filaSim project with model, ALL loads/supports, load steps and settings; "project_with_results" adds the FEA results; "slicer_3mf" = optimized infill regions for OrcaSlicer/Bambu/Prusa (needs an optimization); "shape_stl" = optimized shape (Part Topo); "modifiers_zip" = region STLs.',
+      inputSchema: {
+        kind: z.enum(["project", "project_with_results", "slicer_3mf", "shape_stl", "modifiers_zip"]),
+        filename: z.string().max(100).optional().describe("File name without folders; default: the app's name"),
+      },
+    },
+    async ({ kind, filename }, extra) => {
+      try {
+        const r = await callApp("export", { kind }, { ...LONG, onProgress: progressSink(extra) });
+        const saved = await saveExport(r, filename);
+        return asText({ kind, ...saved, exportDir: EXPORT_DIR });
+      } catch (e) {
+        return asError(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "run_pipeline",
+    {
+      description:
+        "The whole pipeline in one call: import model (and optional Fusion load case) -> set supports and loads -> verify with a static analysis -> optionally optimize -> export. Each step is optional; the first failing step stops the run and the partial results are returned. Loads can pick faces by geometry (`select`) because face ids are unknown before import. Writes the files plus a JSON report (all loads, stiffness values) into the export folder.",
+      inputSchema: {
+        modelPath: z.string().optional().describe("Model file; omit to use the model already open in the app"),
+        loadCasePath: z.string().optional().describe("Fusion .sdz to apply after the model"),
+        clearLoads: z.boolean().optional().describe("Remove existing loads before adding `loads`"),
+        loads: z.array(loadSpec).optional(),
+        analysis: z
+          .object({ asPrinted: z.boolean().optional(), infillPct: z.number().min(1).max(100).optional() })
+          .or(z.literal(false))
+          .optional()
+          .describe("Default: run the analysis. false skips it."),
+        optimize: z
+          .object({ budgetPct: z.number().min(1).max(100).optional(), mode: z.enum(["graded", "binary", "solid"]).optional() })
+          .optional()
+          .describe("Give to run the optimization"),
+        exports: z
+          .array(z.enum(["project", "project_with_results", "slicer_3mf", "shape_stl", "modifiers_zip"]))
+          .optional()
+          .describe('Default ["project"] (model + all loads); add "slicer_3mf" after an optimization'),
+        name: z.string().max(80).optional().describe("Base name for the exported files and the report"),
+      },
+    },
+    async (a, extra) => {
+      const onProgress = progressSink(extra);
+      const out = { steps: [], files: [] };
+      const step = async (label, fn) => {
+        onProgress?.(label);
+        try {
+          const r = await fn();
+          out.steps.push({ step: label, ok: true });
+          return r;
+        } catch (e) {
+          out.steps.push({ step: label, ok: false, error: e instanceof Error ? e.message : String(e) });
+          throw e;
+        }
+      };
+      try {
+        if (a.modelPath) {
+          const f = await readImport(a.modelPath, "model");
+          out.model = await step("import model", () => callApp("import_files", { files: [f] }, { ...LONG, onProgress }));
+        }
+        if (a.loadCasePath) {
+          const f = await readImport(a.loadCasePath, "loadCase");
+          out.loadCase = await step("import load case", () => callApp("import_files", { files: [f] }, { ...LONG, onProgress }));
+        }
+        out.model = (await callApp("get_model")) ?? out.model;
+        if (a.clearLoads) await step("clear loads", () => callApp("clear_loads"));
+        const placed = [];
+        for (const [i, spec] of (a.loads ?? []).entries()) {
+          const { select, ...rest } = spec;
+          placed.push(
+            await step(`load ${i + 1} (${spec.kind})`, async () => {
+              const faces = await resolveFaces(spec);
+              return callApp("add_load", { ...rest, faces });
+            })
+          );
+        }
+        out.loadsPlaced = placed;
+        out.setup = await callApp("check_setup");
+        if (a.analysis !== false) {
+          out.analysis = await step("analysis", () => callApp("run_analysis", a.analysis ?? {}, { ...LONG, onProgress }));
+        }
+        if (a.optimize) {
+          out.optimization = await step("optimization", () => callApp("run_optimization", a.optimize, { ...LONG, onProgress }));
+        }
+        out.loads = await callApp("list_loads");
+        const base = safeName(a.name ?? path.parse(a.modelPath ?? "filasim").name);
+        for (const kind of a.exports ?? ["project"]) {
+          const r = await step(`export ${kind}`, () => callApp("export", { kind }, { ...LONG, onProgress }));
+          const saved = await saveExport(r, `${base}_${kind}${path.extname(r.name)}`);
+          out.files.push({ kind, ...saved });
+        }
+        out.ok = true;
+      } catch (e) {
+        out.ok = false;
+        out.error = e instanceof Error ? e.message : String(e);
+      }
+      // Report next to the exports: every load plus the stiffness values.
+      try {
+        await fs.mkdir(EXPORT_DIR, { recursive: true });
+        const reportPath = path.join(EXPORT_DIR, `${safeName(a.name ?? path.parse(a.modelPath ?? "filasim").name)}_report.json`);
+        await fs.writeFile(reportPath, JSON.stringify(out, null, 2));
+        out.reportPath = reportPath;
+      } catch {
+        /* the result itself is still returned */
+      }
+      return out.ok ? asText(out) : { isError: true, content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+    }
+  );
+
   return server;
 }
+
 
 // ---- main -------------------------------------------------------------------
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("server.mjs")) {

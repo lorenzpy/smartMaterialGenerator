@@ -2500,9 +2500,9 @@ export function agentModelInfo() {
     isSample: st.isSample,
     units: { length: "mm", force: "N", pressure: "MPa", moment: "N·mm" },
     zIsBuildDirection: true,
-    bboxMin: [x0, y0, z0],
-    bboxMax: [x1, y1, z1],
-    sizeMm: [x1 - x0, y1 - y0, z1 - z0],
+    bboxMin: [x0, y0, z0].map((v) => Math.round(v * 1000) / 1000),
+    bboxMax: [x1, y1, z1].map((v) => Math.round(v * 1000) / 1000),
+    sizeMm: [x1 - x0, y1 - y0, z1 - z0].map((v) => Math.round(v * 1000) / 1000),
     triangles: st.model.triCount,
     faceSource: st.stepInfo?.cadPatchIds?.length ? "STEP faces" : "surface patches",
     material: st.material.name,
@@ -2721,6 +2721,244 @@ export function agentCheckSetup() {
     modelDiagonalMm: r(diag),
     warnings,
   };
+}
+
+// ---- Agent API: pipeline (import → loads → analysis → optimize → export) ----
+
+const b64ToBytes = (b64: string): Uint8Array => {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+};
+
+const bytesToB64 = (bytes: Uint8Array): string => {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+
+function failIfError(what: string) {
+  const e = useStore.getState().error;
+  if (e) throw new Error(`${what}: ${e}`);
+}
+
+/** Import a model (STL/3MF/STEP) and/or a Fusion load case (.sdz), like dropping files. */
+export async function agentImportFiles(files: { name: string; dataBase64: string }[]) {
+  if (!Array.isArray(files) || files.length === 0) throw new Error("No files given.");
+  for (const f of files) {
+    if (!/\.(stl|3mf|step|stp|sdz|filasim)$/i.test(f.name ?? ""))
+      throw new Error(`Unsupported file type: ${f.name} (STL, 3MF, STEP, SDZ or filasim project).`);
+  }
+  const objs = files.map((f) => new File([b64ToBytes(f.dataBase64).slice()], f.name));
+  useStore.setState({ error: null });
+  await useStore.getState().loadFiles(objs);
+  failIfError("Import failed");
+  const s = useStore.getState();
+  return {
+    model: agentModelInfo(),
+    fileName: s.fileName,
+    loadCase: files.some((f) => /\.sdz$/i.test(f.name)) ? s.sdzState : undefined,
+    notice: s.notice,
+    loads: agentListBcs(),
+  };
+}
+
+const r4 = (x: number | null | undefined) =>
+  typeof x === "number" && Number.isFinite(x) ? Math.round(x * 1e4) / 1e4 + 0 : null;
+const sig = (x: number | null | undefined, d = 4) =>
+  typeof x === "number" && Number.isFinite(x) ? (Math.abs(x) < 1e-9 ? 0 : Number(x.toPrecision(d))) : null;
+
+/** Stiffness report of the live solution (analysis or optimized design),
+ *  per applied load plus reactions and the force balance. */
+export async function agentStiffnessReport() {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  const [ls, rf] = await Promise.all([engine.loadStiffness(), engine.reactionForces().catch(() => [])]);
+  const pushed = effectiveBcs(st.bcs, activeStep(st)).filter((b) => !b.bodyOff);
+  if (ls.loads.length !== pushed.length)
+    throw new Error("The loads changed since the last solve — run the analysis again.");
+  const loads = pushed.flatMap((bc, i) => {
+    const l = ls.loads[i];
+    if (!l) return [];
+    return [
+      {
+        id: bc.id,
+        name: bc.name,
+        kind: bc.kind,
+        faces: bc.tris.length ? agentFacesOfTris(st, bc.tris) : [],
+        appliedForceN: l.forceN.map((v) => r4(v)),
+        appliedForceMagnitudeN: sig(l.forceMagnitudeN),
+        appliedMomentNmm: l.momentNmm.map((v) => r4(v)),
+        meanDisplacementMm: l.meanDisplacementMm.map((v) => sig(v)),
+        maxDisplacementMm: sig(l.maxDisplacementMm),
+        workNmm: sig(l.workNmm),
+        stiffness: sig(l.stiffness),
+        stiffnessUnit: l.stiffnessUnit,
+      },
+    ];
+  });
+  const reactions = pushed.flatMap((bc, i) => {
+    const r = rf[i];
+    return r ? [{ id: bc.id, name: bc.name, kind: bc.kind, forceN: r.force.map((v) => r4(v)), momentNmm: r.moment.map((v) => r4(v)) }] : [];
+  });
+  const applied = [0, 0, 0];
+  for (const l of ls.loads) if (l) for (let d = 0; d < 3; d++) applied[d] += l.forceN[d];
+  const react = [0, 0, 0];
+  for (const r of rf) if (r) for (let d = 0; d < 3; d++) react[d] += r.force[d];
+  const imbalance = Math.hypot(applied[0] + react[0], applied[1] + react[1], applied[2] + react[2]);
+  // Judge the balance against the loads' total size, not their net: opposing
+  // loads (a tension pair) have a net of ~0 and would divide by noise.
+  const appliedMag = ls.loads.reduce((a, l) => a + (l ? l.forceMagnitudeN : 0), 0);
+  const stats = st.stats;
+  const lines: string[] = [];
+  for (const l of loads) {
+    const m = Math.hypot(...(l.appliedMomentNmm as number[]));
+    const isCouple = l.kind === "moment";
+    const what = isCouple
+      ? `moment ${m.toFixed(1)} N·mm`
+      : l.kind === "pressure"
+        ? `pressure, resultant ${l.appliedForceMagnitudeN ?? 0} N`
+        : `${l.appliedForceMagnitudeN ?? 0} N`;
+    lines.push(
+      `${l.name} (${l.kind}, ${what}): ` +
+        `mean displacement ${Math.hypot(...(l.meanDisplacementMm as number[]).map((v) => v ?? 0)).toPrecision(3)} mm, ` +
+        `stiffness ${l.stiffness ?? "n/a"} ${l.stiffnessUnit}`
+    );
+  }
+  return {
+    units: { length: "mm", force: "N", stiffness: "N/mm (moment loads: N·mm/rad)", energy: "N·mm" },
+    definition:
+      "Per load: stiffness = |F|² / W with W = Σ f·u the work the load does on the solution. For a single force it equals F/δ with δ the displacement along the force. Higher = stiffer.",
+    solver: stats
+      ? {
+          converged: stats.converged,
+          iterations: stats.iterations,
+          relResidual: stats.relResidual,
+          seconds: sig(stats.seconds, 3),
+        }
+      : null,
+    maxDisplacementMm: sig(stats?.maxDisplacement),
+    complianceNmm: sig(ls.complianceNmm),
+    strainEnergyNmm: sig(ls.strainEnergyNmm),
+    loads,
+    reactions,
+    equilibrium: {
+      appliedForceN: applied.map((v) => r4(v)),
+      reactionForceN: react.map((v) => r4(v)),
+      imbalanceN: sig(imbalance),
+      relativeImbalance: appliedMag > 0 ? sig(imbalance / appliedMag) : null,
+      ok: appliedMag > 0 ? imbalance / appliedMag < 0.02 : imbalance < 1e-6,
+    },
+    summary: lines,
+  };
+}
+
+/** Solve the current setup (Analyze step) and report stiffness. */
+export async function agentRunAnalysis(opts: { asPrinted?: boolean; infillPct?: number } = {}) {
+  const s0 = useStore.getState();
+  if (!s0.model) throw new Error("No model loaded.");
+  if (!s0.bcs.some((b) => b.tris.length > 0)) throw new Error("No loads or supports set.");
+  if (opts.asPrinted !== undefined) s0.setAnalyzeMode(opts.asPrinted ? "printed" : "solid");
+  if (typeof opts.infillPct === "number") s0.setPrintInfill(Math.min(100, Math.max(1, opts.infillPct)));
+  useStore.setState({ error: null });
+  const t0 = Date.now();
+  await useStore.getState().runSolve();
+  failIfError("Analysis failed");
+  const s = useStore.getState();
+  if (!s.stats) throw new Error("The analysis produced no result (model under-constrained? see check_setup).");
+  const report = await agentStiffnessReport();
+  return {
+    kind: "analysis" as const,
+    mode: s.analyzeMode,
+    material: s.material.name,
+    infillPct: s.analyzeMode === "printed" ? s.printInfill : 100,
+    wallSeconds: Math.round((Date.now() - t0) / 100) / 10,
+    ...report,
+  };
+}
+
+/** Optimize infill (graded/binary) or shape for the current loads and report stiffness. */
+export async function agentRunOptimization(opts: { budgetPct?: number; mode?: "graded" | "binary" | "solid" } = {}) {
+  const s0 = useStore.getState();
+  if (!s0.model) throw new Error("No model loaded.");
+  if (!s0.bcs.some((b) => b.tris.length > 0)) throw new Error("No loads or supports set.");
+  if (opts.mode) s0.setOptMode(opts.mode);
+  if (typeof opts.budgetPct === "number") s0.setBudget(opts.budgetPct);
+  useStore.setState({ error: null });
+  const t0 = Date.now();
+  await useStore.getState().runOptimize();
+  failIfError("Optimization failed");
+  const s = useStore.getState();
+  const o = s.optSummary;
+  if (!o) throw new Error("The optimization produced no result.");
+  let stiffness: Awaited<ReturnType<typeof agentStiffnessReport>> | { error: string };
+  try {
+    stiffness = await agentStiffnessReport();
+  } catch (e) {
+    stiffness = { error: e instanceof Error ? e.message : String(e) };
+  }
+  const fin = (x: number | null | undefined) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  return {
+    kind: "optimization" as const,
+    optMode: o.solid ? "solid (Part Topo)" : s.optMode,
+    material: s.material.name,
+    wallSeconds: Math.round((Date.now() - t0) / 100) / 10,
+    converged: o.converged,
+    iterations: o.iterations,
+    verified: o.verified !== false,
+    massGrams: sig(o.massGrams),
+    massSolidGrams: sig(o.massSolidGrams),
+    massFractionOfSolid: sig(o.massFrac),
+    meanInfill: sig(o.meanInfill),
+    levels: o.bins.map((b) => ({ density: sig(b.density), cells: b.cells })),
+    stiffnessVsSolid: sig(fin(o.stiffnessVsSolid)),
+    gainVsUniformEqualWeight: sig(fin(o.gainVsUniform)),
+    note:
+      "stiffnessVsSolid = stiffness of the optimized design as a fraction of the fully solid part (1 = as stiff as solid). gainVsUniformEqualWeight = how much stiffer than a uniform infill of the same weight (0.25 = 25 % stiffer).",
+    stiffness,
+  };
+}
+
+export type AgentExportKind = "project" | "project_with_results" | "slicer_3mf" | "shape_stl" | "modifiers_zip";
+
+/** Export through the app's own code paths; returns the bytes instead of downloading. */
+export async function agentExport(kind: AgentExportKind) {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  const out: { name: string; mime: string; bytes: Uint8Array }[] = [];
+  downloadSink = (f) => out.push(f);
+  useStore.setState({ error: null });
+  try {
+    switch (kind) {
+      case "project":
+        await st.saveProject(false);
+        break;
+      case "project_with_results":
+        await st.saveProject(true);
+        break;
+      case "slicer_3mf":
+        if (!useStore.getState().optSummary) throw new Error("Run the optimization first — the slicer 3MF carries the optimized infill regions.");
+        await st.downloadThreeMf();
+        break;
+      case "shape_stl":
+        if (!useStore.getState().optSummary?.solid) throw new Error("shape_stl needs a Part Topo (shape) optimization result.");
+        await st.downloadShape();
+        break;
+      case "modifiers_zip":
+        if (!useStore.getState().optSummary) throw new Error("Run the optimization first.");
+        await st.downloadStls();
+        break;
+      default:
+        throw new Error(`Unknown export kind "${String(kind)}".`);
+    }
+  } finally {
+    downloadSink = null;
+  }
+  failIfError("Export failed");
+  const f = out[0];
+  if (!f) throw new Error("The export produced no file.");
+  return { name: f.name, mime: f.mime, sizeBytes: f.bytes.length, dataBase64: bytesToB64(f.bytes) };
 }
 
 // ---- assembly component list (multi-body activate / deactivate) ----
@@ -4730,7 +4968,15 @@ function invalidateGrid(set: (p: Partial<AppState>) => void, get: () => AppState
   }
 }
 
+/** While set, `download` hands the file to this sink instead of the browser
+ *  (the MCP bridge exports through the normal export code paths this way). */
+let downloadSink: ((f: { name: string; mime: string; bytes: Uint8Array }) => void) | null = null;
+
 function download(bytes: Uint8Array, filename: string, mime: string) {
+  if (downloadSink) {
+    downloadSink({ name: filename, mime, bytes });
+    return;
+  }
   const blob = new Blob([bytes.slice()], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

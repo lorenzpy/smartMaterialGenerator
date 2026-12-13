@@ -176,6 +176,7 @@ export interface EngineRequests {
   criterionSf: { measure: "material" | "layer" | "both" };
   /** Support reactions of the live analysis solution (read-only). */
   reactionForces: Empty;
+  loadStiffness: Empty;
 }
 
 export type Op = keyof EngineRequests;
@@ -303,6 +304,29 @@ export interface EngineResponses {
   settingsSweep: SettingsSweepResult;
   criterionSf: CriterionSfResult;
   reactionForces: (ReactionForce | null)[];
+  loadStiffness: LoadStiffnessResult;
+}
+
+/** Stiffness of the live solution as seen by each applied load (`loadStiffness`),
+ *  index-aligned to the last `setBcs` push — `null` entries are supports. */
+export interface LoadStiffnessResult {
+  /** Σ f·u over all forces (N·mm) = 2 × strain energy. */
+  complianceNmm: number;
+  strainEnergyNmm: number;
+  loads: (LoadStiffness | null)[];
+}
+export interface LoadStiffness {
+  forceN: [number, number, number];
+  forceMagnitudeN: number;
+  momentNmm: [number, number, number];
+  momentMagnitudeNmm: number;
+  /** Work the load does on the solution, Σ f·u (N·mm). */
+  workNmm: number;
+  meanDisplacementMm: [number, number, number];
+  maxDisplacementMm: number;
+  /** |F|²/work (N/mm), or |M|²/work for a pure couple (N·mm/rad); null if undefined. */
+  stiffness: number | null;
+  stiffnessUnit: string;
 }
 
 /** One support's reaction (`reactionForces`), in `setBcs` push order — `null`

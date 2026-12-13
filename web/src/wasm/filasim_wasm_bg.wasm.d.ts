@@ -38,6 +38,7 @@ export const model_has_cad_faces: (a: number) => number;
 export const model_inherent_strain_voxels: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const model_layer_sf_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
 export const model_layer_sf_voxel_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
+export const model_load_stiffness: (a: number) => [number, number, number, number];
 export const model_mesh_object_count: (a: number) => number;
 export const model_mm_region_count: (a: number) => number;
 export const model_mm_region_indices: (a: number, b: number) => [number, number];

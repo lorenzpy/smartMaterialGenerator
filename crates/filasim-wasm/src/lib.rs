@@ -3630,6 +3630,121 @@ impl Model {
         Ok(serde_json::Value::Array(items).to_string())
     }
 
+    /// Stiffness of the current ANALYSIS solution as seen by each applied load:
+    /// a JSON object `{ complianceNmm, strainEnergyNmm, loads: [...] }`. One
+    /// `loads` entry per current BC in `bcs` order — `null` for supports.
+    /// For a load: its resultant force (N) and moment about the mean node
+    /// (N·mm), the WORK it does on the solution `w = Σ f·u` (N·mm), the
+    /// force-weighted mean displacement (mm), the peak displacement among its
+    /// nodes, and the equivalent stiffness `k = |F|² / w` (N/mm; for a pure
+    /// couple `|M|² / w`, N·mm/rad). For a single load `w = F·δ`, so `k` is the
+    /// familiar F/δ along the load. `compliance` is the work of ALL forces
+    /// (loads + self-weight): 2 × strain energy.
+    pub fn load_stiffness(&self) -> Result<String, JsValue> {
+        let sol =
+            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("load stiffness needs an analysis solve on the current grid"));
+        }
+        let asm =
+            assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
+                .map_err(err)?;
+        let (mx, my) = (grid.nx + 1, grid.ny + 1);
+        let h = grid.h;
+        let node_pos = |n: u32| -> [f64; 3] {
+            let n = n as usize;
+            [
+                grid.origin[0] + (n % mx) as f64 * h,
+                grid.origin[1] + ((n / mx) % my) as f64 * h,
+                grid.origin[2] + (n / (mx * my)) as f64 * h,
+            ]
+        };
+        let un = |n: u32| -> [f64; 3] {
+            let i = 3 * n as usize;
+            [sol.u[i] as f64, sol.u[i + 1] as f64, sol.u[i + 2] as f64]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let norm = |a: [f64; 3]| dot(a, a).sqrt();
+
+        let mut compliance = 0.0f64;
+        for &(n, f) in &asm.problem.forces {
+            compliance += dot(f, un(n));
+        }
+        let mut loads: Vec<serde_json::Value> = Vec::with_capacity(self.bcs.len());
+        for (bi, bc) in self.bcs.iter().enumerate() {
+            if filasim_core::reaction::is_support(&bc.kind) {
+                loads.push(serde_json::Value::Null);
+                continue;
+            }
+            let fs = &asm.problem.forces[asm.bc_forces[bi].clone()];
+            if fs.is_empty() {
+                loads.push(serde_json::Value::Null);
+                continue;
+            }
+            let (mut f_sum, mut work, mut umax) = ([0.0f64; 3], 0.0f64, 0.0f64);
+            let mut c = [0.0f64; 3];
+            let mut wsum_u = [0.0f64; 3];
+            let mut wabs = 0.0f64;
+            for &(n, f) in fs {
+                let u = un(n);
+                work += dot(f, u);
+                umax = umax.max(norm(u));
+                let a = norm(f);
+                for d in 0..3 {
+                    f_sum[d] += f[d];
+                    c[d] += node_pos(n)[d];
+                    wsum_u[d] += a * u[d];
+                }
+                wabs += a;
+            }
+            c = [c[0] / fs.len() as f64, c[1] / fs.len() as f64, c[2] / fs.len() as f64];
+            let mut m = [0.0f64; 3];
+            for &(n, f) in fs {
+                let r = {
+                    let p = node_pos(n);
+                    [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+                };
+                m[0] += r[1] * f[2] - r[2] * f[1];
+                m[1] += r[2] * f[0] - r[0] * f[2];
+                m[2] += r[0] * f[1] - r[1] * f[0];
+            }
+            let (fm, mm) = (norm(f_sum), norm(m));
+            let mean_u = if wabs > 0.0 {
+                [wsum_u[0] / wabs, wsum_u[1] / wabs, wsum_u[2] / wabs]
+            } else {
+                [0.0; 3]
+            };
+            // A pure couple has ~no resultant force; judge "force" against the
+            // largest nodal force so rounding noise doesn't select it.
+            let force_like = fm > 1e-6 * (wabs.max(1e-300));
+            let (k, k_kind) = if work > 0.0 && force_like {
+                (fm * fm / work, "N/mm")
+            } else if work > 0.0 && mm > 0.0 {
+                (mm * mm / work, "N·mm/rad")
+            } else {
+                (f64::NAN, "n/a")
+            };
+            loads.push(serde_json::json!({
+                "forceN": f_sum,
+                "forceMagnitudeN": fm,
+                "momentNmm": m,
+                "momentMagnitudeNmm": mm,
+                "workNmm": work,
+                "meanDisplacementMm": mean_u,
+                "maxDisplacementMm": umax,
+                "stiffness": k,
+                "stiffnessUnit": k_kind,
+            }));
+        }
+        Ok(serde_json::json!({
+            "complianceNmm": compliance,
+            "strainEnergyNmm": 0.5 * compliance,
+            "loads": loads,
+        })
+        .to_string())
+    }
+
     /// The exclusion a `…x` criterion field greys, or empty for every other
     /// kind (and whenever the display grid isn't the analysis grid).
     fn criterion_exclusion(&self, kind: &str, cells: usize) -> Vec<bool> {
