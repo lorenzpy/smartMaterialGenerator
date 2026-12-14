@@ -16,6 +16,13 @@ import {
   agentRemoveBc,
   agentRunAnalysis,
   agentRunOptimization,
+  agentListMaterials,
+  agentSetPartMaterial,
+  agentUpsertMaterial,
+  agentRemoveMaterial,
+  agentPrintSettings,
+  agentMultiMaterial,
+  agentRunMultiMaterial,
   agentViewport,
   agentStiffnessReport,
   useStore,
@@ -108,6 +115,20 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
       return agentRunAnalysis(params as { asPrinted?: boolean; infillPct?: number });
     case "run_optimization":
       return agentRunOptimization(params as { budgetPct?: number; mode?: "graded" | "binary" | "solid" });
+    case "list_materials":
+      return agentListMaterials();
+    case "set_part_material":
+      return agentSetPartMaterial(String(params.name ?? ""));
+    case "upsert_material":
+      return agentUpsertMaterial(params as unknown as Parameters<typeof agentUpsertMaterial>[0]);
+    case "remove_material":
+      return agentRemoveMaterial(String(params.name ?? ""));
+    case "print_settings":
+      return agentPrintSettings(Object.keys(params).length ? (params as Parameters<typeof agentPrintSettings>[0]) : undefined);
+    case "multi_material":
+      return agentMultiMaterial(Object.keys(params).length ? (params as Parameters<typeof agentMultiMaterial>[0]) : undefined);
+    case "run_multi_material":
+      return agentRunMultiMaterial();
     case "get_viewport":
       return agentViewport(params as AgentViewportOpts);
     case "get_results":
@@ -148,7 +169,9 @@ function connect() {
     // client does not time the call out.
     const id = msg.id;
     const beat = window.setInterval(() => {
-      const busy = useStore.getState().busy;
+      const stt = useStore.getState();
+      const mmp = stt.mmRun.running ? stt.mmRun.progress : null;
+      const busy = stt.busy || (stt.mmRun.running ? `Multi-material optimization${mmp ? `: iteration ${mmp.iteration}` : ""}` : "");
       if (busy && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id, progress: busy }));
     }, 4000);
     try {

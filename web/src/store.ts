@@ -2415,7 +2415,18 @@ export interface AgentFace {
   radiusMm?: number;
 }
 
-export type AgentBcKind = "fixed" | "frictionless" | "displacement" | "force" | "pressure" | "moment";
+export type AgentBcKind =
+  | "fixed"
+  | "frictionless"
+  | "displacement"
+  | "cylindrical"
+  | "elastic"
+  | "force"
+  | "pressure"
+  | "bearing"
+  | "moment"
+  | "accel"
+  | "mass";
 
 export interface AgentBcSpec {
   kind: AgentBcKind;
@@ -2432,6 +2443,17 @@ export interface AgentBcSpec {
   pressureMpa?: number;
   /** moment vector in N·mm. */
   momentNmm?: [number, number, number];
+  /** elastic support: bedding modulus k in N/mm³ (σ = k·u). */
+  stiffnessNPerMm3?: number;
+  /** cylindrical support: which local directions are held [radial, tangential, axial]. */
+  cylHeld?: [boolean, boolean, boolean];
+  /** accel: acceleration in g (1 g = 9810 mm/s²), as a vector, OR `direction` + `magnitudeG`. */
+  accelG?: [number, number, number];
+  magnitudeG?: number;
+  /** mass: component mass in grams, its centre of gravity in mm (default: centroid of the faces). */
+  massGrams?: number;
+  pointMm?: [number, number, number];
+  behavior?: "deformable" | "rigid";
 }
 
 function agentPatches(st: AppState): { ids: Uint32Array; source: "cad" | "patch" } {
@@ -2527,6 +2549,7 @@ const fin3 = (v: unknown, what: string): [number, number, number] => {
 
 export async function agentAddBc(spec: AgentBcSpec) {
   const st = useStore.getState();
+  if (spec.kind === "accel") return agentAddAccel(spec);
   const { ids } = agentPatches(st);
   if (!Array.isArray(spec.faces) || spec.faces.length === 0) throw new Error("`faces` must list at least one face id (see list_faces).");
   const want = new Set<number>(spec.faces);
@@ -2558,6 +2581,11 @@ export async function agentAddBc(spec: AgentBcSpec) {
     force: "Force",
     pressure: "Pressure",
     moment: "Moment",
+    cylindrical: "Cylindrical support",
+    elastic: "Elastic support",
+    bearing: "Bearing load",
+    accel: "Acceleration",
+    mass: "Point mass",
   };
   const base: Bc = {
     id: `bc${++bcCounter}`,
@@ -2621,6 +2649,16 @@ export async function agentAddBc(spec: AgentBcSpec) {
       bc = { ...base, moment: m, momentMode: "components", momentDir: unit3(m, "momentNmm"), momentMag: mag };
       break;
     }
+    case "elastic": {
+      const k = spec.stiffnessNPerMm3;
+      if (typeof k !== "number" || !Number.isFinite(k) || k <= 0) throw new Error("`stiffnessNPerMm3` must be a positive number (bedding modulus, N/mm³; ~100 = printed-plastic mount, >= 5000 ~ fixed).");
+      bc = { ...base, stiffness: k };
+      break;
+    }
+    case "cylindrical":
+    case "bearing":
+    case "mass":
+      return agentAddStoreKind(spec, tris, nrm, known, area);
     default:
       throw new Error(`Unsupported kind "${String((spec as { kind: unknown }).kind)}".`);
   }
@@ -2635,6 +2673,110 @@ export async function agentAddBc(spec: AgentBcSpec) {
   pushBcGlyphs(get, bc.id);
   appendLog(set, `AI assistant: ${bc.name} on face${known.size === 1 ? "" : "s"} ${[...known].join(", ")}`);
   return { id: bc.id, name: bc.name, kind: bc.kind, faces: [...known], areaMm2: Math.round(area * 1000) / 1000 };
+}
+
+/** Kinds whose setup lives in store actions (cylinder fit, centroid CG): create
+ *  through those so the assistant gets exactly what the UI would produce. */
+async function agentAddStoreKind(
+  spec: AgentBcSpec,
+  tris: Uint32Array,
+  nrm: [number, number, number],
+  known: Set<number>,
+  area: number
+) {
+  const get = useStore.getState;
+  const kind = spec.kind as "cylindrical" | "bearing" | "mass";
+  get().addBc(kind);
+  const id = get().activeBcId!;
+  const rollback = (msg: string): never => {
+    get().removeBc(id);
+    throw new Error(msg);
+  };
+  const nm = spec.name?.trim();
+  if (nm) get().setBcName(id, nm);
+  get().updateBcTris(id, tris);
+  const cur = () => get().bcs.find((b) => b.id === id)!;
+  if (cur().tris.length === 0) {
+    rollback(cur().cylError ?? "The faces were rejected." + (kind === "mass" ? "" : " A cylindrical support / bearing load needs the face(s) of a bore or pin (cylindrical surface)."));
+  }
+  if (kind === "cylindrical") {
+    if (spec.cylHeld) {
+      if (spec.cylHeld.length !== 3) rollback("`cylHeld` must be [radial, tangential, axial] booleans.");
+      get().updateBcParams(id, { cylDof: spec.cylHeld.map(Boolean) as [boolean, boolean, boolean] });
+    }
+  } else if (kind === "bearing") {
+    let dir: [number, number, number];
+    let mag: number;
+    if (spec.force) {
+      const f = fin3(spec.force, "force");
+      mag = Math.hypot(f[0], f[1], f[2]);
+      dir = unit3(f, "force");
+    } else {
+      if (typeof spec.magnitudeN !== "number" || !Number.isFinite(spec.magnitudeN) || spec.magnitudeN <= 0)
+        rollback("Give `force` [Fx,Fy,Fz] in N, or `direction` (vector) plus a positive `magnitudeN`: the way the pin presses into the bore.");
+      mag = spec.magnitudeN!;
+      if (spec.direction === "into_surface" || spec.direction === "out_of_surface" || spec.direction == null)
+        rollback("A bearing load needs an explicit `direction` vector (which way the pin presses).");
+      dir = unit3(fin3(spec.direction, "direction"), "direction");
+    }
+    if (mag > 1e6) rollback("Force above 1 MN rejected — check units (N).");
+    get().updateBcParams(id, {
+      force: [dir[0] * mag, dir[1] * mag, dir[2] * mag],
+      forceMode: "direction",
+      forceDir: dir,
+      forceMag: mag,
+      forceDirAuto: false,
+    });
+  } else {
+    const g = spec.massGrams;
+    if (typeof g !== "number" || !Number.isFinite(g) || g < 0) rollback("`massGrams` must be a non-negative number (grams).");
+    get().updateBcParams(id, {
+      massGrams: g,
+      ...(spec.pointMm ? { point: fin3(spec.pointMm, "pointMm") } : {}),
+      ...(spec.behavior ? { behavior: spec.behavior } : {}),
+    });
+    if (!get().bcs.some((b) => b.kind === "accel"))
+      appendLog(useStore.setState as unknown as SetState, "AI assistant: a point mass only loads the part together with an acceleration — add one (add_acceleration).");
+  }
+  await pushBcs(get as unknown as () => AppState);
+  const bc = cur();
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: ${bc.name} on face${known.size === 1 ? "" : "s"} ${[...known].join(", ")}`);
+  void nrm;
+  return {
+    id: bc.id,
+    name: bc.name,
+    kind: bc.kind,
+    faces: [...known],
+    areaMm2: Math.round(area * 1000) / 1000,
+    ...(bc.cyl?.ok ? { cylinder: { radiusMm: r4(bc.cyl.radius), axis: bc.cyl.axis.map((v) => r4(v)), exact: !!bc.cyl.exact } } : {}),
+    ...(kind === "mass" ? { massGrams: bc.massGrams, pointMm: bc.point?.map((v) => r4(v)), behavior: bc.behavior } : {}),
+  };
+}
+
+/** Selection-less world acceleration (inertial load on self-weight and point masses). */
+async function agentAddAccel(spec: AgentBcSpec) {
+  const get = useStore.getState;
+  const G = ONE_G_MMS2;
+  let v: [number, number, number];
+  if (spec.accelG) {
+    const a = fin3(spec.accelG, "accelG");
+    v = [a[0] * G, a[1] * G, a[2] * G];
+  } else {
+    if (typeof spec.magnitudeG !== "number" || !Number.isFinite(spec.magnitudeG) || spec.magnitudeG <= 0)
+      throw new Error("Give `accelG` [ax,ay,az] in g, or `direction` plus a positive `magnitudeG` (1 g = 9810 mm/s²; gravity is [0,0,-1]).");
+    const d = unit3(fin3(spec.direction, "direction"), "direction");
+    v = [d[0] * spec.magnitudeG * G, d[1] * spec.magnitudeG * G, d[2] * spec.magnitudeG * G];
+  }
+  const mag = Math.hypot(v[0], v[1], v[2]);
+  if (mag > 1000 * G) throw new Error("Acceleration above 1000 g rejected — check units (g).");
+  get().addBc("accel");
+  const id = get().activeBcId!;
+  if (spec.name?.trim()) get().setBcName(id, spec.name.trim());
+  get().updateBcParams(id, { accelMode: "direction", accelDir: [v[0] / mag, v[1] / mag, v[2] / mag], accelMag: mag, accel: v });
+  await pushBcs(get as unknown as () => AppState);
+  const bc = get().bcs.find((b) => b.id === id)!;
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: ${bc.name} ${(mag / G).toFixed(3)} g`);
+  return { id: bc.id, name: bc.name, kind: bc.kind, faces: [], accelG: v.map((x) => r4(x / G)), accelMmS2: v.map((x) => r4(x)) };
 }
 
 export async function agentRemoveBc(id: string) {
@@ -2677,7 +2819,11 @@ export function agentListBcs() {
       ...(b.pressure != null && b.kind === "pressure" ? { pressureMpa: b.pressure } : {}),
       ...(b.moment ? { momentNmm: b.moment } : {}),
       ...(b.axes ? { axes: b.axes, dispMm: b.disp } : {}),
-      ...(b.accel ? { accelMmS2: b.accel } : {}),
+      ...(b.accel ? { accelMmS2: b.accel, accelG: b.accel.map((v) => Math.round((v / ONE_G_MMS2) * 1e4) / 1e4) } : {}),
+      ...(b.kind === "elastic" ? { stiffnessNPerMm3: b.stiffness } : {}),
+      ...(b.kind === "cylindrical" ? { cylHeld: b.cylDof, cylinder: b.cyl?.ok ? { radiusMm: Math.round(b.cyl.radius * 1e4) / 1e4, axis: b.cyl.axis } : null } : {}),
+      ...(b.kind === "bearing" ? { cylinder: b.cyl?.ok ? { radiusMm: Math.round(b.cyl.radius * 1e4) / 1e4, axis: b.cyl.axis } : null } : {}),
+      ...(b.kind === "mass" ? { massGrams: b.massGrams, pointMm: b.point, behavior: b.behavior } : {}),
     }));
 }
 
@@ -2688,8 +2834,12 @@ export function agentCheckSetup() {
   const warnings: string[] = [];
   const bcs = st.bcs.filter((b) => b.tris.length > 0);
   const supports = bcs.filter((b) => ["fixed", "frictionless", "displacement", "cylindrical", "elastic"].includes(b.kind));
+  const hasAccel = st.bcs.some((b) => b.kind === "accel");
   const loads = bcs.filter((b) => ["force", "pressure", "moment", "bearing"].includes(b.kind));
   if (!st.model) return { ok: false, warnings: ["No model loaded."], supports: 0, loads: 0 };
+  const masses = bcs.filter((b) => b.kind === "mass");
+  if (masses.length && !hasAccel) warnings.push("A point mass only loads the part together with an acceleration (add_acceleration).");
+  if (hasAccel) loads.push(...st.bcs.filter((b) => b.kind === "accel"));
   if (supports.length === 0) warnings.push("No support: the part is free-floating — add a fixed support.");
   if (loads.length === 0) warnings.push("No load: add a force, pressure or moment.");
   const pos = st.model.positions;
@@ -2723,6 +2873,312 @@ export function agentCheckSetup() {
     netForceMagnitudeN: r(mag),
     modelDiagonalMm: r(diag),
     warnings,
+  };
+}
+
+// ---- Agent API: materials, print settings (layer height ...), multi-material ----
+
+const MATERIAL_FIELDS = [
+  "e0", "nu", "density", "strength", "strengthZ", "shearStrengthZ", "yieldStrength", "ultimateStrength",
+  "tangentModulus", "strainAtRupture", "cte", "shrink", "shrinkZ",
+] as const;
+
+function agentMaterialView(m: Material) {
+  const iso = isIsotropic(m);
+  return {
+    name: m.name,
+    process: iso ? "isotropic" : "fdm",
+    youngsModulusMpa: m.e0,
+    poisson: m.nu,
+    densityGPerCm3: m.density,
+    ...(iso
+      ? { yieldStrengthMpa: m.yieldStrength }
+      : { tensileStrengthMpa: m.strength, layerAdhesionStrengthMpa: m.strengthZ, yieldStrengthMpa: m.yieldStrength }),
+  };
+}
+
+function agentMmView() {
+  const st = useStore.getState();
+  const mix = mmMix(st.material, st.materials, st.mm.names);
+  return {
+    enabled: st.mm.enabled,
+    partMaterial: st.material.name,
+    mix: mix.map((m) => m.name),
+    keepMaterial: st.mm.keepName || mix[0]?.name,
+    maxPercent: st.mm.maxPercent,
+    weightCompliance: st.mm.wCompliance,
+    weightRisk: st.mm.wRisk,
+    riskExponent: st.mm.riskExponent,
+    cells: st.mm.cells,
+    maxIterations: st.mm.maxIter,
+    filterRadiusMm: st.mm.filterRadius,
+    multiStart: st.mm.multiStart,
+    printedSkin: st.mm.skin,
+    layerAdhesion: st.mm.layerAdhesion,
+    bondPercent: st.mm.bondPercent,
+  };
+}
+
+export function agentListMaterials() {
+  const st = useStore.getState();
+  return {
+    note: "Library values are placeholders / test values unless the user entered measured data.",
+    partMaterial: st.material.name,
+    materials: st.materials.map(agentMaterialView),
+    multiMaterial: agentMmView(),
+  };
+}
+
+export function agentSetPartMaterial(name: string) {
+  const st = useStore.getState();
+  const m = st.materials.find((x) => x.name === name);
+  if (!m) throw new Error(`Unknown material "${name}". Known: ${st.materials.map((x) => x.name).join(", ")}.`);
+  st.setMaterial(m);
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: part material ${m.name}`);
+  return agentListMaterials();
+}
+
+export interface AgentMaterialSpec {
+  name: string;
+  process?: "fdm" | "isotropic";
+  e0?: number;
+  nu?: number;
+  density?: number;
+  strength?: number;
+  strengthZ?: number;
+  shearStrengthZ?: number;
+  yieldStrength?: number;
+  ultimateStrength?: number;
+  tangentModulus?: number;
+  strainAtRupture?: number;
+  cte?: number;
+}
+
+/** Add a library material, or change the one with this name (omitted fields keep their value). */
+export function agentUpsertMaterial(spec: AgentMaterialSpec) {
+  const name = spec.name?.trim();
+  if (!name) throw new Error("`name` is required.");
+  const st = useStore.getState();
+  const idx = st.materials.findIndex((m) => m.name === name);
+  const old = idx >= 0 ? st.materials[idx] : null;
+  const num = (k: keyof AgentMaterialSpec, lo: number, hi: number) => {
+    const v = spec[k];
+    if (v === undefined) return undefined;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${k}\` must be a number in [${lo}, ${hi}].`);
+    return v;
+  };
+  const patch: Partial<Material> = {};
+  const lim: Record<string, [number, number]> = {
+    e0: [1, 1e6], nu: [0, 0.499], density: [0.01, 25], strength: [0.1, 5000], strengthZ: [0.1, 5000], shearStrengthZ: [0.1, 5000],
+    yieldStrength: [0.1, 5000], ultimateStrength: [0.1, 5000], tangentModulus: [0, 1e6], strainAtRupture: [0, 5], cte: [0, 1e-3],
+  };
+  for (const k of Object.keys(lim)) {
+    const v = num(k as keyof AgentMaterialSpec, lim[k][0], lim[k][1]);
+    if (v !== undefined) (patch as Record<string, number>)[k] = v;
+  }
+  const process = spec.process ?? (old ? (isIsotropic(old) ? "isotropic" : "fdm") : "fdm");
+  let m: Material;
+  if (process === "isotropic") {
+    const b = (old && isIsotropic(old) ? old : null) ?? ({ e0: 70000, nu: 0.33, density: 2.7, yieldStrength: 100, ultimateStrength: 120, tangentModulus: 700, strainAtRupture: 0.1, cte: 23e-6 } as Material);
+    const g = (k: (typeof MATERIAL_FIELDS)[number]) => (patch[k] ?? b[k]) as number;
+    m = isotropicMaterial({ name, e0: g("e0"), nu: g("nu"), density: g("density"), yieldStrength: g("yieldStrength"), ultimateStrength: g("ultimateStrength") ?? g("yieldStrength"), tangentModulus: g("tangentModulus") ?? 0, strainAtRupture: g("strainAtRupture") ?? 0.1, cte: g("cte") ?? 20e-6 });
+  } else {
+    const b: Material = old && !isIsotropic(old) ? old : { name, e0: 2000, nu: 0.35, density: 1.2, strength: 40, strengthZ: 28, shrink: 0.005, shrinkZ: 0.0025, yieldStrength: 36 };
+    m = { ...b, ...patch, name };
+    delete (m as { process?: unknown }).process;
+    if (patch.strength !== undefined && patch.yieldStrength === undefined && !old) m.yieldStrength = patch.strength * 0.9;
+    if (patch.strengthZ === undefined && patch.strength !== undefined && !old) m.strengthZ = patch.strength * 0.7;
+    if (m.strengthZ > m.strength) throw new Error("`strengthZ` (layer adhesion) above `strength` is implausible — check the values (MPa).");
+  }
+  if (idx >= 0) st.updateMaterial(idx, m);
+  else {
+    st.addMaterial(process);
+    const n = useStore.getState().materials.length - 1;
+    st.updateMaterial(n, m);
+  }
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: material "${name}" ${idx >= 0 ? "changed" : "added"}`);
+  return agentMaterialView(useStore.getState().materials.find((x) => x.name === name)!);
+}
+
+export function agentRemoveMaterial(name: string) {
+  const st = useStore.getState();
+  const i = st.materials.findIndex((m) => m.name === name);
+  if (i < 0) throw new Error(`Unknown material "${name}".`);
+  if (st.materials.length <= 1) throw new Error("The library needs at least one material.");
+  if (st.material.name === name) throw new Error("This is the part material — choose another one first (set_part_material).");
+  st.removeMaterial(i);
+  st.setMm({ names: st.mm.names.filter((n) => n !== name) });
+  return { removed: name };
+}
+
+export interface AgentPrintSettings {
+  layerHeightMm?: number;
+  perimeters?: number;
+  lineWidthMm?: number;
+  topBottomLayers?: number;
+  printInfillPct?: number;
+  resolution?: "preview" | "normal" | "fine" | "custom";
+  cellSizeMm?: number;
+  snapVoxel?: boolean;
+  compositeSkin?: boolean;
+  anisotropicInfill?: boolean;
+}
+
+export function agentPrintSettings(patch?: AgentPrintSettings) {
+  const st = useStore.getState();
+  if (patch) {
+    const chk = (k: keyof AgentPrintSettings, lo: number, hi: number) => {
+      const v = patch[k];
+      if (v === undefined) return undefined;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${k}\` must be a number in [${lo}, ${hi}].`);
+      return v;
+    };
+    const lh = chk("layerHeightMm", 0.04, 0.6);
+    const per = chk("perimeters", 1, 8);
+    const lw = chk("lineWidthMm", 0.1, 1.5);
+    const tb = chk("topBottomLayers", 0, 20);
+    const inf = chk("printInfillPct", 5, 100);
+    const cell = chk("cellSizeMm", 0.05, 20);
+    if (patch.resolution !== undefined && !["preview", "normal", "fine", "custom"].includes(patch.resolution))
+      throw new Error("`resolution` must be preview, normal, fine or custom.");
+    if (lh !== undefined) st.setLayerHeight(lh);
+    if (per !== undefined) st.setPerimeters(per);
+    if (lw !== undefined) st.setLineWidth(lw);
+    if (tb !== undefined) st.setTopBottomLayers(tb);
+    if (inf !== undefined) st.setPrintInfill(inf);
+    if (cell !== undefined) {
+      st.setResolution("custom");
+      st.setCustomH(cell);
+    } else if (patch.resolution !== undefined) st.setResolution(patch.resolution);
+    if (patch.snapVoxel !== undefined) st.setSnapVoxel(!!patch.snapVoxel);
+    if (patch.compositeSkin !== undefined) st.setCompositeSkin(!!patch.compositeSkin);
+    if (patch.anisotropicInfill !== undefined) st.setAnisotropicInfill(!!patch.anisotropicInfill);
+    appendLog(useStore.setState as unknown as SetState, "AI assistant: print settings changed");
+  }
+  const s = useStore.getState();
+  return {
+    layerHeightMm: s.layerHeight,
+    perimeters: s.perimeters,
+    lineWidthMm: s.lineWidth,
+    wallThicknessMm: Math.round(s.perimeters * s.lineWidth * 1000) / 1000,
+    topBottomLayers: s.topBottomLayers,
+    topBottomThicknessMm: Math.round(s.topBottomLayers * s.layerHeight * 1000) / 1000,
+    printInfillPct: s.printInfill,
+    pattern: s.pattern,
+    resolution: s.resolution,
+    cellSizeMm: s.resolution === "custom" ? s.customH : s.voxelInfo?.h ?? null,
+    voxelGrid: s.voxelInfo ? { cellMm: s.voxelInfo.h } : null,
+    snapVoxel: s.snapVoxel,
+    compositeSkin: s.compositeSkin,
+    anisotropicInfill: s.anisotropicInfill,
+    note: "The layer height scales the top/bottom shell thickness (count × height) and the as-printed layer-adhesion model; it does not change the voxel grid.",
+  };
+}
+
+export interface AgentMmSettings {
+  /** Additional library materials mixed with the part material (empty = single material). */
+  materials?: string[];
+  /** Upper bound of a material's volume share in %, by name. */
+  maxPercent?: Record<string, number | null>;
+  keepMaterial?: string;
+  weightCompliance?: number;
+  weightRisk?: number;
+  riskExponent?: number;
+  cells?: number;
+  maxIterations?: number;
+  filterRadiusMm?: number;
+  multiStart?: boolean;
+  printedSkin?: boolean;
+  layerAdhesion?: boolean;
+  bondPercent?: number;
+}
+
+export function agentMultiMaterial(patch?: AgentMmSettings) {
+  const st = useStore.getState();
+  if (patch) {
+    const known = new Set(st.materials.map((m) => m.name));
+    const upd: Partial<MmSettings> = {};
+    if (patch.materials) {
+      for (const n of patch.materials) if (!known.has(n)) throw new Error(`Unknown material "${n}" (see list_materials).`);
+      upd.names = patch.materials.filter((n) => n !== st.material.name);
+      upd.enabled = upd.names.length > 0;
+    }
+    if (patch.maxPercent) {
+      const mp: Record<string, string> = { ...st.mm.maxPercent };
+      for (const [k, v] of Object.entries(patch.maxPercent)) {
+        if (!known.has(k)) throw new Error(`Unknown material "${k}" in maxPercent.`);
+        if (v === null) delete mp[k];
+        else if (typeof v !== "number" || !(v >= 0 && v <= 100)) throw new Error(`maxPercent["${k}"] must be 0..100 or null.`);
+        else mp[k] = String(v);
+      }
+      upd.maxPercent = mp;
+    }
+    if (patch.keepMaterial !== undefined) {
+      if (!known.has(patch.keepMaterial)) throw new Error(`Unknown keepMaterial "${patch.keepMaterial}".`);
+      upd.keepName = patch.keepMaterial;
+    }
+    const numOpt: [keyof AgentMmSettings, keyof MmSettings, number, number][] = [
+      ["weightCompliance", "wCompliance", 0, 1000],
+      ["weightRisk", "wRisk", 0, 1000],
+      ["riskExponent", "riskExponent", 1, 64],
+      ["cells", "cells", 200, 200000],
+      ["maxIterations", "maxIter", 1, 2000],
+      ["filterRadiusMm", "filterRadius", 0, 50],
+      ["bondPercent", "bondPercent", 0, 100],
+    ];
+    for (const [a, b, lo, hi] of numOpt) {
+      const v = patch[a];
+      if (v === undefined) continue;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${a}\` must be a number in [${lo}, ${hi}].`);
+      (upd as Record<string, unknown>)[b] = v;
+    }
+    if (patch.multiStart !== undefined) upd.multiStart = !!patch.multiStart;
+    if (patch.printedSkin !== undefined) upd.skin = !!patch.printedSkin;
+    if (patch.layerAdhesion !== undefined) upd.layerAdhesion = !!patch.layerAdhesion;
+    st.setMm(upd);
+    appendLog(useStore.setState as unknown as SetState, "AI assistant: multi-material settings changed");
+  }
+  return agentMmView();
+}
+
+/** Run the multi-material optimization on the current model + loads. */
+export async function agentRunMultiMaterial() {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  if (st.mm.names.length === 0) throw new Error("Add at least one more material first (set_multi_material).");
+  const issues = agentCheckSetup();
+  if (issues.supports === 0 || issues.loads === 0) throw new Error(`Setup incomplete: ${issues.warnings.join(" ")}`);
+  await useStore.getState().runMultiMaterial();
+  const run = useStore.getState().mmRun;
+  if (run.error) throw new Error(`Multi-material run failed: ${run.error}`);
+  const sm = run.summary;
+  if (!sm) throw new Error("The multi-material run produced no result.");
+  const names = sm.materials;
+  const share = (f: number[]) => Object.fromEntries(names.map((n, i) => [n, sig((f[i] ?? 0) * 100, 3)]));
+  return {
+    materials: names,
+    chosenDesign: sm.chosen,
+    iterations: sm.iterations,
+    converged: sm.converged,
+    volumeSharePercent: share(sm.volumeFractions),
+    massG: sig(sm.massG),
+    complianceNmm: sig(sm.compliance),
+    maxDisplacementMm: sig(sm.maxDisp),
+    failureRiskMax: sig(sm.riskMax),
+    failureRiskP: sig(sm.riskP),
+    failingCells: sm.failing,
+    grayFraction: sig(sm.grayFraction),
+    seconds: sig(sm.seconds, 3),
+    baselines: sm.baselines.map((b) => ({
+      design: b.label,
+      feasible: b.feasible,
+      complianceNmm: sig(b.compliance),
+      maxDisplacementMm: sig(b.maxDisp),
+      failureRiskMax: sig(b.riskMax),
+      volumeSharePercent: share(b.volumeFractions),
+    })),
+    reading:
+      "failureRiskMax >= 1 means a cell exceeds its allowable (stress, strain or layer adhesion). Lower complianceNmm = stiffer. baselines are the single-material designs of the same mix for comparison.",
   };
 }
 
@@ -2778,7 +3234,9 @@ export async function agentStiffnessReport() {
   const st = useStore.getState();
   if (!st.model) throw new Error("No model loaded.");
   const [ls, rf] = await Promise.all([engine.loadStiffness(), engine.reactionForces().catch(() => [])]);
-  const pushed = effectiveBcs(st.bcs, activeStep(st)).filter((b) => !b.bodyOff);
+  // An acceleration is a body load, not an engine BC (the worker folds it into
+  // the body-load vector), so it has no entry in the engine's per-BC lists.
+  const pushed = effectiveBcs(st.bcs, activeStep(st)).filter((b) => !b.bodyOff && b.kind !== "accel");
   if (ls.loads.length !== pushed.length)
     throw new Error("The loads changed since the last solve — run the analysis again.");
   const loads = pushed.flatMap((bc, i) => {
@@ -3053,6 +3511,7 @@ const MARKER_COLOR: Record<string, string> = {
   bearing: "#ea580c",
   pressure: "#7c3aed",
   moment: "#059669",
+  mass: "#0f766e",
 };
 
 /** Annotated, token-efficient picture of the viewport plus everything needed to

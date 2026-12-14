@@ -178,7 +178,7 @@ const faceSelect = z
   .describe("Pick faces by geometry instead of by id (resolved after the model is imported)");
 
 const loadSpec = z.object({
-  kind: z.enum(["fixed", "frictionless", "displacement", "force", "pressure", "moment"]),
+  kind: z.enum(["fixed", "frictionless", "displacement", "cylindrical", "elastic", "force", "pressure", "bearing", "moment", "accel", "mass"]),
   faces: z.array(z.number().int().nonnegative()).optional(),
   select: faceSelect.optional(),
   name: z.string().max(80).optional(),
@@ -189,9 +189,62 @@ const loadSpec = z.object({
   magnitudeN: z.number().positive().optional(),
   pressureMpa: z.number().optional(),
   momentNmm: vec3.optional(),
+  stiffnessNPerMm3: z.number().positive().optional().describe("elastic: bedding modulus k, N/mm³"),
+  cylHeld: z.tuple([z.boolean(), z.boolean(), z.boolean()]).optional().describe("cylindrical: held [radial, tangential, axial]"),
+  accelG: vec3.optional().describe("accel: acceleration vector in g"),
+  magnitudeG: z.number().positive().optional().describe("accel: with `direction`"),
+  massGrams: z.number().nonnegative().optional().describe("mass: grams"),
+  pointMm: vec3.optional().describe("mass: centre of gravity, mm (default centroid of the faces)"),
+  behavior: z.enum(["deformable", "rigid"]).optional(),
+});
+
+const materialSpec = z.object({
+  name: z.string().min(1).max(60),
+  process: z.enum(["fdm", "isotropic"]).optional().describe("fdm = printed (layered, anisotropic strength); isotropic = metal/resin (no build direction)"),
+  e0: z.number().positive().optional().describe("Young's modulus, MPa"),
+  nu: z.number().min(0).max(0.499).optional(),
+  density: z.number().positive().optional().describe("g/cm³"),
+  strength: z.number().positive().optional().describe("fdm: tensile strength in the layer plane, MPa"),
+  strengthZ: z.number().positive().optional().describe("fdm: layer-adhesion strength (tension across layers), MPa"),
+  shearStrengthZ: z.number().positive().optional(),
+  yieldStrength: z.number().positive().optional().describe("MPa (isotropic: the failure limit)"),
+  ultimateStrength: z.number().positive().optional(),
+  tangentModulus: z.number().nonnegative().optional(),
+  strainAtRupture: z.number().nonnegative().optional(),
+  cte: z.number().nonnegative().optional().describe("1/°C"),
+});
+
+const printSettings = z.object({
+  layerHeightMm: z.number().min(0.04).max(0.6).optional(),
+  perimeters: z.number().int().min(1).max(8).optional(),
+  lineWidthMm: z.number().min(0.1).max(1.5).optional(),
+  topBottomLayers: z.number().int().min(0).max(20).optional(),
+  printInfillPct: z.number().min(5).max(100).optional(),
+  resolution: z.enum(["preview", "normal", "fine", "custom"]).optional(),
+  cellSizeMm: z.number().min(0.05).max(20).optional().describe("Voxel size; switches resolution to custom"),
+  snapVoxel: z.boolean().optional(),
+  compositeSkin: z.boolean().optional(),
+  anisotropicInfill: z.boolean().optional(),
+});
+
+const mmSettings = z.object({
+  materials: z.array(z.string()).optional().describe("Library materials mixed with the part material; [] = single material"),
+  maxPercent: z.record(z.string(), z.number().min(0).max(100).nullable()).optional().describe("Upper bound of a material's volume share in %, null removes it"),
+  keepMaterial: z.string().optional().describe("Material kept at supports/load faces and in the printed skin"),
+  weightCompliance: z.number().min(0).optional(),
+  weightRisk: z.number().min(0).optional(),
+  riskExponent: z.number().min(1).max(64).optional(),
+  cells: z.number().int().min(200).max(200000).optional().describe("Solid cells of the multi-material grid (default 3000)"),
+  maxIterations: z.number().int().min(1).max(2000).optional(),
+  filterRadiusMm: z.number().min(0).max(50).optional(),
+  multiStart: z.boolean().optional(),
+  printedSkin: z.boolean().optional(),
+  layerAdhesion: z.boolean().optional(),
+  bondPercent: z.number().min(0).max(100).optional().describe("Bond between different materials, % of the weaker layer strength"),
 });
 
 async function resolveFaces(spec) {
+  if (spec.kind === "accel") return [];
   if (spec.faces?.length) return spec.faces;
   if (!spec.select) throw new Error("A load needs `faces` or `select`.");
   const { pick, ...q } = spec.select;
@@ -283,6 +336,144 @@ export function buildServer() {
       inputSchema: { faces, momentNmm: vec3, name },
     },
     tool("add_load", (a) => ({ ...a, kind: "moment" }))
+  );
+
+
+  server.registerTool(
+    "add_cylindrical_support",
+    {
+      description:
+        "Support on a bore/pin surface (must be a cylindrical face, e.g. a screw hole). cylHeld = which local directions are held [radial, tangential, axial]; default [true,false,true] = journal bearing (carries radial load, holds axially, may turn). Rejected if the faces are not a cylinder.",
+      inputSchema: { faces, cylHeld: z.tuple([z.boolean(), z.boolean(), z.boolean()]).optional(), name },
+    },
+    tool("add_load", (a) => ({ ...a, kind: "cylindrical" }))
+  );
+
+  server.registerTool(
+    "add_elastic_support",
+    {
+      description:
+        "Spring-like (elastic foundation) support: every point of the faces gets a spring proportional to its area, stiffness = bedding modulus k in N/mm³ (σ = k·u). Typical: ~100 printed-plastic mount, 1-10 rubber/gasket, >=5000 behaves like fixed.",
+      inputSchema: { faces, stiffnessNPerMm3: z.number().positive(), name },
+    },
+    tool("add_load", (a) => ({ ...a, kind: "elastic" }))
+  );
+
+  server.registerTool(
+    "add_bearing_load",
+    {
+      description:
+        "Bearing (pin) load on a bore face: force pressed into the cylindrical surface with a cosine distribution on the loaded half. Give `force` [Fx,Fy,Fz] N, or `direction` vector plus `magnitudeN` (the way the pin presses). Faces must be a cylinder.",
+      inputSchema: {
+        faces,
+        force: vec3.optional(),
+        direction: vec3.optional(),
+        magnitudeN: z.number().positive().optional(),
+        name,
+      },
+    },
+    tool("add_load", (a) => ({ ...a, kind: "bearing" }))
+  );
+
+  server.registerTool(
+    "add_acceleration",
+    {
+      description:
+        "Whole-body acceleration (gravity, shock): loads self-weight and every point mass with F = m·a. Give accelG [ax,ay,az] in g (gravity is [0,0,-1]) or `direction` plus `magnitudeG`. No faces needed.",
+      inputSchema: { accelG: vec3.optional(), direction: vec3.optional(), magnitudeG: z.number().positive().optional(), name },
+    },
+    tool("add_load", (a) => ({ ...a, kind: "accel", faces: [] }))
+  );
+
+  server.registerTool(
+    "add_point_mass",
+    {
+      description:
+        "Remote point mass (a motor, a battery …) of `massGrams` with its centre of gravity at `pointMm` (default: centroid of the faces), bolted to the faces. It loads the part only together with an acceleration (add_acceleration). behavior deformable (load only, default) or rigid.",
+      inputSchema: { faces, massGrams: z.number().nonnegative(), pointMm: vec3.optional(), behavior: z.enum(["deformable", "rigid"]).optional(), name },
+    },
+    tool("add_load", (a) => ({ ...a, kind: "mass" }))
+  );
+
+  // ---- materials, print settings, multi-material ------------------------------
+  server.registerTool(
+    "list_materials",
+    {
+      description:
+        "Material library (E, ν, density, strengths; values are placeholders unless the user entered measured data), the current part material and the multi-material mix settings.",
+      inputSchema: {},
+    },
+    tool("list_materials")
+  );
+
+  server.registerTool(
+    "set_part_material",
+    { description: "Choose the part material (the first material of any mix) from the library by name.", inputSchema: { name: z.string() } },
+    tool("set_part_material")
+  );
+
+  server.registerTool(
+    "upsert_material",
+    {
+      description:
+        "Add a library material or change the one with this name (omitted fields keep their value). Use measured values; units MPa, g/cm³. process fdm needs strength and strengthZ (layer adhesion); isotropic needs yieldStrength.",
+      inputSchema: materialSpec.shape,
+    },
+    tool("upsert_material")
+  );
+
+  server.registerTool(
+    "remove_material",
+    { description: "Remove a library material (not the current part material).", inputSchema: { name: z.string() } },
+    tool("remove_material")
+  );
+
+  server.registerTool(
+    "get_print_settings",
+    { description: "Print settings: layer height, perimeters, line width, top/bottom layers, infill %, resolution / voxel size.", inputSchema: {} },
+    tool("print_settings", () => ({}))
+  );
+
+  server.registerTool(
+    "set_print_settings",
+    {
+      description:
+        "Change print settings (only the given fields). layerHeightMm scales the top/bottom shell thickness and the layer-adhesion model; it does not change the voxel grid. cellSizeMm / resolution set the FEM voxel size (smaller = slower, more exact). Invalidates results that depend on them.",
+      inputSchema: printSettings.shape,
+    },
+    tool("print_settings", (a) => {
+      if (!Object.keys(a).length) throw new Error("Give at least one setting.");
+      return a;
+    })
+  );
+
+  server.registerTool(
+    "get_multi_material",
+    { description: "Current multi-material setup: part material, mix, keep material, volume limits, weights, grid cells.", inputSchema: {} },
+    tool("multi_material", () => ({}))
+  );
+
+  server.registerTool(
+    "set_multi_material",
+    {
+      description:
+        "Configure a multi-material design: `materials` = extra library materials mixed with the part material (the part material is always in the mix; [] returns to a single material). Optional volume caps, keep material, objective weights (stiffness vs cracking risk), grid size, bond between materials. Then call run_multi_material.",
+      inputSchema: mmSettings.shape,
+    },
+    tool("multi_material", (a) => {
+      if (!Object.keys(a).length) throw new Error("Give at least one setting (see get_multi_material).");
+      return a;
+    })
+  );
+
+  server.registerTool(
+    "run_multi_material",
+    {
+      description:
+        "Optimize where each material of the mix goes (stiffness vs cracking risk, incl. layer adhesion and bond between materials) for the current loads. Needs supports + loads and at least one extra material. Returns volume share per material, compliance, max displacement, failure risk and the single-material baselines. Takes minutes on large parts; progress is reported.",
+      inputSchema: {},
+    },
+    tool("run_multi_material", (a) => a, { silenceMs: SILENCE_MS })
   );
 
   server.registerTool(
@@ -448,6 +639,12 @@ export function buildServer() {
         loadCasePath: z.string().optional().describe("Fusion .sdz to apply after the model"),
         clearLoads: z.boolean().optional().describe("Remove existing loads before adding `loads`"),
         loads: z.array(loadSpec).optional(),
+        materials: z.array(materialSpec).optional().describe("Library materials to add/change before anything else"),
+        partMaterial: z.string().optional().describe("Part material (library name)"),
+        printSettings: printSettings.optional().describe("Layer height, walls, infill, voxel size"),
+        multiMaterial: z
+          .object({ settings: mmSettings.optional(), run: z.boolean().optional().describe("Run the multi-material optimization after the analysis") })
+          .optional(),
         analysis: z
           .object({ asPrinted: z.boolean().optional(), infillPct: z.number().min(1).max(100).optional() })
           .or(z.literal(false))
@@ -488,6 +685,12 @@ export function buildServer() {
           out.loadCase = await step("import load case", () => callApp("import_files", { files: [f] }, { ...LONG, onProgress }));
         }
         out.model = (await callApp("get_model")) ?? out.model;
+        for (const m of a.materials ?? []) await step(`material ${m.name}`, () => callApp("upsert_material", m));
+        if (a.partMaterial) await step("part material", () => callApp("set_part_material", { name: a.partMaterial }));
+        if (a.printSettings && Object.keys(a.printSettings).length)
+          out.printSettings = await step("print settings", () => callApp("print_settings", a.printSettings));
+        if (a.multiMaterial?.settings && Object.keys(a.multiMaterial.settings).length)
+          out.multiMaterialSetup = await step("multi-material settings", () => callApp("multi_material", a.multiMaterial.settings));
         if (a.clearLoads) await step("clear loads", () => callApp("clear_loads"));
         const placed = [];
         for (const [i, spec] of (a.loads ?? []).entries()) {
@@ -507,7 +710,12 @@ export function buildServer() {
         if (a.optimize) {
           out.optimization = await step("optimization", () => callApp("run_optimization", a.optimize, { ...LONG, onProgress }));
         }
+        if (a.multiMaterial?.run) {
+          out.multiMaterial = await step("multi-material optimization", () => callApp("run_multi_material", {}, { ...LONG, onProgress }));
+        }
         out.loads = await callApp("list_loads");
+        out.materials = await callApp("list_materials");
+        out.printSettings = await callApp("print_settings", {});
         const base = safeName(a.name ?? path.parse(a.modelPath ?? "filasim").name);
         for (const kind of a.exports ?? ["project"]) {
           const r = await step(`export ${kind}`, () => callApp("export", { kind }, { ...LONG, onProgress }));

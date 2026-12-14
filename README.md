@@ -109,6 +109,7 @@ An MCP server in [`mcp/`](mcp/README.md) lets an AI assistant read the model's f
 place supports, forces, pressures and moments through the running app (local only,
 opt-in switch in the Loads step). See [mcp/README.md](mcp/README.md).
 The tool `get_viewport` returns annotated views (loads, face ids, scale bar, result legend) for the assistant.
+All load kinds (fixed, frictionless, displacement, cylindrical, elastic, force, pressure, bearing, moment, acceleration, point mass), materials, layer height / print settings and the multi-material optimization are available as tools too.
 
 ## Known limits
 

@@ -30,7 +30,12 @@ await client.connect(transport);
 
 const text = (r) => r.content[0].text;
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["add_force", "add_moment", "add_pressure", "add_support", "check_setup", "clear_loads", "export", "get_model", "get_stiffness", "get_viewport", "import_load_case", "import_model", "list_faces", "list_loads", "remove_load", "run_analysis", "run_optimization", "run_pipeline"]);
+assert.deepEqual(tools, [
+  "add_acceleration", "add_bearing_load", "add_cylindrical_support", "add_elastic_support", "add_force", "add_moment", "add_point_mass", "add_pressure", "add_support",
+  "check_setup", "clear_loads", "export", "get_model", "get_multi_material", "get_print_settings", "get_stiffness", "get_viewport", "import_load_case", "import_model",
+  "list_faces", "list_loads", "list_materials", "remove_load", "remove_material", "run_analysis", "run_multi_material", "run_optimization", "run_pipeline",
+  "set_multi_material", "set_part_material", "set_print_settings", "upsert_material",
+]);
 
 // 1) no app connected -> clear, actionable error
 let r = await client.callTool({ name: "get_model", arguments: {} });
@@ -76,6 +81,47 @@ assert.equal(JSON.parse(text(r)).params.kind, "pressure");
 
 r = await client.callTool({ name: "add_moment", arguments: { faces: [5], momentNmm: [0, 0, 1000] } });
 assert.equal(JSON.parse(text(r)).params.kind, "moment");
+
+// 2b) the other load kinds, materials, print settings, multi-material
+const P = async (name, args) => JSON.parse(text(await client.callTool({ name, arguments: args })));
+let q = await P("add_cylindrical_support", { faces: [8], cylHeld: [true, true, false] });
+assert.equal(q.params.kind, "cylindrical"); assert.deepEqual(q.params.cylHeld, [true, true, false]);
+q = await P("add_elastic_support", { faces: [2], stiffnessNPerMm3: 120 });
+assert.equal(q.params.kind, "elastic"); assert.equal(q.params.stiffnessNPerMm3, 120);
+q = await P("add_bearing_load", { faces: [8], direction: [0, -1, 0], magnitudeN: 40 });
+assert.equal(q.params.kind, "bearing");
+q = await P("add_acceleration", { accelG: [0, 0, -1] });
+assert.equal(q.params.kind, "accel"); assert.deepEqual(q.params.faces, []);
+q = await P("add_point_mass", { faces: [9], massGrams: 150, pointMm: [1, 2, 3] });
+assert.equal(q.params.kind, "mass"); assert.equal(q.params.massGrams, 150);
+q = await P("upsert_material", { name: "PA-CF", e0: 5000, strength: 70, strengthZ: 30, density: 1.2 });
+assert.equal(q.echo, "upsert_material"); assert.equal(q.params.e0, 5000);
+q = await P("set_part_material", { name: "PETG" }); assert.equal(q.params.name, "PETG");
+q = await P("set_print_settings", { layerHeightMm: 0.12, cellSizeMm: 0.8 });
+assert.equal(q.echo, "print_settings"); assert.equal(q.params.layerHeightMm, 0.12);
+q = await P("get_print_settings", {}); assert.deepEqual(q.params, {});
+q = await P("set_multi_material", { materials: ["TPU 95A (Testwert)"], maxPercent: { "TPU 95A (Testwert)": 30 }, bondPercent: 50 });
+assert.equal(q.echo, "multi_material"); assert.equal(q.params.bondPercent, 50);
+q = await P("get_multi_material", {}); assert.deepEqual(q.params, {});
+q = await P("run_multi_material", {}); assert.equal(q.echo, "run_multi_material");
+r = await client.callTool({ name: "set_print_settings", arguments: { layerHeightMm: 5 } }).catch((e) => ({ isError: true, content: [{ text: String(e) }] }));
+assert.equal(r.isError, true);
+r = await client.callTool({ name: "set_print_settings", arguments: {} });
+assert.equal(r.isError, true);
+// pipeline passes materials / print / multi-material in order
+{
+  const n0 = calls.length;
+  await client.callTool({ name: "run_pipeline", arguments: {
+    materials: [{ name: "Soft", e0: 100 }], partMaterial: "PETG", printSettings: { layerHeightMm: 0.16 },
+    multiMaterial: { settings: { materials: ["Soft"] }, run: true },
+    loads: [{ kind: "accel", accelG: [0, 0, -1] }], analysis: false, exports: [],
+  } });
+  const seq = calls.slice(n0).map((c) => c.method);
+  const idx = (m) => seq.indexOf(m);
+  assert.ok(idx("upsert_material") < idx("set_part_material") && idx("set_part_material") < idx("print_settings") && idx("print_settings") < idx("multi_material") && idx("multi_material") < idx("add_load"), seq.join(","));
+  assert.ok(seq.includes("run_multi_material"));
+  assert.deepEqual(calls.slice(n0).find((c) => c.method === "add_load").params.faces, [], "accel needs no faces");
+}
 
 // 3) schema validation happens before anything reaches the app
 const before = calls.length;

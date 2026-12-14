@@ -55,6 +55,16 @@ The port is remembered in the browser.
 | `add_force` | `force` [Fx,Fy,Fz] N, or `direction` (vector / `into_surface` / `out_of_surface`) + `magnitudeN` |
 | `add_pressure` | MPa, positive pushes onto the surface |
 | `add_moment` | [Mx,My,Mz] N·mm |
+| `add_cylindrical_support` | support on a bore/pin face (cylinder required, exact axis/radius from STEP); `cylHeld` [radial, tangential, axial], default journal bearing [true,false,true] |
+| `add_elastic_support` | spring support: bedding modulus `stiffnessNPerMm3` (σ = k·u; ~100 printed mount, >=5000 ≈ fixed) |
+| `add_bearing_load` | pin load on a bore face: `force` or `direction` + `magnitudeN` (cosine distribution on the loaded half) |
+| `add_acceleration` | whole-body acceleration `accelG` [ax,ay,az] in g (gravity = [0,0,-1]) or `direction` + `magnitudeG`; loads self-weight and point masses |
+| `add_point_mass` | remote mass `massGrams` at `pointMm` (default: centroid of the faces), bolted to faces; acts together with an acceleration |
+| `list_materials` / `set_part_material` | material library (E, ν, density, strengths) and the part material |
+| `upsert_material` / `remove_material` | add or change a library material (fdm: `strength`, `strengthZ` layer adhesion; isotropic: `yieldStrength`) |
+| `get_print_settings` / `set_print_settings` | `layerHeightMm`, `perimeters`, `lineWidthMm`, `topBottomLayers`, `printInfillPct`, `resolution` / `cellSizeMm` (voxel size), skin and infill model switches |
+| `get_multi_material` / `set_multi_material` | extra materials in the mix, volume caps, keep material, stiffness-vs-risk weights, grid cells, layer adhesion, bond between materials |
+| `run_multi_material` | optimize where each material goes; returns share per material, compliance, max displacement, failure risk, single-material baselines |
 | `list_loads` / `remove_load` / `clear_loads` | inspect and edit |
 | `check_setup` | supports and loads present, net force, warnings (no support, implausible magnitude) |
 | `import_model` | load a `.stl`, `.3mf`, `.step`/`.stp` or `.filasim` file from this computer |
@@ -151,3 +161,16 @@ positions can be converted to mm.
 Notes: `mode`/`field` change the visible view in the app; the camera is restored afterwards.
 Face labels overlap in views that look along thin parts (front/right); use `top` or `iso` for labelled faces.
 The support marker sits at the centroid of its faces and can lie outside the material for ring-shaped faces.
+
+
+## Materials, layer height and multi-material
+
+- `layerHeightMm` scales the top/bottom shell thickness (count × height) and the as-printed layer model.
+  It does not change the voxel grid; use `cellSizeMm` or `resolution` for that.
+- The multi-material mix is the part material plus the materials named in `set_multi_material`. The keep material stays at
+  supports, load faces and the printed skin. `run_multi_material` needs supports, loads and at least one extra material.
+- `failureRiskMax >= 1` means a cell exceeds its allowable (stress, strain or layer adhesion).
+- Library values are placeholders (e.g. the TPU test material); use `upsert_material` with measured values.
+- `run_pipeline` accepts `materials`, `partMaterial`, `printSettings` and `multiMaterial` {settings, run}; they are applied in this order before the loads.
+- Accelerations are body loads: they have no entry in the per-load stiffness report (the report covers force, pressure, bearing, moment and point-mass loads; supports appear under reactions).
+- Not exposed yet: per-load-step values, multi-material 3MF export.
