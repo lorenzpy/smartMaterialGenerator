@@ -493,3 +493,24 @@ impl<'a, T> UnsafeSlice<'a, T> {
         std::slice::from_raw_parts_mut(self.ptr.add(start), len)
     }
 }
+
+/// Worker threads the parallel helpers use (1 when built without `parallel`).
+pub fn num_threads() -> usize {
+    #[cfg(feature = "parallel")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        1
+    }
+}
+
+/// Run `f(index, chunk)` over consecutive `size`-element chunks of `a`
+/// (in parallel when threaded). The chunks are disjoint, so `f` may write freely.
+pub fn chunks_mut<A: Send, F: Fn(usize, &mut [A]) + Sync + Send>(a: &mut [A], size: usize, f: F) {
+    #[cfg(feature = "parallel")]
+    a.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
+    #[cfg(not(feature = "parallel"))]
+    a.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
+}

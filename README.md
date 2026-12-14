@@ -134,7 +134,8 @@ All load kinds (fixed, frictionless, displacement, cylindrical, elastic, force, 
 ```
 crates/filasim-core    Rust engine (voxel FEM, multigrid, SIMP, and in this fork:
                        materials.rs, threshold.rs, mmopt.rs, mmgen.rs)
-crates/filasim-wasm    wasm-bindgen API (mm_run, mm_region_* added)
+crates/filasim-wasm    wasm-bindgen API (mm_run, mm_region_* added); also an rlib for the native driver
+crates/filasim-native  headless multi-core driver: JSON job -> optimize -> fine STL / STEP (see its README)
 web/                   Vite + React + three.js app
 web/src/engine/sdz/    .sdz reader (ZIP + ACIS faces) and face matching
 web/src/mm/            multi-material settings and types

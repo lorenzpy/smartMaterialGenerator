@@ -784,8 +784,8 @@ export interface InitOutput {
     readonly model_voxel_results: (a: number, b: number) => [number, number, number];
     readonly project_manifest: (a: number, b: number) => [number, number, number, number];
     readonly project_model: (a: number, b: number) => [number, number, number, number];
-    readonly set_cancel_flag: (a: any) => void;
     readonly set_progress_buffer: (a: any, b: any) => void;
+    readonly set_cancel_flag: (a: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

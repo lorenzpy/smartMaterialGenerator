@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `filasim-native` — runs a filaSim optimization job headless on all CPU cores.
+//!
+//! ```text
+//! filasim-native info <model.stl|3mf>          # bbox, triangles, faces
+//! filasim-native run  <job.json> [--out DIR]   # optimize, write results
+//! ```
+//!
+//! Same engine as the browser build, minus the browser: no WASM memory limit,
+//! all cores (set `RAYON_NUM_THREADS` to limit), a plain JSON job in and
+//! plain files out (summary.json, one STL per region, shape.stl for solid mode).
+//!
+//! Job file (all lengths mm, forces N, pressures MPa, moments N·mm):
+//! ```json
+//! { "model": "part.stl",
+//!   "material": { "e0": 2000, "nu": 0.35, "density": 1.2, "strength": 40, "strengthZ": 28 },
+//!   "voxelSizeMm": 0.9,                       // or "targetCells": 300000
+//!   "bcs": [
+//!     { "kind": "fixed", "select": { "box": [[x0,y0,z0],[x1,y1,z1]], "normal": [0,0,-1], "tolDeg": 25 } },
+//!     { "kind": "force", "select": {...}, "force": [0,0,-50] } ],
+//!   "optimize": { "solid": true, "budgetPct": 30, ... }   // OptimizeOpts, see filasim-wasm
+//! }
+//! ```
+//! Selections pick the triangles of the working mesh whose centre lies in `box`
+//! and (optionally) whose normal is within `tolDeg` of `normal`; `patches` picks
+//! by face id as `info` lists them.
+
+use filasim_wasm::{take_last_error, Model, OptSink};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1);
+}
+
+/// Unwrap a wasm-style Result: the native build keeps the message in a thread-local.
+fn ok<T>(r: Result<T, wasm_bindgen::JsValue>, what: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(_) => fail(format!("{what}: {}", take_last_error())),
+    }
+}
+
+struct Stderr {
+    t0: Instant,
+    quiet: bool,
+}
+
+impl OptSink for Stderr {
+    fn phase(&self, json: &str) {
+        let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        eprintln!("[{:7.1}s] phase: {}", self.t0.elapsed().as_secs_f64(), v["phase"].as_str().unwrap_or("?"));
+    }
+    fn iter(&self, json: &str, _: &[f32], _: &[f32], _: &[u32], _: &[f32]) {
+        if self.quiet {
+            return;
+        }
+        let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        eprintln!(
+            "[{:7.1}s] iter {:>3}/{} pass {}/{}  compliance {:.4}  mass {:.3}  change {:.4}  cg {}",
+            self.t0.elapsed().as_secs_f64(),
+            v["iteration"], v["maxIter"], v["pass"], v["passes"],
+            v["compliance"].as_f64().unwrap_or(f64::NAN),
+            v["massFrac"].as_f64().unwrap_or(f64::NAN),
+            v["meanChange"].as_f64().unwrap_or(f64::NAN),
+            v["innerIters"],
+        );
+    }
+}
+
+fn read_model(path: &Path) -> Model {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    ok(Model::new(&bytes, &path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()), "load model")
+}
+
+fn v3(v: &Value, what: &str) -> [f64; 3] {
+    let a = v.as_array().filter(|a| a.len() == 3).unwrap_or_else(|| fail(format!("{what}: expected [x,y,z]")));
+    [a[0].as_f64().unwrap_or(f64::NAN), a[1].as_f64().unwrap_or(f64::NAN), a[2].as_f64().unwrap_or(f64::NAN)]
+}
+
+/// Triangles selected by a job `select` object.
+fn select_tris(model: &Model, sel: &Value) -> Vec<u32> {
+    let pos = model.positions();
+    let n = pos.len() / 9;
+    let patches = model.patch_ids();
+    let want: Option<Vec<u32>> = sel["patches"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect());
+    let bx = sel.get("box").map(|b| (v3(&b[0], "box[0]"), v3(&b[1], "box[1]")));
+    let nrm = sel.get("normal").map(|v| v3(v, "normal"));
+    let cos_tol = sel["tolDeg"].as_f64().unwrap_or(25.0).to_radians().cos();
+    if want.is_none() && bx.is_none() {
+        fail("select needs `patches` and/or `box`");
+    }
+    let mut out = Vec::new();
+    for t in 0..n {
+        let o = 9 * t;
+        let p = |i: usize| [pos[o + 3 * i] as f64, pos[o + 3 * i + 1] as f64, pos[o + 3 * i + 2] as f64];
+        let (a, b, c) = (p(0), p(1), p(2));
+        if let Some(w) = &want {
+            if !w.contains(&patches[t]) {
+                continue;
+            }
+        }
+        if let Some((lo, hi)) = bx {
+            let g = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+            if (0..3).any(|d| g[d] < lo[d] || g[d] > hi[d]) {
+                continue;
+            }
+        }
+        if let Some(d) = nrm {
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nn = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            let l = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
+            let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if l == 0.0 || (nn[0] * d[0] + nn[1] * d[1] + nn[2] * d[2]) / (l * dl) < cos_tol {
+                continue;
+            }
+        }
+        out.push(t as u32);
+    }
+    out
+}
+
+fn info(path: &Path) {
+    let m = read_model(path);
+    let b = m.bbox();
+    let pos = m.positions();
+    let patches = m.patch_ids();
+    let mut area = std::collections::BTreeMap::<u32, (f64, [f64; 3])>::new();
+    for t in 0..pos.len() / 9 {
+        let o = 9 * t;
+        let p = |i: usize| [pos[o + 3 * i] as f64, pos[o + 3 * i + 1] as f64, pos[o + 3 * i + 2] as f64];
+        let (a, bb, c) = (p(0), p(1), p(2));
+        let u = [bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        let e = area.entry(patches[t]).or_insert((0.0, [0.0; 3]));
+        e.0 += 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        for d in 0..3 {
+            e.1[d] += 0.5 * n[d];
+        }
+    }
+    let mut faces: Vec<_> = area.into_iter().collect();
+    faces.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+    let faces: Vec<Value> = faces
+        .iter()
+        .take(40)
+        .map(|(id, (a, n))| {
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            let nn = [n[0] / l, n[1] / l, n[2] / l].map(|x| (x * 1000.0).round() / 1000.0);
+            json!({"id": id, "areaMm2": (a * 100.0).round() / 100.0, "normal": nn})
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&json!({
+        "triangles": m.triangle_count(), "bbox": b, "faces": m.patch_count(), "largestFaces": faces,
+        "threads": filasim_core::par::num_threads(),
+    })).unwrap());
+}
+
+/// (closed 2-manifold?, enclosed volume mm³) of a triangle mesh.
+fn mesh_stats(pos: &[f32], idx: &[u32]) -> (bool, f64) {
+    let mut edges: std::collections::HashMap<(u32, u32), (u32, i32)> = std::collections::HashMap::new();
+    let mut vol = 0f64;
+    for t in idx.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let e = edges.entry((a.min(b), a.max(b))).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += if a < b { 1 } else { -1 };
+        }
+        let p = |i: u32| [pos[3 * i as usize] as f64, pos[3 * i as usize + 1] as f64, pos[3 * i as usize + 2] as f64];
+        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+        vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+    }
+    // closed & consistently oriented: every edge in exactly two faces, opposite directions
+    (edges.values().all(|&(n, o)| n == 2 && o == 0), vol)
+}
+
+fn write_stl(path: &Path, pos: &[f32], idx: &[u32]) {
+    let mut out = vec![0u8; 80];
+    out.extend_from_slice(&((idx.len() / 3) as u32).to_le_bytes());
+    for t in idx.chunks_exact(3) {
+        let v = |i: u32| [pos[3 * i as usize], pos[3 * i as usize + 1], pos[3 * i as usize + 2]];
+        let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let mut n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l > 0.0 {
+            n = [n[0] / l, n[1] / l, n[2] / l];
+        }
+        for f in n.iter().chain(a.iter()).chain(b.iter()).chain(c.iter()) {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    std::fs::write(path, out).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+}
+
+fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
+    let job: Value = serde_json::from_str(&std::fs::read_to_string(job_path).unwrap_or_else(|e| fail(format!("{}: {e}", job_path.display()))))
+        .unwrap_or_else(|e| fail(format!("job file: {e}")));
+    std::fs::create_dir_all(out_dir).unwrap_or_else(|e| fail(format!("{}: {e}", out_dir.display())));
+    let base = job_path.parent().unwrap_or(Path::new("."));
+    let model_path = base.join(job["model"].as_str().unwrap_or_else(|| fail("job needs `model`")));
+    let t0 = Instant::now();
+    let mut model = read_model(&model_path);
+    let m = &job["material"];
+    let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
+    model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
+    if let Some(h) = job["voxelSizeMm"].as_f64() {
+        model.set_voxel_size(h);
+    } else if let Some(c) = job["targetCells"].as_u64() {
+        model.set_resolution(c as u32);
+    }
+    if let Some(a) = job.get("accelMmS2") {
+        let a = v3(a, "accelMmS2");
+        model.set_accel(a[0], a[1], a[2]);
+    }
+    model.clear_bcs();
+    for (i, bc) in job["bcs"].as_array().unwrap_or_else(|| fail("job needs `bcs`")).iter().enumerate() {
+        let kind = bc["kind"].as_str().unwrap_or("");
+        let tris = select_tris(&model, &bc["select"]);
+        if tris.is_empty() && kind != "accel" {
+            fail(format!("bcs[{i}] ({kind}): the selection matches no triangle"));
+        }
+        let vec = |k: &str| v3(&bc[k], k);
+        match kind {
+            "fixed" => model.add_fixed(&tris),
+            "frictionless" => model.add_frictionless(&tris),
+            "displacement" => {
+                let a = bc["axes"].as_array().map(|a| a.iter().map(|x| x.as_bool().unwrap_or(false)).collect::<Vec<_>>()).unwrap_or(vec![false, false, true]);
+                let d = if bc.get("disp").is_some() { vec("disp") } else { [0.0; 3] };
+                model.add_displacement(&tris, a[0], a[1], a[2], d[0], d[1], d[2]);
+            }
+            "elastic" => model.add_elastic(&tris, bc["stiffnessNPerMm3"].as_f64().unwrap_or(100.0)),
+            "force" => {
+                let f = vec("force");
+                model.add_force(&tris, f[0], f[1], f[2]);
+            }
+            "pressure" => model.add_pressure(&tris, bc["pressureMpa"].as_f64().unwrap_or_else(|| fail("pressure needs pressureMpa"))),
+            "bearing" => {
+                let f = vec("force");
+                model.add_bearing(&tris, f[0], f[1], f[2]);
+            }
+            "moment" => {
+                let mm = vec("momentNmm");
+                model.add_moment(&tris, mm[0], mm[1], mm[2]);
+            }
+            other => fail(format!("bcs[{i}]: unsupported kind \"{other}\"")),
+        }
+        eprintln!("bc {i}: {kind} on {} triangles", tris.len());
+    }
+    let opts = job.get("optimize").cloned().unwrap_or(json!({}));
+    let sink = Stderr { t0: Instant::now(), quiet };
+    eprintln!("threads: {}", filasim_core::par::num_threads());
+    let vox: Value = serde_json::from_str(&ok(model.voxel_info(), "voxelize")).unwrap_or(Value::Null);
+    eprintln!("grid: {vox}");
+    let t_opt = Instant::now();
+    let summary = ok(model.optimize_with(&opts.to_string(), &sink), "optimize");
+    let secs = t_opt.elapsed().as_secs_f64();
+    let mut sm: Value = serde_json::from_str(&summary).unwrap_or(Value::Null);
+    sm["wallSeconds"] = json!(secs);
+    sm["threads"] = json!(filasim_core::par::num_threads());
+    sm["setupSeconds"] = json!(t0.elapsed().as_secs_f64() - secs);
+    std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
+    for i in 0..model.region_count() {
+        let name = format!("region{}_density{:.0}.stl", i, model.region_density(i) * 100.0);
+        write_stl(&out_dir.join(name), &model.region_positions(i), &model.region_indices(i));
+    }
+    if opts["solid"].as_bool().unwrap_or(false) {
+        if let Ok(b) = model.export_solid_stl() {
+            std::fs::write(out_dir.join("shape.stl"), b).unwrap();
+        } else {
+            eprintln!("note: no shape.stl ({})", take_last_error());
+        }
+    }
+    if let Some(ex) = job.get("export") {
+        let t_ex = Instant::now();
+        let thr = ex["threshold"].as_f64().unwrap_or(0.5);
+        let refine = ex["refine"].as_u64().unwrap_or(2) as usize;
+        let smooth = ex["smoothPasses"].as_u64().unwrap_or(4) as usize;
+        let tol = ex["toleranceMm"].as_f64().unwrap_or(0.02);
+        // Without a cap the decimator turns flat faces into a few huge slivers.
+        let h = vox["h"].as_f64().unwrap_or(1.0);
+        let max_edge = ex["maxEdgeMm"].as_f64().unwrap_or(4.0 * h);
+        let (pos, idx, before) = ok(model.fine_surface(thr, refine, smooth, tol, max_edge), "fine surface");
+        let stats = mesh_stats(&pos, &idx);
+        let formats: Vec<&str> = ex["formats"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or(vec!["stl", "step"]);
+        let mut files = Vec::new();
+        if formats.contains(&"stl") {
+            write_stl(&out_dir.join("shape_fine.stl"), &pos, &idx);
+            files.push("shape_fine.stl");
+        }
+        if formats.contains(&"step") {
+            let step = filasim_core::stepout::write_faceted_step(&pos, &idx, "filasim_shape");
+            std::fs::write(out_dir.join("shape.step"), step).unwrap();
+            files.push("shape.step");
+        }
+        sm["fineMesh"] = json!({
+            "refine": refine, "smoothPasses": smooth, "toleranceMm": tol, "maxEdgeMm": max_edge, "isoThreshold": thr,
+            "trianglesBeforeDecimation": before, "triangles": idx.len() / 3, "vertices": pos.len() / 3,
+            "closedManifold": stats.0, "volumeMm3": stats.1, "files": files,
+            "seconds": t_ex.elapsed().as_secs_f64(),
+        });
+        std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
+    }
+    println!("{}", serde_json::to_string_pretty(&sm).unwrap());
+    eprintln!("done in {:.1}s (optimize {:.1}s) → {}", t0.elapsed().as_secs_f64(), secs, out_dir.display());
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    match a.first().map(|s| s.as_str()) {
+        Some("info") if a.len() == 2 => info(Path::new(&a[1])),
+        Some("run") if a.len() >= 2 => {
+            let out = a.iter().position(|x| x == "--out").and_then(|i| a.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("filasim-out"));
+            run(Path::new(&a[1]), &out, a.iter().any(|x| x == "--quiet"));
+        }
+        _ => {
+            eprintln!("usage:\n  filasim-native info <model.stl|3mf>\n  filasim-native run <job.json> [--out DIR] [--quiet]");
+            std::process::exit(2);
+        }
+    }
+}

@@ -103,8 +103,8 @@ export const model_voxel_result_field: (a: number, b: number, c: number, d: numb
 export const model_voxel_results: (a: number, b: number) => [number, number, number];
 export const project_manifest: (a: number, b: number) => [number, number, number, number];
 export const project_model: (a: number, b: number) => [number, number, number, number];
-export const set_cancel_flag: (a: any) => void;
 export const set_progress_buffer: (a: any, b: any) => void;
+export const set_cancel_flag: (a: any) => void;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
 export const __wbindgen_exn_store: (a: number) => void;

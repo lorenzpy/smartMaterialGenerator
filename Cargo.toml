@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/filasim-core", "crates/filasim-wasm"]
+members = ["crates/filasim-core", "crates/filasim-wasm", "crates/filasim-native"]
 
 # Single source of truth for the release version (crates inherit it via
 # `version.workspace = true`). Keep web/package.json in step when bumping,

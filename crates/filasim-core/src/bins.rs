@@ -676,8 +676,16 @@ pub fn extract_region_smooth(
 /// level set — the binary variant rasterizes to cell granularity and grows
 /// tent-shaped spikes wherever single cells cross the threshold.
 pub fn extract_iso(grid: &VoxelGrid, cell_value: &dyn Fn(usize) -> f64, iso: f64) -> RegionMesh {
+    let (field, lx, ly, lz) = coarse_lattice(grid, cell_value);
+    let origin = [grid.origin[0] - grid.h, grid.origin[1] - grid.h, grid.origin[2] - grid.h];
+    let (positions, indices) = marching_tets(&field, lx, ly, lz, grid.h, origin, iso);
+    RegionMesh { density: 0.0, positions, indices }
+}
+
+/// Node lattice of a per-cell scalar: grid nodes plus a one-cell void margin
+/// (`(nx+3)` per axis), node value = mean of the 8 adjacent cell values.
+fn coarse_lattice(grid: &VoxelGrid, cell_value: &dyn Fn(usize) -> f64) -> (Vec<f32>, usize, usize, usize) {
     let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
-    // Lattice nodes: grid nodes plus a margin ring => (nx+3) per axis.
     let (lx, ly, lz) = (nx + 3, ny + 3, nz + 3);
     let node = |i: usize, j: usize, k: usize| -> f64 {
         // Lattice node (i,j,k) = grid node (i-1, j-1, k-1); adjacent cells
@@ -696,8 +704,7 @@ pub fn extract_iso(grid: &VoxelGrid, cell_value: &dyn Fn(usize) -> f64, iso: f64
                     if cx >= nx || cy >= ny || cz >= nz {
                         continue;
                     }
-                    let ci = (cz * ny + cy) * nx + cx;
-                    acc += cell_value(ci);
+                    acc += cell_value((cz * ny + cy) * nx + cx);
                 }
             }
         }
@@ -711,8 +718,50 @@ pub fn extract_iso(grid: &VoxelGrid, cell_value: &dyn Fn(usize) -> f64, iso: f64
             }
         }
     }
+    (field, lx, ly, lz)
+}
+
+/// Isosurface on a lattice `refine`× finer than the FE grid: the node field is
+/// interpolated trilinearly, so the mesh resolution (`h / refine`) is chosen
+/// independently of the cell size the optimizer ran on. `refine` 1 equals
+/// [`extract_iso`] (up to the tetrahedral split of the finer cells).
+pub fn extract_iso_fine(
+    grid: &VoxelGrid,
+    cell_value: &dyn Fn(usize) -> f64,
+    iso: f64,
+    refine: usize,
+) -> RegionMesh {
+    let r = refine.clamp(1, 8);
+    let (coarse, lx, ly, lz) = coarse_lattice(grid, cell_value);
+    if r == 1 {
+        let origin = [grid.origin[0] - grid.h, grid.origin[1] - grid.h, grid.origin[2] - grid.h];
+        let (positions, indices) = marching_tets(&coarse, lx, ly, lz, grid.h, origin, iso);
+        return RegionMesh { density: 0.0, positions, indices };
+    }
+    let (fx, fy, fz) = ((lx - 1) * r + 1, (ly - 1) * r + 1, (lz - 1) * r + 1);
+    let mut fine = vec![0f32; fx * fy * fz];
+    let inv = 1.0 / r as f32;
+    // z-slabs in parallel: each slab of fine nodes reads two coarse z-planes.
+    crate::par::chunks_mut(&mut fine, fx * fy, |kf, slab| {
+        let (kc, tz) = ((kf / r).min(lz - 2), if kf == fz - 1 { 1.0 } else { (kf % r) as f32 * inv });
+        for jf in 0..fy {
+            let (jc, ty) = ((jf / r).min(ly - 2), if jf == fy - 1 { 1.0 } else { (jf % r) as f32 * inv });
+            for i in 0..fx {
+                let (ic, tx) = ((i / r).min(lx - 2), if i == fx - 1 { 1.0 } else { (i % r) as f32 * inv });
+                let c = |di: usize, dj: usize, dk: usize| coarse[((kc + dk) * ly + jc + dj) * lx + ic + di];
+                let x00 = c(0, 0, 0) * (1.0 - tx) + c(1, 0, 0) * tx;
+                let x10 = c(0, 1, 0) * (1.0 - tx) + c(1, 1, 0) * tx;
+                let x01 = c(0, 0, 1) * (1.0 - tx) + c(1, 0, 1) * tx;
+                let x11 = c(0, 1, 1) * (1.0 - tx) + c(1, 1, 1) * tx;
+                let y0 = x00 * (1.0 - ty) + x10 * ty;
+                let y1 = x01 * (1.0 - ty) + x11 * ty;
+                slab[jf * fx + i] = y0 * (1.0 - tz) + y1 * tz;
+            }
+        }
+    });
+    let hf = grid.h / r as f64;
     let origin = [grid.origin[0] - grid.h, grid.origin[1] - grid.h, grid.origin[2] - grid.h];
-    let (positions, indices) = marching_tets(&field, lx, ly, lz, grid.h, origin, iso);
+    let (positions, indices) = marching_tets(&fine, fx, fy, fz, hf, origin, iso);
     RegionMesh { density: 0.0, positions, indices }
 }
 
@@ -754,12 +803,23 @@ fn marching_tets(
         edge_vertex: &mut HashMap<(u32, u32), u32>,
     ) -> u32 {
         let (a, b) = if a < b { (a, b) } else { (b, a) };
-        if let Some(&v) = edge_vertex.get(&(a, b)) {
-            return v;
-        }
         let va = field[a as usize] as f64;
         let vb = field[b as usize] as f64;
         let t = ((iso - va) / (vb - va)).clamp(0.0, 1.0);
+        // A crossing that lands on a lattice node (iso == node value, common
+        // for binary-ish fields) is keyed by that NODE, not by the edge: all
+        // edges meeting there share one vertex, so the mesh stays topologically
+        // closed instead of leaving coincident-but-distinct vertices.
+        let key = if t <= 1e-6 {
+            (a, a)
+        } else if t >= 1.0 - 1e-6 {
+            (b, b)
+        } else {
+            (a, b)
+        };
+        if let Some(&v) = edge_vertex.get(&key) {
+            return v;
+        }
         let (ai, aj, ak) = ((a as usize) % lx, (a as usize / lx) % ly, (a as usize) / (lx * ly));
         let (bi, bj, bk) = ((b as usize) % lx, (b as usize / lx) % ly, (b as usize) / (lx * ly));
         let p = [
@@ -769,7 +829,7 @@ fn marching_tets(
         ];
         let v = (positions.len() / 3) as u32;
         positions.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32]);
-        edge_vertex.insert((a, b), v);
+        edge_vertex.insert(key, v);
         v
     }
     macro_rules! voe {
