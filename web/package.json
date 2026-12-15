@@ -8,6 +8,7 @@
     "wasm": "node scripts/build-wasm.mjs",
     "wasm:st": "node scripts/build-wasm.mjs st",
     "wasm:mt": "node scripts/build-wasm.mjs mt",
+    "bench:browser": "node scripts/bench-browser.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "check:units": "node scripts/check-units.mjs",

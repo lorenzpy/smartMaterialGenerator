@@ -46,7 +46,7 @@ const CHEB_LMAX_SAFETY: f32 = 1.1;
 const LMAX_ITERS_COLD: usize = 8;
 const LMAX_ITERS_WARM: usize = 3;
 const NODE_CHUNK: usize = 4096;
-/// Layout for f64 and cut cells. The f32 reference path uses REF_COLUMN.
+/// Layout for cut cells. Both reference kernels use REF_COLUMN.
 /// KE is SYMMETRIC, so "column j" IS
 /// row j: both forms stream the same contiguous rows, but the COLUMN form
 /// accumulates into 24 registers (24 broadcasts x 24 FMAs, no cross-lane
@@ -61,10 +61,88 @@ const KERNEL_COLUMN: bool = false;
 #[cfg(not(target_arch = "wasm32"))]
 const KERNEL_COLUMN: bool = true;
 
-// Transpose only WASM f32 reference matrices at setup. Cut matrices and the
-// outer f64 operator retain their original layout and reduction order.
+// Transpose WASM reference matrices at setup. Cut matrices stay row-major.
 const SIMD128: bool = cfg!(all(target_arch = "wasm32", target_feature = "simd128"));
 const REF_COLUMN: bool = KERNEL_COLUMN || SIMD128;
+
+// The outer CG operator needs all 53 mantissa bits. Keep the original
+// accumulation order per output, including any last-bit asymmetry left by
+// numerical integration. WASM previously computed row dots, so pack columns
+// once at setup. Native already reads rows as columns.
+fn reference_f64(ke: [[f64; 24]; 24]) -> [[f64; 24]; 24] {
+    if SIMD128 {
+        std::array::from_fn(|j| std::array::from_fn(|i| ke[i][j]))
+    } else {
+        ke
+    }
+}
+
+fn reference_diagonal(ke: &[[f64; 24]; 24]) -> [[[f64; 3]; 3]; 8] {
+    let blocks = ke_diag_blocks(ke);
+    if SIMD128 {
+        blocks.map(|b| std::array::from_fn(|i| std::array::from_fn(|j| b[j][i])))
+    } else {
+        blocks
+    }
+}
+
+#[inline]
+fn column_product64(ke: &[[f64; 24]; 24], x: &[f64; 24]) -> [f64; 24] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx") {
+        // SAFETY: guarded by the runtime feature check.
+        return unsafe { column_avx64(ke, x) };
+    }
+    let mut y = [0.; 24];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        // Two panels of 12 outputs keep only six accumulators live at once.
+        for start in [0, 12] {
+            let mut acc = [f64x2_splat(0.0); 6];
+            for j in 0..24 {
+                let v = f64x2_splat(x[j]);
+                for k in 0..6 {
+                    // SAFETY: each pair lies within this 12-double panel.
+                    let a = unsafe { v128_load(ke[j].as_ptr().add(start + 2 * k).cast()) };
+                    acc[k] = f64x2_add(acc[k], f64x2_mul(a, v));
+                }
+            }
+            for k in 0..6 {
+                // SAFETY: each panel writes six disjoint pairs within y.
+                unsafe { v128_store(y.as_mut_ptr().add(start + 2 * k).cast(), acc[k]) };
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for j in 0..24 {
+        for i in 0..24 {
+            y[i] += ke[j][i] * x[j];
+        }
+    }
+    y
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn column_avx64(ke: &[[f64; 24]; 24], x: &[f64; 24]) -> [f64; 24] {
+    use core::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_pd(); 6];
+    for j in 0..24 {
+        let v = _mm256_set1_pd(x[j]);
+        for k in 0..6 {
+            // SAFETY: six unaligned vectors span exactly 24 doubles.
+            let a = unsafe { _mm256_loadu_pd(ke[j].as_ptr().add(4 * k)) };
+            acc[k] = _mm256_add_pd(acc[k], _mm256_mul_pd(a, v));
+        }
+    }
+    let mut y = [0.; 24];
+    for k in 0..6 {
+        // SAFETY: same layout as the loads above.
+        unsafe { _mm256_storeu_pd(y.as_mut_ptr().add(4 * k), acc[k]) };
+    }
+    y
+}
 
 fn reference_f32(ke: &[[f64; 24]; 24]) -> [[f32; 24]; 24] {
     std::array::from_fn(|i| {
@@ -270,7 +348,7 @@ impl TiOverlay {
         }
         let ke64 = crate::fem::ke_hex_c(&c, hv);
         let ke = reference_f32(&ke64);
-        Self { ke, ke64, eps, c_unit: *c_unit }
+        Self { ke, ke64: reference_f64(ke64), eps, c_unit: *c_unit }
     }
 }
 
@@ -385,7 +463,7 @@ impl Level {
             nu,
             from_parent,
             ke,
-            ke64,
+            ke64: reference_f64(ke64),
             eps,
             ti,
             // Attached after construction by `set_cut`, finest level only.
@@ -682,7 +760,7 @@ impl Level {
     }
 
     fn build_dinv(&mut self) {
-        let blocks = ke_diag_blocks(&self.ke64);
+        let blocks = reference_diagonal(&self.ke64);
         let mut spring_blocks: std::collections::HashMap<u32, [[f64; 3]; 3]> = Default::default();
         for &(n, dir, k) in &self.springs {
             let e = spring_blocks.entry(n).or_insert([[0.0; 3]; 3]);
@@ -714,7 +792,7 @@ impl Level {
         // TI: the diagonal is the weighted sum of BOTH tensors' diagonals,
         // matching the two-KE matvec exactly (an approximate diagonal would
         // still converge, just slower — but a WRONG one hides real errors).
-        let ti_blocks = self.ti.as_ref().map(|t| (ke_diag_blocks(&t.ke64), &t.eps));
+        let ti_blocks = self.ti.as_ref().map(|t| (reference_diagonal(&t.ke64), &t.eps));
         let cut = self.cut.as_ref();
         let constrained = &self.constrained;
         par::chunks_mut_indexed(&mut dinv, 6 * NODE_CHUNK, |off, chunk| {
@@ -917,7 +995,7 @@ impl Level {
     /// y = K x (masked at constrained DOFs). x must be zero at constrained DOFs.
     pub fn apply(&self, x: &[f32], y: &mut [f32]) {
         self.apply_unmasked(x, y);
-        self.mask_live_f32(y);
+        self.finish_apply(y, None);
     }
 
     fn apply_unmasked(&self, x: &[f32], y: &mut [f32]) {
@@ -983,13 +1061,13 @@ impl Level {
                 Some((ke, inv_occ)) => unsafe {
                     self.apply_cell64_f32ke::<COLUMN>(ci, (e * inv_occ) as f64, ke, x, ys)
                 },
-                None => unsafe { self.apply_cell64::<COLUMN>(ci, e as f64, &self.ke64, x, ys) },
+                None => unsafe { self.apply_cell64::<REF_COLUMN>(ci, e as f64, &self.ke64, x, ys) },
             }
         }
         if let (Some(t), Some(te)) = (&self.ti, ti_eps) {
             let ei = te[ci];
             if ei > 0.0 {
-                unsafe { self.apply_cell64::<COLUMN>(ci, ei as f64, &t.ke64, x, ys) };
+                unsafe { self.apply_cell64::<REF_COLUMN>(ci, ei as f64, &t.ke64, x, ys) };
             }
         }
     }
@@ -1090,13 +1168,7 @@ impl Level {
         }
         let mut yl = [0f64; 24];
         if COLUMN {
-            for j in 0..24 {
-                let xj = xl[j];
-                let row = &ke[j];
-                for i in 0..24 {
-                    yl[i] += row[i] * xj;
-                }
-            }
+            yl = column_product64(ke, &xl);
             for v in yl.iter_mut() {
                 *v *= e;
             }
@@ -1292,7 +1364,9 @@ impl Level {
         });
     }
 
-    fn mask_live_f32(&self, y: &mut [f32]) {
+    /// Mask the operator result. When preparing restriction, form the
+    /// residual in the same pass so the cycle needs no second scratch field.
+    fn finish_apply(&self, y: &mut [f32], rhs: Option<&[f32]>) {
         let live = &self.live;
         let constrained = &self.constrained;
         par::chunks_mut_indexed(y, 3 * NODE_CHUNK, |off, yc| {
@@ -1302,9 +1376,17 @@ impl Level {
                 if !live[nb / BLK] {
                     continue;
                 }
-                for (i, v) in yb.iter_mut().enumerate() {
-                    if constrained[3 * nb + i] {
-                        *v = 0.0;
+                let mask = &constrained[3 * nb..3 * nb + yb.len()];
+                if let Some(r) = rhs {
+                    let src = &r[3 * nb..3 * nb + yb.len()];
+                    for ((v, &fixed), &ri) in yb.iter_mut().zip(mask).zip(src) {
+                        *v = ri - if fixed { 0.0 } else { *v };
+                    }
+                } else {
+                    for (v, &fixed) in yb.iter_mut().zip(mask) {
+                        if fixed {
+                            *v = 0.0;
+                        }
                     }
                 }
             }
@@ -1343,24 +1425,6 @@ impl Level {
                     if constrained[3 * nb + i] {
                         *v = 0.0;
                     }
-                }
-            }
-        });
-    }
-
-    /// `out = a - b` over LIVE blocks (both are zero elsewhere).
-    fn sub_live(&self, out: &mut [f32], a: &[f32], b: &[f32]) {
-        let live = &self.live;
-        par::chunks_mut_indexed(out, 3 * NODE_CHUNK, |off, oc| {
-            let n0 = off / 3;
-            for (bi, ob) in oc.chunks_mut(3 * BLK).enumerate() {
-                let nb = n0 + bi * BLK;
-                if !live[nb / BLK] {
-                    debug_assert!(ob.iter().all(|v| *v == 0.0));
-                    continue;
-                }
-                for (i, o) in ob.iter_mut().enumerate() {
-                    *o = a[3 * nb + i] - b[3 * nb + i];
                 }
             }
         });
@@ -1581,7 +1645,6 @@ struct Workspaces {
     r: Vec<Vec<f32>>,
     z: Vec<Vec<f32>>,
     t: Vec<Vec<f32>>,
-    t2: Vec<Vec<f32>>,
     d: Vec<Vec<f32>>,
     /// Coarse-PCG scratch (residual, preconditioned residual, A·p, search dir).
     /// Sized once to the coarsest level's ndof — reused on every V-cycle so the
@@ -1608,12 +1671,12 @@ fn v_cycle(
     }
     // Coarse-grid correction.
     {
-        level.apply(&ws.z[l], &mut ws.t[l]);
-        level.sub_live(&mut ws.t2[l], &ws.r[l], &ws.t[l]);
+        level.apply_unmasked(&ws.z[l], &mut ws.t[l]);
+        level.finish_apply(&mut ws.t[l], Some(&ws.r[l]));
         mark(l, Stage::Residual);
     }
     {
-        restrict(level, &ws.t2[l], &levels[l + 1], &mut ws.r[l + 1]);
+        restrict(level, &ws.t[l], &levels[l + 1], &mut ws.r[l + 1]);
         mark(l, Stage::Restrict);
     }
     v_cycle(levels, ws, l + 1, mark);
@@ -1814,7 +1877,6 @@ impl MgSolver {
             r: levels.iter().map(|l| vec![0f32; l.ndof()]).collect(),
             z: levels.iter().map(|l| vec![0f32; l.ndof()]).collect(),
             t: levels.iter().map(|l| vec![0f32; l.ndof()]).collect(),
-            t2: levels.iter().map(|l| vec![0f32; l.ndof()]).collect(),
             d: levels.iter().map(|l| vec![0f32; l.ndof()]).collect(),
             coarse_scratch: std::array::from_fn(|_| vec![0f32; coarse_n]),
         };
@@ -2007,9 +2069,8 @@ impl MgSolver {
                 return SolveStats { iterations: it, rel_residual: res, converged: false };
             }
             let alpha = rz / pq;
-            par::axpy64_live(u, alpha, &p, lv, lb);
-            par::axpy64_live(&mut r, -alpha, &q, lv, lb);
-            res = par::norm2_64_live(&r, lv, lb) / norm_b;
+            res = par::cg_update_live(u, &mut r, &mut self.ws.r[0], alpha, &p, &q, lv, lb)
+                / norm_b;
             self.last_trace.push(res as f32);
             if !res.is_finite() {
                 // Diverged (singular/near-singular operator). Surface the
@@ -2027,7 +2088,6 @@ impl MgSolver {
             if it % PROGRESS_STRIDE == 0 {
                 crate::progress::publish(&self.last_trace);
             }
-            par::demote_live(&mut self.ws.r[0], &r, lv, lb);
             self.run_cycle();
             let rz_new = par::dot_mixed_live(&r, &self.ws.z[0], lv, lb);
             // NEGATIVE RESULT: a flexible (Polak-Ribiere) beta, the textbook
@@ -2060,6 +2120,23 @@ mod cycle_tests {
     }
 
     #[test]
+    fn double_kernel_matches_scalar_even_for_asymmetric_inputs() {
+        let ke = std::array::from_fn(|j| std::array::from_fn(|i| {
+            ((j * 17 + i * 7) % 29) as f64 / 13.0 - 1.0
+        }));
+        let x = std::array::from_fn(|i| (i as f64 - 11.0) / 7.0);
+        let packed = reference_f64(ke);
+        let expected = std::array::from_fn(|i| {
+            (0..24).fold(0.0, |sum, j| {
+                let v = if SIMD128 { ke[i][j] } else { ke[j][i] };
+                sum + v * x[j]
+            })
+        });
+        assert_eq!(column_product64(&packed, &x), expected);
+        assert_eq!(reference_diagonal(&packed), ke_diag_blocks(&ke));
+    }
+
+    #[test]
     fn sparse_steps_match_masked_dense_updates() {
         // Cross a chunk boundary with internal voids, partial supports and
         // fully fixed active nodes. The last chunk is intentionally short.
@@ -2079,6 +2156,18 @@ mod cycle_tests {
         let mut expected = z.clone();
         let mut direction = z.clone();
         let mut w = z.clone();
+        // Mask before subtraction even when the supplied RHS has nonzero
+        // values at fixed DOFs. Completely dead blocks stay zero.
+        let mut input = rhs.clone();
+        par::mask_zero(&mut input, &level.constrained);
+        level.apply(&input, &mut t);
+        let mut fused = vec![0.; n];
+        level.apply_unmasked(&input, &mut fused);
+        level.finish_apply(&mut fused, Some(&rhs));
+        for i in 0..n {
+            let expected = if level.live[i / (3 * BLK)] { rhs[i] - t[i] } else { 0. };
+            assert_eq!(fused[i], expected);
+        }
         for first in [true, false, false, true] {
             if first {
                 level.cheb_step::<true>(&mut z, &mut d, &rhs, &t, 0., 0.6);

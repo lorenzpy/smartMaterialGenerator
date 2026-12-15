@@ -101,3 +101,29 @@ solver and prints the full displacement ratio and peak displacement.
 cargo build --release -p filasim-wasm --target wasm32-unknown-unknown
 node wasm-bench.js --quick
 ```
+
+### Threaded Chromium benchmark
+
+With the web dependencies and Playwright Chromium installed, run from
+`web/`. Rebuild the threaded package after every solver change.
+
+```sh
+npm run wasm:mt
+npm run bench:browser -- --threads 1,2,4,8,16 --cells 100000,300000,1000000
+npm run bench:browser -- --threads 8 --cells 100000 --repeat 3 --workflows
+```
+
+Each JSON line records a fresh Chromium page and worker running the threaded
+WASM Model API. A separate 10k-cell solve warms the module before a 40 × 10 ×
+10 mm STL cantilever is clamped at one end and loaded with 40 N at the other.
+Even one thread uses the shared-memory module. `--module DIR` selects a
+previously saved threaded package including its snippets directory.
+
+The `ms` fields measure STL import, voxelization, assembly and constraint
+checks, static solve and von Mises recovery. Add `--workflows` for one solid
+mode and a 35% infill optimization on the same model. Setup, rendering and
+worker messaging are outside the timers. `wasmMiB` is the high-water mark
+of allocated WASM linear memory including warmup, allocator slack and thread
+stacks. It excludes browser and JavaScript allocations. Compare iterations,
+residuals, peak displacement, stress and optional workflow results alongside
+the times. Use repeated trials on an otherwise idle machine for timing claims.
