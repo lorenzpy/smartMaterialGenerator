@@ -105,10 +105,11 @@ impl VoxelGrid {
         nz: usize,
     ) -> Self {
         let bvh = WindingBvh::build(mesh);
-        let mut scale = vec![0f32; nx * ny * nz];
+        // The first pass stores a binary classification, one byte per cell.
+        let mut center_in = vec![false; nx * ny * nz];
         let (onx, ony) = (nx, ny);
         let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
-        par::map_indexed(&mut scale, |i| {
+        par::map_indexed(&mut center_in, |i| {
             let cx = i % onx;
             let cy = (i / onx) % ony;
             let cz = i / (onx * ony);
@@ -117,11 +118,7 @@ impl VoxelGrid {
                 oy + (cy as f64 + 0.5) * h,
                 oz + (cz as f64 + 0.5) * h,
             ];
-            if bvh.winding_number(q).abs() >= 0.5 {
-                1.0
-            } else {
-                0.0
-            }
+            bvh.winding_number(q).abs() >= 0.5
         });
         // Finite-Cell occupancy pass. The center-inside result above is reused
         // only to find boundary cells fast; occupancy decides the final SET and
@@ -131,7 +128,7 @@ impl VoxelGrid {
         // iff occupancy ≥ BOUNDARY_FLOOR — including center-outside cells the
         // surface cuts (inflation) and dropping sub-floor slivers.
         const BOUNDARY_FLOOR: f32 = 0.15;
-        let center_in = scale.clone();
+        let mut scale = vec![0f32; center_in.len()];
         let onz = nz;
         par::map_indexed(&mut scale, |i| {
             let cx = i % onx;
@@ -144,10 +141,10 @@ impl VoxelGrid {
                     && x < onx as i64
                     && y < ony as i64
                     && z < onz as i64
-                    && center_in[((z as usize) * ony + y as usize) * onx + x as usize] > 0.0
+                    && center_in[((z as usize) * ony + y as usize) * onx + x as usize]
             };
             let (xi, yi, zi) = (cx as i64, cy as i64, cz as i64);
-            let self_in = center_in[i] > 0.0;
+            let self_in = center_in[i];
             let all_same = in_at(xi - 1, yi, zi) == self_in
                 && in_at(xi + 1, yi, zi) == self_in
                 && in_at(xi, yi - 1, zi) == self_in
@@ -157,25 +154,12 @@ impl VoxelGrid {
             if all_same {
                 return if self_in { 1.0 } else { 0.0 };
             }
-            // The 27 subsample points all lie in one cell, so they share almost
-            // the entire BVH descent — evaluate them in one traversal instead of
-            // 27 independent root-to-leaf walks (bit-for-bit the same result).
-            let mut pts = [[0f64; 3]; 27];
-            let mut k = 0;
-            for a in 0..3 {
-                for b in 0..3 {
-                    for c in 0..3 {
-                        pts[k] = [
-                            ox + (cx as f64 + (2 * a + 1) as f64 / 6.0) * h,
-                            oy + (cy as f64 + (2 * b + 1) as f64 / 6.0) * h,
-                            oz + (cz as f64 + (2 * c + 1) as f64 / 6.0) * h,
-                        ];
-                        k += 1;
-                    }
-                }
-            }
-            let mut w = [0f64; 27];
-            bvh.winding_number_batch(&pts, &mut w);
+            // The BVH can bound all 27 samples together on nodes that
+            // are entirely near or far from the cell.
+            let axis = |o: f64, cell: usize| {
+                std::array::from_fn(|k| o + (cell as f64 + (2 * k + 1) as f64 / 6.0) * h)
+            };
+            let w = bvh.winding_grid([axis(ox, cx), axis(oy, cy), axis(oz, cz)]);
             let inside = w.iter().filter(|&&x| x.abs() >= 0.5).count() as u32;
             let occ = inside as f32 / 27.0;
             if occ >= BOUNDARY_FLOOR {

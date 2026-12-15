@@ -15,6 +15,7 @@ const { values } = parseArgs({ options: {
   cells: { type: "string", default: "100000" },
   repeat: { type: "string", default: "1" },
   workflows: { type: "boolean" },
+  voxel: { type: "string" },
   module: { type: "string" },
 }});
 function counts(input, min, max) {
@@ -25,6 +26,10 @@ function counts(input, min, max) {
 }
 const threads = counts(values.threads, 1, 64);
 const targets = counts(values.cells, 10000, 4000000);
+const fixtures = new Map([["benchy", "3dbenchy.stl"], ["hook", "hook5 v3.stl"]]);
+if (values.voxel !== undefined && (!fixtures.has(values.voxel) || values.workflows)) {
+  throw Error("--voxel expects benchy or hook and cannot be combined with --workflows");
+}
 const repeat = Number(values.repeat);
 if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) {
   throw Error("--repeat expects a single integer between 1 and 100");
@@ -39,6 +44,10 @@ const server = createServer(async (req, res) => {
     if (req.url === "/") {
       res.setHeader("Content-Type", "text/html");
       return res.end("<!doctype html><title>filaSim benchmark</title>");
+    }
+    if (values.voxel && req.url === "/fixture.stl") {
+      res.setHeader("Content-Type", "application/octet-stream");
+      return res.end(await readFile(new URL("../../" + fixtures.get(values.voxel), import.meta.url)));
     }
     res.setHeader("Content-Type", req.url.endsWith(".wasm") ? "application/wasm" : "text/javascript");
     if (req.url === "/worker.js") return res.end(await readFile(new URL("./bench.worker.mjs", import.meta.url)));
@@ -71,7 +80,7 @@ try {
               else ok(data);
             };
             worker.postMessage(options);
-          }), { cells, threads: n, workflows: !!values.workflows });
+          }), { cells, threads: n, workflows: !!values.workflows, voxel: values.voxel });
           console.log(JSON.stringify({ chromium: browser.version(), trial, cells, threads: n, ...result }));
         } finally {
           await page.close();

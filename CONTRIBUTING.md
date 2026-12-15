@@ -111,6 +111,8 @@ With the web dependencies and Playwright Chromium installed, run from
 npm run wasm:mt
 npm run bench:browser -- --threads 1,2,4,8,16 --cells 100000,300000,1000000
 npm run bench:browser -- --threads 8 --cells 100000 --repeat 3 --workflows
+npm run bench:browser -- --voxel hook --threads 8 --cells 100000 --repeat 3
+npm run bench:browser -- --voxel benchy --threads 8 --cells 30000 --repeat 3
 ```
 
 Each JSON line records a fresh Chromium page and worker running the threaded
@@ -118,6 +120,11 @@ WASM Model API. A separate 10k-cell solve warms the module before a 40 × 10 ×
 10 mm STL cantilever is clamped at one end and loaded with 40 N at the other.
 Even one thread uses the shared-memory module. `--module DIR` selects a
 previously saved threaded package including its snippets directory.
+
+Use `--voxel hook` or `--voxel benchy` to time just import and voxelization
+of the repository STLs. The worker fetches the fixture before starting the
+import timer. These runs report the resulting solid count and grid spacing
+and skip static, modal and optimization work.
 
 The `ms` fields measure STL import, voxelization, assembly and constraint
 checks, static solve and von Mises recovery. Add `--workflows` for one solid

@@ -22,7 +22,7 @@ function beam() {
   return bytes;
 }
 
-async function run({ cells, threads, workflows }) {
+async function run({ cells, threads, workflows, voxel }) {
   if (!crossOriginIsolated) throw Error("Shared memory requires cross-origin isolation");
   const { default: init, Model, initThreadPool } = await import("./filasim_wasm.js");
   const { memory } = await init();
@@ -55,6 +55,20 @@ async function run({ cells, threads, workflows }) {
   const warm = prepare(10000);
   warm.solve();
   warm.free();
+  if (voxel) {
+    const response = await fetch("/fixture.stl");
+    if (!response.ok) throw Error("Failed to load " + voxel);
+    const stl = new Uint8Array(await response.arrayBuffer());
+    const mesh = timed("import", () => new Model(stl, voxel + ".stl"));
+    try {
+      mesh.set_resolution(cells);
+      const grid = timed("voxel", () => JSON.parse(mesh.voxel_info()));
+      if (!grid.solid) throw Error("Empty voxel grid");
+      return { voxel, ms, solid: grid.solid, h: grid.h, wasmMiB: memory.buffer.byteLength / 1048576 };
+    } finally {
+      mesh.free();
+    }
+  }
   const m = prepare(cells);
   try {
     const grid = timed("voxel", () => JSON.parse(m.voxel_info()));

@@ -301,6 +301,69 @@ impl WindingBvh {
         self.wn_batch(0, pts, out, &active[..pts.len()]);
     }
 
+    /// Classify a Cartesian 3x3x3 occupancy grid using the same node and
+    /// triangle order as winding_number_batch. Coordinates are sorted by axis.
+    pub(crate) fn winding_grid(&self, axes: [[f64; 3]; 3]) -> [f64; 27] {
+        let [xs, ys, zs] = axes;
+        let pts = std::array::from_fn(|i| [xs[i / 9], ys[i / 3 % 3], zs[i % 3]]);
+        let mut out = [0.; 27];
+        self.wn_grid(0, &pts, &mut out);
+        out
+    }
+
+    fn wn_grid(&self, idx: u32, pts: &[[f64; 3]; 27], out: &mut [f64; 27]) {
+        let node = &self.nodes[idx as usize];
+        let bt = BETA * node.radius;
+        let bt2 = bt * bt;
+        let c = node.centroid;
+        // Bound each component with the same subtractions as dist2. Comparing
+        // squared distances in the original order avoids a rounded sphere test.
+        let lo = [c[0] - pts[0][0], c[1] - pts[0][1], c[2] - pts[0][2]];
+        let hi = [c[0] - pts[26][0], c[1] - pts[26][1], c[2] - pts[26][2]];
+        let farthest = |i: usize| lo[i].abs().max(hi[i].abs());
+        if len2([farthest(0), farthest(1), farthest(2)]) <= bt2 {
+            if node.count == 0 {
+                self.wn_grid(node.left, pts, out);
+                self.wn_grid(node.right, pts, out);
+            } else {
+                for ti in node.start..node.start + node.count {
+                    let tri = &self.tris[ti as usize];
+                    for (o, p) in out.iter_mut().zip(pts) {
+                        *o += solid_angle(tri, p);
+                    }
+                }
+            }
+            return;
+        }
+        let nearest = |i: usize| hi[i].max(-lo[i]).max(0.0);
+        if (node.count == 0 || node.radius > 0.0)
+            && len2([nearest(0), nearest(1), nearest(2)]) > bt2
+        {
+            // All far. Reuse the x and xy products across rows and planes.
+            let a = node.area_normal;
+            for (plane, xs) in out.chunks_exact_mut(9).zip(pts.chunks_exact(9)) {
+                let x = c[0] - xs[0][0];
+                for (row, ys) in plane.chunks_exact_mut(3).zip(xs.chunks_exact(3)) {
+                    let y = c[1] - ys[0][1];
+                    let xy2 = x * x + y * y;
+                    let dot = a[0] * x + a[1] * y;
+                    for k in 0..3 {
+                        let z = c[2] - pts[k][2];
+                        let d = (xy2 + z * z).sqrt();
+                        row[k] += (dot + a[2] * z) / (4.0 * std::f64::consts::PI * (d * d * d));
+                    }
+                }
+            }
+            return;
+        }
+        // Split only ambiguous subtrees into individual point decisions.
+        const ALL: [u8; 27] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            18, 19, 20, 21, 22, 23, 24, 25, 26,
+        ];
+        self.wn_batch(idx, pts, out, &ALL);
+    }
+
     fn wn_batch(&self, idx: u32, pts: &[[f64; 3]], out: &mut [f64], active: &[u8]) {
         let node = &self.nodes[idx as usize];
         let is_leaf = node.count > 0;
@@ -534,4 +597,31 @@ fn solid_angle(t: &[f64; 9], q: &[f64; 3]) -> f64 {
         + (c[0] * a[0] + c[1] * a[1] + c[2] * a[2]) * lb;
     let omega = 2.0 * det.atan2(den);
     omega / (4.0 * std::f64::consts::PI)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::primitives;
+
+    #[test]
+    fn occupancy_grid_matches_individual_batch_decisions() {
+        let mut open = primitives::boxx([-2.; 3], [2.; 3]);
+        open.tris.pop();
+        for mesh in [open, primitives::sphere([0.; 3], 2., 24, 12)] {
+            let bvh = WindingBvh::build(&mesh);
+            for h in [0.01, 0.25, 1., 8.] {
+                for i in -12..=12 {
+                    let center = [i as f64 * 0.5, (i % 3) as f64, (i % 5) as f64];
+                    let axes = center.map(|c| [c - h, c, c + h]);
+                    let pts: [_; 27] = std::array::from_fn(|k| {
+                        [axes[0][k / 9], axes[1][k / 3 % 3], axes[2][k % 3]]
+                    });
+                    let mut reference = [0.; 27];
+                    bvh.winding_number_batch(&pts, &mut reference);
+                    assert_eq!(bvh.winding_grid(axes), reference);
+                }
+            }
+        }
+    }
 }
