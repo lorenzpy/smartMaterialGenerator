@@ -15,6 +15,7 @@ import { z } from "zod";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 
 const PORT = Number(process.env.FILASIM_PORT ?? 8765);
 const TIMEOUT_MS = Number(process.env.FILASIM_TIMEOUT_MS ?? 30000);
@@ -751,6 +752,62 @@ export function buildServer() {
         /* the result itself is still returned */
       }
       return out.ok ? asText(out) : { isError: true, content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+    }
+  );
+
+  server.registerTool(
+    "optimize_shape_native",
+    {
+      description:
+        "Smooth shape optimization on the native multi-core engine (no browser, no 4 GB limit; use for 100k-1M voxels). Give a job (model, material, bcs with face `select`, optimize, export) as an object or a job file path. Writes shape_fine.stl and shape.step (closed solid, tolerance-decimated) plus summary.json into the output folder and returns the summary and file list. Runs minutes to hours; progress lines are reported. Job format: see crates/filasim-native/README.md. Needs the binary (env FILASIM_NATIVE or target/release/filasim-native).",
+      inputSchema: {
+        job: z.record(z.string(), z.any()).optional().describe("Job object (as in the README); `model` must be a path"),
+        jobPath: z.string().optional().describe("Existing job.json instead of `job`"),
+        name: z.string().max(80).optional(),
+        outDir: z.string().optional().describe("Output folder (default: export folder / <name>)"),
+        threads: z.number().int().min(1).max(256).optional().describe("CPU threads (default: all)"),
+      },
+    },
+    async (a, extra) => {
+      const onProgress = progressSink(extra);
+      try {
+        const bin = process.env.FILASIM_NATIVE ?? path.resolve(path.dirname(new URL(import.meta.url).pathname), "../target/release/filasim-native");
+        await fs.access(bin).catch(() => {
+          throw new Error(`filasim-native not found at ${bin}. Build: cargo build --release -p filasim-native, or set FILASIM_NATIVE.`);
+        });
+        if (!a.job && !a.jobPath) throw new Error("Give `job` or `jobPath`.");
+        const name = safeName(a.name ?? "shape");
+        const out = path.resolve(a.outDir ?? path.join(EXPORT_DIR, name));
+        await fs.mkdir(out, { recursive: true });
+        let jobPath = a.jobPath;
+        if (!jobPath) {
+          jobPath = path.join(out, "job.json");
+          const job = { ...a.job };
+          if (typeof job.model === "string") job.model = path.resolve(job.model);
+          await fs.writeFile(jobPath, JSON.stringify(job, null, 2));
+        }
+        const env = { ...process.env, ...(a.threads ? { RAYON_NUM_THREADS: String(a.threads) } : {}) };
+        const code = await new Promise((resolve, reject) => {
+          const p = spawn(bin, ["run", jobPath, "--out", out], { env, stdio: ["ignore", "pipe", "pipe"] });
+          let tail = "";
+          const feed = (b) => {
+            for (const line of b.toString().split("\n")) {
+              if (!line.trim()) continue;
+              tail = (tail + "\n" + line).slice(-4000);
+              onProgress?.(line.slice(0, 200));
+            }
+          };
+          p.stdout.on("data", feed);
+          p.stderr.on("data", feed);
+          p.on("error", reject);
+          p.on("close", (c) => (c === 0 ? resolve(0) : reject(new Error(`filasim-native exited with ${c}:\n${tail}`))));
+        });
+        const summary = JSON.parse(await fs.readFile(path.join(out, "summary.json"), "utf8"));
+        const files = (await fs.readdir(out)).map((f) => path.join(out, f));
+        return asText({ ok: code === 0, outDir: out, files, summary });
+      } catch (e) {
+        return { isError: true, content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }] };
+      }
     }
   );
 

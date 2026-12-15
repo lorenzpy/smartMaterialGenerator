@@ -33,7 +33,7 @@ const tools = (await client.listTools()).tools.map((t) => t.name).sort();
 assert.deepEqual(tools, [
   "add_acceleration", "add_bearing_load", "add_cylindrical_support", "add_elastic_support", "add_force", "add_moment", "add_point_mass", "add_pressure", "add_support",
   "check_setup", "clear_loads", "export", "get_model", "get_multi_material", "get_print_settings", "get_stiffness", "get_viewport", "import_load_case", "import_model",
-  "list_faces", "list_loads", "list_materials", "remove_load", "remove_material", "run_analysis", "run_multi_material", "run_optimization", "run_pipeline",
+  "list_faces", "list_loads", "list_materials", "optimize_shape_native", "remove_load", "remove_material", "run_analysis", "run_multi_material", "run_optimization", "run_pipeline",
   "set_multi_material", "set_part_material", "set_print_settings", "upsert_material",
 ]);
 

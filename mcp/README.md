@@ -174,3 +174,10 @@ The support marker sits at the centroid of its faces and can lie outside the mat
 - `run_pipeline` accepts `materials`, `partMaterial`, `printSettings` and `multiMaterial` {settings, run}; they are applied in this order before the loads.
 - Accelerations are body loads: they have no entry in the per-load stiffness report (the report covers force, pressure, bearing, moment and point-mass loads; supports appear under reactions).
 - Not exposed yet: per-load-step values, multi-material 3MF export.
+
+## optimize_shape_native
+
+Runs the multi-core native engine (`crates/filasim-native`) from the MCP server, without the browser.
+Input: a `job` object (or `jobPath`) as described in `crates/filasim-native/README.md`, optional `name`,
+`outDir`, `threads`. Output: `shape_fine.stl`, `shape.step`, `summary.json` in the output folder; the tool
+returns the summary and the file list. Binary: `target/release/filasim-native` or env `FILASIM_NATIVE`.
