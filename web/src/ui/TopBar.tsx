@@ -54,7 +54,7 @@ export function TopBar() {
       <div className="brandmark">FS</div>
       <div className="brand">
         <b>filaSim</b>
-        <span>CNC Kitchen · browser FEA</span>
+        <span>CNC Kitchen · browser FEA · v{__APP_VERSION__}</span>
       </div>
       {/* An isotropic material has no build to simulate — the workspace
           selector collapses to its only valid entry and hides. */}

@@ -6,7 +6,7 @@ members = ["crates/filasim-core", "crates/filasim-wasm"]
 # `version.workspace = true`). Keep web/package.json in step when bumping,
 # then tag the release commit: `git tag v<version>`.
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 
 [profile.release]
 opt-level = 3
