@@ -13,6 +13,7 @@
 //! Flags: --cells a,b,c   target solid-cell counts (default 100k,300k,1M)
 //!        --levels N      cap the hierarchy depth (default: SolveSettings)
 //!        --tol T         MGCG relative-residual tolerance (default 1e-5)
+//!        --profile-vcycle   per-level phase times and coarse PCG stats during MGCG
 //!        --profile       time one apply64 vs one V-cycle (the cost split)
 //!        --kernel        isolated finest-level f32 matvec throughput
 //!        --occ           live/dead DOF census at several block granularities
@@ -222,6 +223,37 @@ fn problem_for(grid: &VoxelGrid) -> NodeProblem {
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_cycles(solver: &mut filasim_core::mg::MgSolver) {
+    let Some(rows) = solver.take_cycle_profile() else { return };
+    let coarse = rows.last().unwrap();
+    let n = coarse.cycles;
+    if n == 0 {
+        println!("           no V-cycles executed");
+        return;
+    }
+    let ms = |d: std::time::Duration| 1000.0 * d.as_secs_f64() / n as f64;
+    let total = |p: &filasim_core::mg::CycleProfile| {
+        p.pre + p.residual + p.restrict + p.prolong + p.post + p.coarse
+    };
+    let sum = ms(rows.iter().map(total).sum());
+    println!("           {n} V-cycles, {sum:.3} ms/cycle (exclusive ms per level, finest first)");
+    println!("           level          grid      pre residual restrict  prolong     post   coarse    total   share");
+    for (i, (level, p)) in solver.levels.iter().zip(&rows).enumerate() {
+        let dims = format!("{}x{}x{}", level.nx, level.ny, level.nz);
+        let t = ms(total(p));
+        println!(
+            "           {i:>5} {dims:>13} {:8.3} {:8.3} {:8.3} {:8.3} {:8.3} {:8.3} {t:8.3} {:6.1}%",
+            ms(p.pre), ms(p.residual), ms(p.restrict), ms(p.prolong), ms(p.post),
+            ms(p.coarse), 100.0 * t / sum.max(f64::EPSILON),
+        );
+    }
+    println!(
+        "           coarse PCG: {:.1} mean iterations, {} max, {}/{} exhausted the cap",
+        coarse.coarse_iters as f64 / n as f64, coarse.max_iters, coarse.capped, n,
+    );
 }
 
 fn main() {
@@ -436,6 +468,11 @@ fn main() {
             }
             let m1 = mem_now();
             let t0 = Instant::now();
+            #[cfg(not(target_arch = "wasm32"))]
+            if args.iter().any(|a| a == "--profile-vcycle") {
+                slot.get_or_insert_with(|| SolverCache::build(&grid, levels, &problem, &s, eps.clone()))
+                    .solver.start_cycle_profile();
+            }
             let r = match solve_cached(&mut slot, &grid, levels, &problem, &s, eps.clone(), tol, s.max_iter)
             {
                 Ok(r) => r,
@@ -484,7 +521,7 @@ fn main() {
             }
 
             // Coarsest-level dims for the hierarchy-depth diagnostic.
-            let cache = SolverCache::build(&grid, levels, &problem, &s, eps.clone());
+            let mut cache = slot.unwrap();
             let cl = cache.solver.levels.last().unwrap();
             let coarsest = format!("{}x{}x{}", cl.nx, cl.ny, cl.nz);
 
@@ -502,11 +539,13 @@ fn main() {
                 maxu,
             );
 
+            #[cfg(not(target_arch = "wasm32"))]
+            print_cycles(&mut cache.solver);
+
             if modal {
                 // Same hierarchy, driven by the LOBPCG eigensolver instead of CG:
                 // modal spends nearly all its time in V-cycles + the f64 matvec,
                 // so it inherits the same wins.
-                let mut cache = SolverCache::build(&grid, levels, &problem, &s, eps.clone());
                 let cfg = filasim_core::modal::ModalConfig::new(6);
                 let t = Instant::now();
                 let res = filasim_core::modal::analyze(
@@ -548,7 +587,6 @@ fn main() {
             }
 
             if profile {
-                let mut cache = cache;
                 let n = cache.solver.levels[0].ndof();
                 let x = vec![1e-3f64; n];
                 let mut y = vec![0f64; n];

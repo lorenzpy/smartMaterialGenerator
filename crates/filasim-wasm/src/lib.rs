@@ -681,6 +681,9 @@ pub struct Model {
     /// Reused solver hierarchy + warm start across solves (self-validating:
     /// falls back to a cold rebuild when grid/material/BCs/topology change).
     solver_cache: Option<SolverCache>,
+    /// One-shot handoff from check() to the next plain solid solve. Invalidated
+    /// on BC, body load, material or grid changes. Never used for other designs.
+    checked_solid: Option<filasim_core::solve::NodeProblem>,
     solution: Option<Solution>,
     /// Per-cell stiffness factors the CURRENT solution was computed with:
     /// None = plain solid solve (grid.scale), Some = binned-infill field.
@@ -1169,6 +1172,7 @@ impl Model {
             surface_recovery: false,
             grid: None,
             solver_cache: None,
+            checked_solid: None,
             solution: None,
             solution_eps: None,
             solution_ti: None,
@@ -1341,6 +1345,7 @@ impl Model {
             na[9 + r] = m[3 * r] * a[9] + m[3 * r + 1] * a[10] + m[3 * r + 2] * a[11] + m[9 + r];
         }
         self.transform_accum = na;
+        self.checked_solid = None;
         self.grid = None;
         self.solver_cache = None;
         self.solution = None;
@@ -1400,6 +1405,7 @@ impl Model {
         strength_z_mpa: f64,
         shear_strength_z_mpa: Option<f64>,
     ) {
+        self.checked_solid = None;
         self.settings.e0 = e0;
         self.settings.nu = nu;
         self.density = density_g_cm3 * 1e-9;
@@ -1432,6 +1438,7 @@ impl Model {
     /// entities to ONE summed vector and sets it here before solving; `[0,0,0]`
     /// clears the inertial load. Invalidates the cached solution/design.
     pub fn set_accel(&mut self, ax: f64, ay: f64, az: f64) {
+        self.checked_solid = None;
         self.accel = [ax, ay, az];
         self.solution = None;
         self.opt = None;
@@ -1442,6 +1449,7 @@ impl Model {
         if clamped != self.target_cells || self.fixed_h.is_some() {
             self.target_cells = clamped;
             self.fixed_h = None; // back to auto (part-volume) sizing
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.opt = None;
@@ -1455,6 +1463,7 @@ impl Model {
         let h = h.clamp(0.02, 50.0);
         if self.fixed_h != Some(h) {
             self.fixed_h = Some(h);
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.opt = None;
@@ -1468,6 +1477,7 @@ impl Model {
         let w = if wall_mm > 0.0 { wall_mm.clamp(WALL_MM.0, WALL_MM.1) } else { 0.0 };
         if (w - self.snap_wall).abs() > 1e-9 {
             self.snap_wall = w;
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.solution_eps = None;
@@ -1514,6 +1524,7 @@ impl Model {
     }
 
     pub fn clear_bcs(&mut self) {
+        self.checked_solid = None;
         self.bcs.clear();
         self.solution = None;
         self.opt = None;
@@ -1535,16 +1546,19 @@ impl Model {
         self.load_cases.push((self.bcs.clone(), weight.max(0.0), self.accel));
     }
 
-    pub fn add_fixed(&mut self, tris: &[u32]) {
-        self.bcs.push(BcSpec { kind: BcKind::Fixed, tris: tris.to_vec() });
+    fn push_bc(&mut self, bc: BcSpec) {
+        self.checked_solid = None;
+        self.bcs.push(bc);
         self.solution = None;
         self.opt = None;
     }
 
+    pub fn add_fixed(&mut self, tris: &[u32]) {
+        self.push_bc(BcSpec { kind: BcKind::Fixed, tris: tris.to_vec() });
+    }
+
     pub fn add_frictionless(&mut self, tris: &[u32]) {
-        self.bcs.push(BcSpec { kind: BcKind::Frictionless, tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Frictionless, tris: tris.to_vec() });
     }
 
     /// Displacement support: prescribe the selected global axes (x/y/z) to a
@@ -1560,12 +1574,10 @@ impl Model {
         vy: f64,
         vz: f64,
     ) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Displacement([fx, fy, fz], [vx, vy, vz]),
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Cylindrical support: lock any subset of the LOCAL cylinder directions of
@@ -1574,47 +1586,35 @@ impl Model {
     /// penalty springs per node. Radial+axial with tangential free = a journal
     /// bearing (the part can still turn about the axis).
     pub fn add_cylindrical(&mut self, tris: &[u32], radial: bool, tangential: bool, axial: bool) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Cylindrical([radial, tangential, axial]),
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Elastic ("soft") support: Winkler foundation, bedding modulus k in
     /// N/mm³ (surface pressure per unit displacement, σ = k·u).
     pub fn add_elastic(&mut self, tris: &[u32], k: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Elastic(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Elastic(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
     }
 
     pub fn add_force(&mut self, tris: &[u32], fx: f64, fy: f64, fz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Force([fx, fy, fz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Force([fx, fy, fz]), tris: tris.to_vec() });
     }
 
     pub fn add_pressure(&mut self, tris: &[u32], mpa: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Pressure(mpa), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Pressure(mpa), tris: tris.to_vec() });
     }
 
     /// Bearing load (N): radial force on a cylindrical bore, cosine-distributed
     /// over the loaded half (Ansys-style). Axial component is rejected.
     pub fn add_bearing(&mut self, tris: &[u32], fx: f64, fy: f64, fz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Bearing([fx, fy, fz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Bearing([fx, fy, fz]), tris: tris.to_vec() });
     }
 
     /// Moment (N·mm): deformable distributed couple over the selection.
     pub fn add_moment(&mut self, tris: &[u32], mx: f64, my: f64, mz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Moment([mx, my, mz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Moment([mx, my, mz]), tris: tris.to_vec() });
     }
 
     /// Remote point mass (DESIGN §16): a component of `mass` TONNE with its CG at
@@ -1625,12 +1625,10 @@ impl Model {
     /// distributes by the rigidity kinematics). Inert (load-wise) with no accel;
     /// the rigid stiffness is present regardless.
     pub fn add_mass(&mut self, tris: &[u32], px: f64, py: f64, pz: f64, mass: f64, rigid: bool) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Mass { point: [px, py, pz], mass, rigid },
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Fit a triangle selection to a cylinder and return the result as JSON:
@@ -1830,6 +1828,7 @@ impl Model {
         let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
             .map_err(err)?;
         let report = check_problem(grid, &asm);
+        self.checked_solid = report.ok.then_some(asm.problem);
         let comps: Vec<serde_json::Value> = report
             .components
             .iter()
@@ -1857,15 +1856,19 @@ impl Model {
     pub fn solve(&mut self) -> Result<String, JsValue> {
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
-        // Plain solid solve: eps = grid occupancy, so self-weight uses the same
-        // occupancy field for its per-cell material volume fraction.
-        let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
-            .map_err(err)?;
-        let report = check_problem(grid, &asm);
-        if !report.ok {
-            return Err(err("model is under-constrained — run check() for details"));
-        }
-        let sol = solve_nodes_cached(&mut self.solver_cache, grid, *levels, &asm.problem, &self.settings)
+        let problem = match self.checked_solid.take() {
+            Some(problem) => problem,
+            None => {
+                // Direct callers still get the full constraint check.
+                let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
+                    .map_err(err)?;
+                if !check_problem(grid, &asm).ok {
+                    return Err(err("model is under-constrained — run check() for details"));
+                }
+                asm.problem
+            }
+        };
+        let sol = solve_nodes_cached(&mut self.solver_cache, grid, *levels, &problem, &self.settings)
             .map_err(err)?;
         let out = serde_json::json!({
             "iterations": sol.iterations,
@@ -1901,6 +1904,7 @@ impl Model {
         opts_json: &str,
         on_layer: &js_sys::Function,
     ) -> Result<String, JsValue> {
+        self.checked_solid = None;
         let opts: BuildSimOpts = serde_json::from_str(opts_json).map_err(err)?;
         let eigen = [opts.shrink, opts.shrink, opts.shrink_z.unwrap_or(opts.shrink)];
         let exag = opts.exaggeration;
@@ -2183,6 +2187,7 @@ impl Model {
     /// JSON: solve() fields + massGrams/massSolidGrams/skinCells/
     /// interiorCells/skinLayers for the results dock.
     pub fn solve_printed(&mut self, opts_json: &str) -> Result<String, JsValue> {
+        self.checked_solid = None;
         let opts: PrintedOpts = serde_json::from_str(opts_json).map_err(err)?;
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
@@ -2332,6 +2337,7 @@ impl Model {
         opts_json: &str,
         on_progress: &js_sys::Function,
     ) -> Result<String, JsValue> {
+        self.checked_solid = None;
         let opts: ModalOpts = serde_json::from_str(opts_json).map_err(err)?;
         let free = opts.free;
         let num_modes = (opts.num_modes.clamp(1, 20)) as usize;
@@ -2501,6 +2507,7 @@ impl Model {
     /// solution + eps are left on this step so stash_result snapshots it. JSON
     /// matches solve().
     pub fn solve_optimized(&mut self) -> Result<String, JsValue> {
+        self.checked_solid = None;
         // ensure_grid first: a stale grid rebuilds here and clears opt_eps, so a
         // design that predates a resolution change falls through to a clean error.
         self.ensure_grid()?;
@@ -2879,6 +2886,7 @@ impl Model {
         opts_json: &str,
         progress: &js_sys::Function,
     ) -> Result<String, JsValue> {
+        self.checked_solid = None;
         self.ensure_grid()?;
         let opts: OptimizeOpts = serde_json::from_str(opts_json).map_err(err)?;
         // Phase pushes ride the SAME JS progress callback, as a single
@@ -7135,4 +7143,49 @@ pub extern "C" fn bench_solve(nx: u32, ny: u32, nz: u32, h: f64) -> f64 {
     let kappa = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
     let exact = f * l.powi(3) / (3.0 * e0 * inertia) + f * l / (kappa * g * area);
     tip[2] / exact
+}
+
+#[cfg(test)]
+mod checked_solid_tests {
+    use super::*;
+
+    #[test]
+    fn validated_problem_is_single_use_and_tracks_inputs() {
+        let mesh = primitives::boxx([0.; 3], [8., 4., 4.]);
+        let mut model = Model::from_import(mesh, 1, None, "beam");
+        model.set_voxel_size(1.0);
+        let face = |first| model.parents.iter().enumerate()
+            .filter_map(|(i, &p)| (p / 2 == first).then_some(i as u32))
+            .collect::<Vec<_>>();
+        let fixed = face(0);
+        let loaded = face(1);
+        model.add_fixed(&fixed);
+        model.add_force(&loaded, 10., 0., 0.);
+        let check = |m: &mut Model| {
+            m.check().unwrap();
+            assert!(m.checked_solid.is_some());
+        };
+        check(&mut model);
+        let cached = model.solve().unwrap();
+        assert!(model.checked_solid.is_none());
+        model.solver_cache = None;
+        assert_eq!(cached, model.solve().unwrap());
+
+        check(&mut model);
+        model.add_force(&loaded, 10., 0., 0.);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_accel(0., 0., -9810.);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_material(2100., 0.3, 1.2, 50., 30., None);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_voxel_size(0.8);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.clear_bcs();
+        model.check().unwrap();
+        assert!(model.checked_solid.is_none());
+    }
 }

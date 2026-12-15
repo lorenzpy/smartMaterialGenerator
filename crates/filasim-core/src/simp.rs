@@ -1187,9 +1187,8 @@ pub fn optimize_cached(
         for c in extra_caches.iter_mut() {
             c.solver.update_eps(eps.clone());
         }
-        // Unconditional refresh every iteration (the prepare inside
-        // solve_cached then sees eps unchanged and skips its own update).
-        slot.as_mut().unwrap().solver.update_eps(eps.clone());
+        // Compliance passes eps to solve_cached[_rhs], which refreshes the
+        // primary hierarchy in prepare. Only the modal path bypasses prepare.
         // Inner-solver effort of this iteration, for the progress readout —
         // MGCG iterations for compliance, multigrid V-cycles for the frequency
         // arm (the same unit of work, one level up).
@@ -1210,6 +1209,9 @@ pub fn optimize_cached(
             let vfrac = crate::freq::build_modal_vfrac(grid, &design_cells, &skin_frac, &x_phys);
             let cfg = crate::modal::ModalConfig::new(ks_modes);
             let solver = &mut slot.as_mut().unwrap().solver;
+            if solver.eps_exact() != eps.as_slice() {
+                solver.update_eps(eps);
+            }
             let (res, block) = match crate::modal::analyze_warm(
                 solver,
                 &vfrac,

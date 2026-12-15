@@ -71,3 +71,33 @@ machine with the MSVC toolchain.
 - Web: `cd web && npm run build` (tsc strict + vite).
 - New source files carry the SPDX header:
   `// SPDX-License-Identifier: AGPL-3.0-only`
+
+## Profiling the solver
+
+Run the native release benchmark from the repository root.
+
+```sh
+cargo run --release -p filasim-core --bin solvebench -- beam hook benchy --cells 100000 --profile-vcycle
+```
+
+The table reports mean milliseconds per V-cycle during the actual MGCG solve.
+Level 0 is finest. Each row excludes time in child levels, so the rows add
+up to one average cycle. The residual column includes the stiffness multiply
+and subtraction. The last row measures coarse PCG, followed by its mean and
+maximum iteration counts and the number of cycles that exhausted the budget.
+The cycle timer excludes the outer CG work, hierarchy setup and voxelization.
+
+Use `--profile` for isolated operator and preconditioner timings. For before
+and after comparisons, omit both profiling flags, hold `RAYON_NUM_THREADS`
+and the cell targets fixed, and repeat the runs. Compare iterations and
+displacement alongside elapsed time. Check physics outputs with
+`cargo run --release -p filasim-core --bin regbench -- --check crates/filasim-core/tests/regbench-baseline.tsv`.
+
+For a quick single-threaded WASM comparison, build the raw module and run
+the solid and sparse shell fixtures under Node. The script warms up the
+solver and prints the full displacement ratio and peak displacement.
+
+```sh
+cargo build --release -p filasim-wasm --target wasm32-unknown-unknown
+node wasm-bench.js --quick
+```
