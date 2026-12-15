@@ -211,3 +211,14 @@ assert.equal(refused, true, "foreign origin must be rejected");
 ws.close();
 await client.close();
 console.log("mcp bridge test: ok");
+
+// FusionGuard field-name aliases
+{
+  const { normalizeLoadSpec } = await import("../server.mjs");
+  const r = normalizeLoadSpec({ kind: "elastic", kN_mm3: 5, pressureMPa: 0.2, moment: [0, 0, 100] });
+  assert.equal(r.stiffnessNPerMm3, 5);
+  assert.equal(r.pressureMpa, 0.2);
+  assert.deepEqual(r.momentNmm, [0, 0, 100]);
+  assert.ok(!("kN_mm3" in r));
+  console.log("ok: FusionGuard aliases");
+}

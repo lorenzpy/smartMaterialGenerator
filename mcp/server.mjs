@@ -196,7 +196,20 @@ const loadSpec = z.object({
   massGrams: z.number().nonnegative().optional().describe("mass: grams"),
   pointMm: vec3.optional().describe("mass: centre of gravity, mm (default centroid of the faces)"),
   behavior: z.enum(["deformable", "rigid"]).optional(),
+  // Aliases used by FusionGuard's fg-loads/1 conversion (normalised by normalizeLoadSpec)
+  kN_mm3: z.number().positive().optional().describe("alias of stiffnessNPerMm3"),
+  pressureMPa: z.number().optional().describe("alias of pressureMpa"),
+  moment: vec3.optional().describe("alias of momentNmm"),
 });
+
+/** Map FusionGuard's field names onto the app's names. */
+export function normalizeLoadSpec(spec) {
+  const { kN_mm3, pressureMPa, moment, ...rest } = spec;
+  if (kN_mm3 !== undefined && rest.stiffnessNPerMm3 === undefined) rest.stiffnessNPerMm3 = kN_mm3;
+  if (pressureMPa !== undefined && rest.pressureMpa === undefined) rest.pressureMpa = pressureMPa;
+  if (moment !== undefined && rest.momentNmm === undefined) rest.momentNmm = moment;
+  return rest;
+}
 
 const materialSpec = z.object({
   name: z.string().min(1).max(60),
@@ -693,7 +706,8 @@ export function buildServer() {
           out.multiMaterialSetup = await step("multi-material settings", () => callApp("multi_material", a.multiMaterial.settings));
         if (a.clearLoads) await step("clear loads", () => callApp("clear_loads"));
         const placed = [];
-        for (const [i, spec] of (a.loads ?? []).entries()) {
+        for (const [i, rawSpec] of (a.loads ?? []).entries()) {
+          const spec = normalizeLoadSpec(rawSpec);
           const { select, ...rest } = spec;
           placed.push(
             await step(`load ${i + 1} (${spec.kind})`, async () => {
