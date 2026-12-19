@@ -150,6 +150,9 @@ pub struct PipelineCfg<'a> {
     /// goal, its binding-region view and the §20 settings sweep all score the
     /// same cells. Empty ⇒ no exclusion (the pre-§20 criterion).
     pub bc_excl: &'a [bool],
+    /// Warm start: density per padded grid cell (`grid.cell_count()` long), e.g.
+    /// resampled from a coarse run (coarse-to-fine). None = uniform start.
+    pub warm_field: Option<&'a [f64]>,
     /// Optional / cheaper check solves (all default to the full behaviour).
     pub checks: CheckCfg,
 }
@@ -570,7 +573,7 @@ pub fn run_optimization(
     } else {
         (params.floor, cfg.ref_frac)
     };
-    let mut warm_x: Option<Vec<f64>> = None;
+    let mut warm_x: Option<Vec<f64>> = cfg.warm_field.map(|w| w.to_vec());
     let mut warm_u: Option<Vec<f64>> = None;
     let mut pass_trace: Vec<(f64, f64)> = Vec::new();
     let mut total_iters = 0usize;
@@ -1173,6 +1176,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 4,
             bc_excl: &[],
+            warm_field: None,
             checks: CheckCfg::default(),
         };
         let oc = run_optimization(
@@ -1247,6 +1251,7 @@ mod tests {
                 levels_pct: None,
                 smooth_iters: 0,
                 bc_excl: &[],
+                warm_field: None,
                 checks: CheckCfg::default(),
             };
             run_optimization(
@@ -1308,6 +1313,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            warm_field: None,
             checks: CheckCfg::default(),
         };
         let plain = run_optimization(
@@ -1358,6 +1364,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            warm_field: None,
             checks: CheckCfg::default(),
         };
         let run = |loads: &LoadSet| {

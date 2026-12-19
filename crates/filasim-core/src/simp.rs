@@ -1014,6 +1014,11 @@ pub fn optimize_cached(
             for v in x.iter_mut() {
                 *v = v.clamp(params.floor, params.cap);
             }
+        } else if w.len() == grid.cell_count() {
+            // Full-grid field (coarse-to-fine): pick the design cells.
+            for (k, &c) in design_cells.iter().enumerate() {
+                x[k] = w[c as usize].clamp(params.floor, params.cap);
+            }
         }
     }
     let mut x_phys = vec![0f64; design_cells.len()];

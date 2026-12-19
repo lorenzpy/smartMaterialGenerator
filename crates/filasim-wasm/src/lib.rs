@@ -681,6 +681,8 @@ pub struct Model {
     /// Reused solver hierarchy + warm start across solves (self-validating:
     /// falls back to a cold rebuild when grid/material/BCs/topology change).
     solver_cache: Option<SolverCache>,
+    /// Coarse-to-fine warm start: density per grid cell, consumed by the next optimize.
+    warm_field: Option<Vec<f64>>,
     solution: Option<Solution>,
     /// Per-cell stiffness factors the CURRENT solution was computed with:
     /// None = plain solid solve (grid.scale), Some = binned-infill field.
@@ -1019,6 +1021,7 @@ impl Model {
             surface_recovery: true,
             grid: None,
             solver_cache: None,
+            warm_field: None,
             solution: None,
             solution_eps: None,
             solution_ti: None,
@@ -5504,6 +5507,69 @@ impl OptSink for JsSink<'_> {
 
 // Not exported to JS: callable from Rust (native driver) with any sink.
 impl Model {
+    /// Coarse-to-fine: seed the next `optimize` of this (finer) model with the
+    /// optimized density of `coarse` (solid-mode result). Both models share the
+    /// part's world frame; the coarse field is sampled trilinearly at each fine
+    /// cell centre (anchor/load cells count as 1, void as 0). Returns the number
+    /// of fine cells that received a value, 0 if nothing usable.
+    pub fn warm_start_from(&mut self, coarse: &Model) -> usize {
+        if self.ensure_grid().is_err() {
+            return 0;
+        }
+        let (Some(opt), Some((cg, _))) = (coarse.opt.as_ref(), coarse.grid.as_ref()) else {
+            return 0;
+        };
+        let mut cf = vec![0f64; cg.cell_count()];
+        for &c in &opt.anchor_cells {
+            cf[c as usize] = 1.0;
+        }
+        for (k, &c) in opt.design_cells.iter().enumerate() {
+            cf[c as usize] = opt.x_cont[k];
+        }
+        let Some((fg, _)) = self.grid.as_ref() else { return 0 };
+        let mut out = vec![0f64; fg.cell_count()];
+        let at = |ix: i64, iy: i64, iz: i64| -> f64 {
+            if ix < 0 || iy < 0 || iz < 0 || ix >= cg.nx as i64 || iy >= cg.ny as i64 || iz >= cg.nz as i64 {
+                return 0.0;
+            }
+            cf[(iz as usize * cg.ny + iy as usize) * cg.nx + ix as usize]
+        };
+        let mut n = 0usize;
+        for z in 0..fg.nz {
+            for y in 0..fg.ny {
+                for x in 0..fg.nx {
+                    let p = [
+                        fg.origin[0] + (x as f64 + 0.5) * fg.h,
+                        fg.origin[1] + (y as f64 + 0.5) * fg.h,
+                        fg.origin[2] + (z as f64 + 0.5) * fg.h,
+                    ];
+                    // continuous coarse-cell coordinates, cell centres at integers
+                    let u = [
+                        (p[0] - cg.origin[0]) / cg.h - 0.5,
+                        (p[1] - cg.origin[1]) / cg.h - 0.5,
+                        (p[2] - cg.origin[2]) / cg.h - 0.5,
+                    ];
+                    let (i0, j0, k0) = (u[0].floor() as i64, u[1].floor() as i64, u[2].floor() as i64);
+                    let (tx, ty, tz) = (u[0] - i0 as f64, u[1] - j0 as f64, u[2] - k0 as f64);
+                    let mut v = 0.0;
+                    for (dz, wz) in [(0, 1.0 - tz), (1, tz)] {
+                        for (dy, wy) in [(0, 1.0 - ty), (1, ty)] {
+                            for (dx, wx) in [(0, 1.0 - tx), (1, tx)] {
+                                v += wx * wy * wz * at(i0 + dx, j0 + dy, k0 + dz);
+                            }
+                        }
+                    }
+                    if v > 0.0 {
+                        n += 1;
+                    }
+                    out[(z * fg.ny + y) * fg.nx + x] = v;
+                }
+            }
+        }
+        self.warm_field = Some(out);
+        n
+    }
+
     /// Smooth, fine-resolution surface of the optimized shape (Part Topo result):
     /// the continuous density field is re-extracted on a lattice `refine`× finer
     /// than the FE grid, smoothed, then decimated to `tolerance_mm`.
@@ -5757,7 +5823,9 @@ impl Model {
                 Some(l)
             }
         });
+        let warm = self.warm_field.take().filter(|w| w.len() == grid.cell_count());
         let cfg = filasim_core::pipeline::PipelineCfg {
+            warm_field: warm.as_deref(),
             eval: filasim_core::pipeline::EvalLaw { exp: eval_exp, coeff: eval_coeff },
             goal_match,
             strength: strength_goal,
