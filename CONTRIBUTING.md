@@ -71,3 +71,66 @@ machine with the MSVC toolchain.
 - Web: `cd web && npm run build` (tsc strict + vite).
 - New source files carry the SPDX header:
   `// SPDX-License-Identifier: AGPL-3.0-only`
+
+## Profiling the solver
+
+Run the native release benchmark from the repository root.
+
+```sh
+cargo run --release -p filasim-core --bin solvebench -- beam hook benchy --cells 100000 --profile-vcycle
+```
+
+The table reports mean milliseconds per V-cycle during the actual MGCG solve.
+Level 0 is finest. Each row excludes time in child levels, so the rows add
+up to one average cycle. The residual column includes the stiffness multiply
+and subtraction. The last row measures coarse PCG, followed by its mean and
+maximum iteration counts and the number of cycles that exhausted the budget.
+The cycle timer excludes the outer CG work, hierarchy setup and voxelization.
+
+Use `--profile` for isolated operator and preconditioner timings. For before
+and after comparisons, omit both profiling flags, hold `RAYON_NUM_THREADS`
+and the cell targets fixed, and repeat the runs. Compare iterations and
+displacement alongside elapsed time. Check physics outputs with
+`cargo run --release -p filasim-core --bin regbench -- --check crates/filasim-core/tests/regbench-baseline.tsv`.
+
+For a quick single-threaded WASM comparison, build the raw module and run
+the solid and sparse shell fixtures under Node. The script warms up the
+solver and prints the full displacement ratio and peak displacement.
+
+```sh
+cargo build --release -p filasim-wasm --target wasm32-unknown-unknown
+node wasm-bench.js --quick
+```
+
+### Threaded Chromium benchmark
+
+With the web dependencies and Playwright Chromium installed, run from
+`web/`. Rebuild the threaded package after every solver change.
+
+```sh
+npm run wasm:mt
+npm run bench:browser -- --threads 1,2,4,8,16 --cells 100000,300000,1000000
+npm run bench:browser -- --threads 8 --cells 100000 --repeat 3 --workflows
+npm run bench:browser -- --voxel hook --threads 8 --cells 100000 --repeat 3
+npm run bench:browser -- --voxel benchy --threads 8 --cells 30000 --repeat 3
+```
+
+Each JSON line records a fresh Chromium page and worker running the threaded
+WASM Model API. A separate 10k-cell solve warms the module before a 40 × 10 ×
+10 mm STL cantilever is clamped at one end and loaded with 40 N at the other.
+Even one thread uses the shared-memory module. `--module DIR` selects a
+previously saved threaded package including its snippets directory.
+
+Use `--voxel hook` or `--voxel benchy` to time just import and voxelization
+of the repository STLs. The worker fetches the fixture before starting the
+import timer. These runs report the resulting solid count and grid spacing
+and skip static, modal and optimization work.
+
+The `ms` fields measure STL import, voxelization, assembly and constraint
+checks, static solve and von Mises recovery. Add `--workflows` for one solid
+mode and a 35% infill optimization on the same model. Setup, rendering and
+worker messaging are outside the timers. `wasmMiB` is the high-water mark
+of allocated WASM linear memory including warmup, allocator slack and thread
+stacks. It excludes browser and JavaScript allocations. Compare iterations,
+residuals, peak displacement, stress and optional workflow results alongside
+the times. Use repeated trials on an otherwise idle machine for timing claims.

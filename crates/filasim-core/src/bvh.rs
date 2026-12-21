@@ -15,6 +15,8 @@ thread_local! {
     /// millions of calls — and each previously allocated a fresh 64-slot Vec.
     /// One buffer per rayon worker (or the single wasm thread) removes that.
     static WN_STACK: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// The same for `first_hit` (one call per thin-gap scan ray).
+    static RAY_STACK: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 const LEAF_SIZE: usize = 8;
@@ -108,6 +110,51 @@ impl WindingBvh {
         let (first, second) = if dl <= dr { (node.left, node.right) } else { (node.right, node.left) };
         self.closest_recurse(first, q, best);
         self.closest_recurse(second, q, best);
+    }
+
+    /// First triangle crossed by the segment `o + t·d`, `t ∈ (t_min, t_max)`,
+    /// other than ORIGINAL triangle `skip`: (original index, t). Two-sided
+    /// Möller–Trumbore (1997); nodes pruned by their bounding spheres against
+    /// the segment shortened to the best hit so far. `t` is in units of |d|.
+    /// The thin-gap scan's ray (DESIGN §28.6).
+    pub fn first_hit(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: u32) -> Option<(u32, f64)> {
+        let dd = dot3(d, d);
+        if dd <= 0.0 {
+            return None;
+        }
+        RAY_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        stack.clear();
+        stack.push(0);
+        let mut best: Option<(u32, f64)> = None;
+        let mut t_hi = t_max;
+        while let Some(idx) = stack.pop() {
+            let node = &self.nodes[idx as usize];
+            // Closest point of the live segment to the node's sphere centre.
+            let s = (dot3(sub3(node.centroid, o), d) / dd).clamp(t_min, t_hi);
+            let p = [o[0] + s * d[0], o[1] + s * d[1], o[2] + s * d[2]];
+            if dist2(&p, &node.centroid) > node.radius * node.radius {
+                continue;
+            }
+            if node.count == 0 {
+                stack.push(node.left);
+                stack.push(node.right);
+                continue;
+            }
+            for ti in node.start..node.start + node.count {
+                if self.orig[ti as usize] == skip {
+                    continue;
+                }
+                if let Some(t) = ray_tri(&self.tris[ti as usize], o, d) {
+                    if t > t_min && t < t_hi {
+                        t_hi = t;
+                        best = Some((self.orig[ti as usize], t));
+                    }
+                }
+            }
+        }
+        best
+        })
     }
 
     /// Aggregate dipole data bottom-up.
@@ -254,6 +301,69 @@ impl WindingBvh {
         self.wn_batch(0, pts, out, &active[..pts.len()]);
     }
 
+    /// Classify a Cartesian 3x3x3 occupancy grid using the same node and
+    /// triangle order as winding_number_batch. Coordinates are sorted by axis.
+    pub(crate) fn winding_grid(&self, axes: [[f64; 3]; 3]) -> [f64; 27] {
+        let [xs, ys, zs] = axes;
+        let pts = std::array::from_fn(|i| [xs[i / 9], ys[i / 3 % 3], zs[i % 3]]);
+        let mut out = [0.; 27];
+        self.wn_grid(0, &pts, &mut out);
+        out
+    }
+
+    fn wn_grid(&self, idx: u32, pts: &[[f64; 3]; 27], out: &mut [f64; 27]) {
+        let node = &self.nodes[idx as usize];
+        let bt = BETA * node.radius;
+        let bt2 = bt * bt;
+        let c = node.centroid;
+        // Bound each component with the same subtractions as dist2. Comparing
+        // squared distances in the original order avoids a rounded sphere test.
+        let lo = [c[0] - pts[0][0], c[1] - pts[0][1], c[2] - pts[0][2]];
+        let hi = [c[0] - pts[26][0], c[1] - pts[26][1], c[2] - pts[26][2]];
+        let farthest = |i: usize| lo[i].abs().max(hi[i].abs());
+        if len2([farthest(0), farthest(1), farthest(2)]) <= bt2 {
+            if node.count == 0 {
+                self.wn_grid(node.left, pts, out);
+                self.wn_grid(node.right, pts, out);
+            } else {
+                for ti in node.start..node.start + node.count {
+                    let tri = &self.tris[ti as usize];
+                    for (o, p) in out.iter_mut().zip(pts) {
+                        *o += solid_angle(tri, p);
+                    }
+                }
+            }
+            return;
+        }
+        let nearest = |i: usize| hi[i].max(-lo[i]).max(0.0);
+        if (node.count == 0 || node.radius > 0.0)
+            && len2([nearest(0), nearest(1), nearest(2)]) > bt2
+        {
+            // All far. Reuse the x and xy products across rows and planes.
+            let a = node.area_normal;
+            for (plane, xs) in out.chunks_exact_mut(9).zip(pts.chunks_exact(9)) {
+                let x = c[0] - xs[0][0];
+                for (row, ys) in plane.chunks_exact_mut(3).zip(xs.chunks_exact(3)) {
+                    let y = c[1] - ys[0][1];
+                    let xy2 = x * x + y * y;
+                    let dot = a[0] * x + a[1] * y;
+                    for k in 0..3 {
+                        let z = c[2] - pts[k][2];
+                        let d = (xy2 + z * z).sqrt();
+                        row[k] += (dot + a[2] * z) / (4.0 * std::f64::consts::PI * (d * d * d));
+                    }
+                }
+            }
+            return;
+        }
+        // Split only ambiguous subtrees into individual point decisions.
+        const ALL: [u8; 27] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            18, 19, 20, 21, 22, 23, 24, 25, 26,
+        ];
+        self.wn_batch(idx, pts, out, &ALL);
+    }
+
     fn wn_batch(&self, idx: u32, pts: &[[f64; 3]], out: &mut [f64], active: &[u8]) {
         let node = &self.nodes[idx as usize];
         let is_leaf = node.count > 0;
@@ -383,6 +493,35 @@ fn len2(a: [f64; 3]) -> f64 {
     dot3(a, a)
 }
 
+/// Ray parameter where `o + t·d` crosses triangle `t` (either side), if it does.
+fn ray_tri(t: &[f64; 9], o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let a = [t[0], t[1], t[2]];
+    let e1 = [t[3] - t[0], t[4] - t[1], t[5] - t[2]];
+    let e2 = [t[6] - t[0], t[7] - t[1], t[8] - t[2]];
+    let p = cross3(d, e2);
+    let det = dot3(e1, p);
+    let scale = (len2(e1) * len2(e2)).sqrt() * len2(d).sqrt();
+    if det.abs() <= 1e-12 * scale {
+        return None; // the ray runs parallel to the triangle
+    }
+    let inv = 1.0 / det;
+    let tv = sub3(o, a);
+    let u = dot3(tv, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross3(tv, e1);
+    let v = dot3(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    Some(dot3(e2, q) * inv)
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
 /// Squared distance from p to triangle t (Ericson, Real-Time Collision Detection §5.1.5).
 fn point_tri_dist2(t: &[f64; 9], p: &[f64; 3]) -> f64 {
     let a = [t[0], t[1], t[2]];
@@ -458,4 +597,31 @@ fn solid_angle(t: &[f64; 9], q: &[f64; 3]) -> f64 {
         + (c[0] * a[0] + c[1] * a[1] + c[2] * a[2]) * lb;
     let omega = 2.0 * det.atan2(den);
     omega / (4.0 * std::f64::consts::PI)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::primitives;
+
+    #[test]
+    fn occupancy_grid_matches_individual_batch_decisions() {
+        let mut open = primitives::boxx([-2.; 3], [2.; 3]);
+        open.tris.pop();
+        for mesh in [open, primitives::sphere([0.; 3], 2., 24, 12)] {
+            let bvh = WindingBvh::build(&mesh);
+            for h in [0.01, 0.25, 1., 8.] {
+                for i in -12..=12 {
+                    let center = [i as f64 * 0.5, (i % 3) as f64, (i % 5) as f64];
+                    let axes = center.map(|c| [c - h, c, c + h]);
+                    let pts: [_; 27] = std::array::from_fn(|k| {
+                        [axes[0][k / 9], axes[1][k / 3 % 3], axes[2][k % 3]]
+                    });
+                    let mut reference = [0.; 27];
+                    bvh.winding_number_batch(&pts, &mut reference);
+                    assert_eq!(bvh.winding_grid(axes), reference);
+                }
+            }
+        }
+    }
 }

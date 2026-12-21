@@ -6,6 +6,7 @@ import { TopBar } from "./ui/TopBar";
 import { StepRail } from "./ui/StepRail";
 import { StepPanel } from "./ui/StepPanel";
 import { Inspector, useInspectorPopulated } from "./ui/Inspector";
+import { RefineCard, RefineMenu } from "./ui/RefineCard";
 import { StatusStrip } from "./ui/StatusStrip";
 import { ViewportChips } from "./ui/ViewportChips";
 import { SettingsModal } from "./ui/Settings";
@@ -20,8 +21,10 @@ import { SupportBanner } from "./ui/SupportBanner";
 import { SupportModal } from "./ui/SupportModal";
 import { NerdLog } from "./ui/NerdLog";
 import { TitleTipLayer } from "./ui/HelpTip";
+import { installMmbConfirm } from "./ui/mmb";
 import { Viewer } from "./viewer/Viewer";
 import { useStore } from "./store";
+import { format } from "./units";
 import { engine } from "./engine/EngineClient";
 import { stepImporter } from "./engine/StepImporter";
 
@@ -30,6 +33,8 @@ export function App() {
   const importingStep = useStore((s) => s.importingStep);
   const error = useStore((s) => s.error);
   const notice = useStore((s) => s.notice);
+  const gapAlert = useStore((s) => s.gapAlert);
+  const gapShown = useStore((s) => s.gapShown);
   const model = useStore((s) => s.model);
   const clearError = useStore((s) => s.clearError);
   // Narrow windows only: below the drawer breakpoint the inspector leaves the
@@ -55,6 +60,9 @@ export function App() {
     const s = useStore.getState();
     if (!s.sampleSkipped) void s.loadSampleModel();
   }, []);
+
+  // Middle-click confirms whatever is waiting (ui/mmb.tsx).
+  useEffect(() => installMmbConfirm(), []);
 
   // Drag & drop anywhere in the window. Overlays (the empty-state drop card,
   // panels, chips) sit above the viewer canvas, so an element-scoped listener
@@ -106,15 +114,47 @@ export function App() {
               )}
             </div>
           )}
-          {error && (
-            <div className="toast" onClick={clearError}>
-              {error}
-              <span className="dim"> — click to dismiss</span>
-            </div>
-          )}
-          {!error && notice && (
-            <div className="toast notice" onClick={clearError}>
-              {notice}
+          {(error || notice || gapAlert) && (
+            <div className="toaststack">
+              {error && (
+                <div className="toast" onClick={clearError}>
+                  {error}
+                  <span className="dim"> — click to dismiss</span>
+                </div>
+              )}
+              {!error && notice && (
+                <div className="toast notice" onClick={clearError}>
+                  {notice}
+                </div>
+              )}
+              {/* DESIGN §28.6: its own colour, and clicking it shows WHERE. */}
+              {gapAlert && (
+                <div
+                  className="toast gapalert"
+                  onClick={() => void useStore.getState().showGapVoxels()}
+                  title="Show the voxels that do not resolve the gap, in red"
+                >
+                  <span className="ga-body">
+                    <b>Thin gap: stresses near it read LOW.</b> The voxel grid has fewer than 3
+                    voxels across a gap in the part (narrowest {format(gapAlert.widthMm ?? 0, "length")}
+                    {gapAlert.bridged ? ", filled in by the voxel model" : ", not resolved"}). A voxel
+                    size of {format(gapAlert.resolvingH ?? 0, "length")} or less resolves it.
+                  </span>
+                  <span className="ga-act">
+                    {gapShown ? `${gapShown.toLocaleString()} voxels in red` : "Show in voxel view"}
+                  </span>
+                  <button
+                    className="ga-x"
+                    title="Dismiss"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useStore.getState().dismissGapAlert();
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -129,6 +169,8 @@ export function App() {
           </button>
         )}
         <Inspector />
+        <RefineCard />
+        <RefineMenu />
       </div>
       <StatusStrip />
       <SettingsModal />
@@ -157,6 +199,8 @@ function DropZone() {
       <div className="dz-card">
         <b>Drop an STL, 3MF, or STEP here</b>
         <div className="small">
+          For stress analysis, STEP is recommended: it carries the exact surface.
+          <br />
           STL units are set on import — the file never leaves your browser. A Fusion simulation export (.sdz) dropped
           together with its STEP file sets material, loads and supports automatically.
         </div>

@@ -107,6 +107,7 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
     switch (msg.op) {
       case "load": {
         model?.free();
+        model = null; // a throwing constructor must not leave the freed wrapper behind ("null pointer passed to rust")
         const loadBytes = new Uint8Array(msg.bytes);
         model = new ModelCtor(loadBytes, msg.name);
         lastModel = { bytes: loadBytes, name: msg.name };
@@ -127,6 +128,7 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
       }
       case "loadMesh": {
         model?.free();
+        model = null; // a throwing constructor must not leave the freed wrapper behind ("null pointer passed to rust")
         model = ModelCtor.from_mesh(
           msg.positions,
           msg.indices,
@@ -200,6 +202,9 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
         break;
       case "setMaterialStress":
         requireModel().set_material_stress(msg.on);
+        break;
+      case "setSurfaceRecovery":
+        requireModel().set_surface_recovery(msg.on);
         break;
       case "setCancelBuffer":
         cancelArr = new Int32Array(msg.buf);
@@ -589,10 +594,118 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
         reply(msg, JSON.parse(requireModel().load_stiffness()));
         return;
       }
+      case "surfaceField": {
+        const values = requireModel().surface_field(msg.kind);
+        reply(msg, values, [values.buffer]);
+        return;
+      }
       case "reactionForces": {
         reply(msg, JSON.parse(requireModel().reaction_forces()));
         return;
       }
+      // DESIGN §27 — local refinement. `refinePlan` is free (no voxelization),
+      // so the card can price a box live while the slider moves.
+      case "refinePlan": {
+        reply(
+          msg,
+          JSON.parse(
+            requireModel().refine_plan(msg.x, msg.y, msg.z, msg.halfCells, msg.refine, msg.cellCap)
+          )
+        );
+        return;
+      }
+      case "localRefine": {
+        const m = requireModel();
+        reply(
+          msg,
+          JSON.parse(
+            m.local_refine(
+              JSON.stringify({
+                x: msg.x,
+                y: msg.y,
+                z: msg.z,
+                halfCells: msg.halfCells,
+                refine: msg.refine,
+                cellCap: msg.cellCap,
+                kind: msg.kind,
+                mode: msg.mode,
+                printed: msg.printed,
+                deep: msg.deep,
+              })
+            )
+          )
+        );
+        return;
+      }
+      // DESIGN §28 — the per-face re-tessellation the deep probe asks for, the
+      // re-tessellated surface it then reads, and the STEP bytes it is cut from.
+      case "refineRetess": {
+        reply(
+          msg,
+          JSON.parse(
+            requireModel().refine_retess_request(
+              msg.x, msg.y, msg.z, msg.halfCells, msg.refine, msg.normalDev, msg.maxEdge
+            )
+          )
+        );
+        return;
+      }
+      case "setRefineSurface":
+        requireModel().set_refine_surface(msg.positions, msg.indices, msg.faceOfTri);
+        break;
+      case "stepSource": {
+        const b = lastModel?.bytes ?? null;
+        const head = b ? new TextDecoder("iso-8859-1").decode(b.subarray(0, 256)) : "";
+        if (!b || !head.includes("ISO-10303-21")) {
+          reply(msg, null);
+          return;
+        }
+        const copy = new Uint8Array(b);
+        reply(msg, copy, [copy.buffer]);
+        return;
+      }
+      case "gapReport":
+        reply(msg, JSON.parse(requireModel().gap_report()));
+        return;
+      case "gapCells": {
+        const m = requireModel();
+        const centers = m.gap_cells();
+        const h = JSON.parse(m.gap_report()).h as number;
+        reply(msg, { centers, h }, [centers.buffer]);
+        return;
+      }
+      case "refineOverlay": {
+        const m = requireModel();
+        type F32 = Float32Array<ArrayBufferLike>;
+        let positions: F32;
+        // Distinct buffers: the same one may not appear twice in a transfer list.
+        let edges: F32 = new Float32Array(0);
+        let values: F32;
+        let displacements: F32;
+        let edgeDisplacements: F32 = new Float32Array(0);
+        if (msg.surface === "voxel") {
+          const arr = m.refine_hull();
+          positions = arr[0] as Float32Array;
+          edges = arr[1] as Float32Array;
+          displacements = arr[2] as Float32Array;
+          edgeDisplacements = arr[3] as Float32Array;
+          values = m.refine_field(msg.kind);
+        } else {
+          const arr = m.refine_surface(msg.kind);
+          positions = arr[0] as Float32Array;
+          values = arr[1] as Float32Array;
+          displacements = arr[2] as Float32Array;
+        }
+        reply(
+          msg,
+          { positions, edges, values, displacements, edgeDisplacements },
+          [positions, edges, values, displacements, edgeDisplacements].map((a) => a.buffer)
+        );
+        return;
+      }
+      case "clearRefine":
+        requireModel().clear_refine();
+        break;
       case "peelField": {
         const values = requireModel().peel_field(msg.kind);
         reply(msg, values, [values.buffer]);
@@ -720,6 +833,7 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
           return;
         }
         model?.free();
+        model = null; // a throwing constructor must not leave the freed wrapper behind ("null pointer passed to rust")
         model = new ModelCtor(modelBytes, name);
         lastModel = { bytes: modelBytes, name };
         pendingProject = projBytes;
@@ -804,10 +918,16 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
     }
     (self as unknown as Worker).postMessage({ id: msg.id, ok: true });
   } catch (e) {
+    // A Rust panic traps as RuntimeError("unreachable") and can leave the
+    // model's borrow flag stuck: drop it (don't free — that can trap again).
+    const trapped = e instanceof WebAssembly.RuntimeError;
+    if (trapped) model = null;
     (self as unknown as Worker).postMessage({
       id: msg.id,
       ok: false,
-      error: e instanceof Error ? e.message : String(e),
+      error: trapped
+        ? `internal engine error (${e.message}) — please reload the page and report the file`
+        : e instanceof Error ? e.message : String(e),
     } satisfies WorkerErrorMessage);
   }
 };

@@ -223,6 +223,20 @@ export class Model {
         wasm.model_clear_load_cases(this.__wbg_ptr);
     }
     /**
+     * Drop the refinement. A reading, not a result: the front end calls this
+     * on every input change (§27 dec. 16), and the engine drops it whenever
+     * the grid or the result roster does.
+     */
+    clear_refine() {
+        wasm.model_clear_refine(this.__wbg_ptr);
+    }
+    /**
+     * Drop a pending re-tessellation without probing.
+     */
+    clear_refine_surface() {
+        wasm.model_clear_refine_surface(this.__wbg_ptr);
+    }
+    /**
      * Drop every stashed result (geometry/grid change — all are stale and the
      * node grid they sample no longer matches the part).
      */
@@ -511,6 +525,47 @@ export class Model {
         return Model.__wrap(ret[0]);
     }
     /**
+     * DESIGN §28.6, shown on request: the centres of the analysis cells that
+     * leave the in-body gaps unresolved (`thingap::critical_cells`), xyz per
+     * cell, for the Mesh view to paint red. At most 200 000 cells.
+     * @returns {Float32Array}
+     */
+    gap_cells() {
+        const ret = wasm.model_gap_cells(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * DESIGN §28.6 dec. 19: the thin-gap summary over the whole part for the
+     * result notice — in-body gaps the analysis grid has fewer than three
+     * cells across (flagged), and gaps between bodies (information: what the
+     * grid bonds, what it leaves open). Needs a grid (any solve builds one).
+     * `ms` is the scan's own time (0 when it was cached).
+     * @returns {string}
+     */
+    gap_report() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.model_gap_report(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * True when this model was imported from STEP and exact BREP faces are
      * available as a surface-patch source.
      * @returns {boolean}
@@ -613,6 +668,37 @@ export class Model {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Run a local refinement around a picked point (DESIGN §27).
+     *
+     * Two solves on one sub grid — walls re-derived (the headline) and the
+     * parent's material inherited (the attribution + the face diagnostic) —
+     * except on a solid model, where the two coincide and only one runs.
+     * The result is kept for `refine_hull`/`refine_field` until anything
+     * invalidates it; it is a READING, never a stashed result.
+     * @param {string} opts_json
+     * @returns {string}
+     */
+    local_refine(opts_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(opts_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.model_local_refine(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**
@@ -943,6 +1029,134 @@ export class Model {
         }
     }
     /**
+     * Field on the refined hull: one value per hull vertex (3 per triangle),
+     * same convention as `voxel_result_field` so the box shades like the
+     * global surface it sits in — and, per §27 dec. 15, is coloured on the
+     * GLOBAL legend range by the caller.
+     *
+     * Cells the reading is NOT allowed to come from — the driven-face shell and
+     * the BC singularity zone (§27 dec. 12) — come back NaN, which the renderer
+     * draws in its neutral mask grey. Same idiom as the §20 criterion fields,
+     * and it is what makes the picture and the reported number describe the
+     * same cells: colouring the excluded shell put values on screen that are
+     * above anything the card is willing to report.
+     * @param {string} kind
+     * @returns {Float32Array}
+     */
+    refine_field(kind) {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_refine_field(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
+    }
+    /**
+     * The refined box's own voxel hull + cell edges, for the viewport. Drawn
+     * in place inside the box with the global surface ghosted (§27 dec. 15).
+     * `[positions, edges, displacements, edgeDisplacements]` — the same shape
+     * `voxel_results` returns, so the box deflects with the part instead of
+     * hanging at the rest pose while the surface around it moves.
+     * @returns {Array<any>}
+     */
+    refine_hull() {
+        const ret = wasm.model_refine_hull(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Plan a refinement box WITHOUT touching the mesh — the live cell estimate
+     * the card shows before anything is voxelized, so an over-cap request is
+     * refused with the two fixes named instead of being attempted.
+     * JSON: `{ lo, hi, h, cells, overCap }`.
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     * @param {number} half_cells
+     * @param {number} refine
+     * @param {number} cell_cap
+     * @returns {string}
+     */
+    refine_plan(x, y, z, half_cells, refine, cell_cap) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.model_refine_plan(this.__wbg_ptr, x, y, z, half_cells, refine, cell_cap);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * DESIGN §28 dec. 8: the per-face meshStep overrides a probe at this
+     * point needs, priced from the working mesh alone (no solve). JSON array
+     * of `{ face, rhoMm, hTarget, normalDev, maxEdge }` — `face` the dense
+     * CAD face id; empty for a mesh import or when no face needs it.
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     * @param {number} half_cells
+     * @param {number} refine
+     * @param {number} normal_dev_deg
+     * @param {number} max_edge
+     * @returns {string}
+     */
+    refine_retess_request(x, y, z, half_cells, refine, normal_dev_deg, max_edge) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.model_refine_retess_request(this.__wbg_ptr, x, y, z, half_cells, refine, normal_dev_deg, max_edge);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The PART SURFACE inside the box, carrying the refined field: the CAD
+     * triangles clipped to the box, sampled off the sub grid exactly the way
+     * `result_field` samples the global one.
+     *
+     * Why clip rather than select whole triangles: tessellation has nothing to
+     * do with the box. One flat CAD face can be two triangles spanning the
+     * whole part, and a whole-triangle test would then show an empty box —
+     * or, taking any triangle that touches, paint refined colour far outside
+     * the region that was actually refined.
+     *
+     * `[positions, values, displacements]`, flat f32, 3 vertices per triangle.
+     * @param {string} kind
+     * @returns {Array<any>}
+     */
+    refine_surface(kind) {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_refine_surface(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * ORIGINAL (as-imported) triangle index per working-mesh triangle — the
      * display-refinement parent map (identity when no refinement ran). The
      * exact display→source identity assembly bookkeeping needs; JS must not
@@ -1222,6 +1436,28 @@ export class Model {
         wasm.model_set_material_stress(this.__wbg_ptr, on);
     }
     /**
+     * Hand over a re-tessellation of the part for the next deep probe
+     * (DESIGN §28 dec. 9): indexed positions in the ANALYSIS frame, and a
+     * dense CAD face id per triangle (the import's numbering). Must cover the
+     * whole part — the box voxelizes it with the same winding-number test as
+     * the global grid.
+     * @param {Float32Array} positions
+     * @param {Uint32Array} indices
+     * @param {Uint32Array} face_of_tri
+     */
+    set_refine_surface(positions, indices, face_of_tri) {
+        const ptr0 = passArrayF32ToWasm0(positions, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray32ToWasm0(indices, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray32ToWasm0(face_of_tri, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.model_set_refine_surface(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {number} target_cells
      */
     set_resolution(target_cells) {
@@ -1437,6 +1673,45 @@ export class Model {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * DESIGN §27.6 — the WHOLE-MODEL surface reading: stress computed on the
+     * part's own CAD triangles with `σ·n = 0` imposed, one value per soup
+     * vertex (3 per triangle), exactly the layout `result_field` returns so the
+     * renderer needs no new path.
+     *
+     * Where it is BLANK, and why each case has to be:
+     *
+     * * elements the shell could not read (slivers, no fully-active support at
+     *   depth) — a renormalized guess there is how the whole method goes wrong;
+     * * every triangle attached to a load or support, plus the §17/§20 BC
+     *   singularity zone around a rigid one. The closure is `σ·n = 0`, which is
+     *   exactly false where a traction or a reaction is applied. A pressure
+     *   face could in principle be projected onto its known traction, but a
+     *   support's is a REACTION, not an input, so there is no honest value —
+     *   one rule for both, and it is the mask-grey the criterion fields already
+     *   use.
+     *
+     * Smoothing follows the global `smooth_stress` toggle, through
+     * `surfshell::smooth_to_corners`: area-weighted at shared vertices, but
+     * never across a CAD feature edge, where the stress genuinely jumps.
+     *
+     * Recomputed per call rather than cached — the same discipline
+     * `result_field` follows (it re-derives its cell field every time), and the
+     * element TENSOR is what costs, so all three quantities come from one pass.
+     * @param {string} kind
+     * @returns {Float32Array}
+     */
+    surface_field(kind) {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_surface_field(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
     }
     /**
      * Rigid-transform the part in place: p' = R·p + t with `m` =
@@ -1779,6 +2054,10 @@ function __wbg_get_imports() {
             const ret = new Float64Array(getArrayF64FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_now_bce4dc999095ea77: function() {
+            const ret = Date.now();
+            return ret;
+        },
         __wbg_of_00a49fbda9cd82d4: function(arg0, arg1, arg2, arg3, arg4) {
             const ret = Array.of(arg0, arg1, arg2, arg3, arg4);
             return ret;
@@ -1809,7 +2088,7 @@ function __wbg_get_imports() {
             const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
             return ret;
         },
-        __wbg_warn_8eb4c8081312c9e7: function(arg0, arg1) {
+        __wbg_warn_0149b9e53fcb5219: function(arg0, arg1) {
             console.warn(getStringFromWasm0(arg0, arg1));
         },
         __wbindgen_cast_0000000000000001: function(arg0) {

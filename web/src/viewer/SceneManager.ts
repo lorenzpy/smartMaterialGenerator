@@ -15,7 +15,7 @@ import type { Bc, LoadedModel, ReactionDisplay } from "../types";
 import type { Tool, ViewMode } from "../store";
 import { ramp, jet } from "./colormaps";
 import type { OptRegion } from "../engine/EngineClient";
-import { BC_COLORS, ColorManager } from "./ColorManager";
+import { BC_COLORS, ColorManager, LUT_ROW_MASK, writeFieldUvs } from "./ColorManager";
 import { GizmoController } from "./GizmoController";
 import { CalloutManager, type BcCalloutItem } from "./CalloutManager";
 import { ResultSurfaceManager } from "./ResultSurfaceManager";
@@ -279,6 +279,33 @@ export class SceneManager {
 
   // Live optimization skeleton / density-threshold cutaway.
   private optShapeMesh: THREE.Mesh | null = null;
+  // DESIGN §27 local refinement: the box outline, the refined hull, and the
+  // right-click pick handler that starts one.
+  private refineBoxLines: THREE.LineSegments[] = [];
+  /** §28.6: the critical voxels, red — shown in the Mesh view only. */
+  private gapGroup = new THREE.Group();
+  private gapDisposables: { dispose(): void }[] = [];
+  private readonly refineGroup = new THREE.Group();
+  private refineDisposables: { dispose(): void }[] = [];
+  private refineHullOn = false;
+  /** The live overlay, kept so it can be RE-COLOURED when the legend range
+   *  moves and RE-POSED when the deformation scale does. Colouring it once at
+   *  build time left it stuck on the range that happened to be current, which
+   *  is the one thing §27 dec. 15 (one legend, one scale) forbids. */
+  private refineOverlay: {
+    geo: THREE.BufferGeometry;
+    base: Float32Array;
+    disp: Float32Array;
+    values: Float32Array;
+    lineGeo: THREE.BufferGeometry | null;
+    lineBase: Float32Array | null;
+    lineDisp: Float32Array | null;
+  } | null = null;
+  /** Displacement exaggeration the part is currently drawn at (0 = rest pose). */
+  private refineDeformScale = 0;
+  private onRefinePick:
+    | ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void)
+    | null = null;
   // Result is a Part Topo body: hide the original envelope hull in result views
   // and render the body opaque (no moiré against the coincident envelope).
   private resultSolid = false;
@@ -345,7 +372,12 @@ export class SceneManager {
     lutJet: () => this.colorMgr.lutJet,
     peelClippingPlanes: () => (this.sectionOn ? [this.sectionPlane] : null),
     onPositionsApplied: () => this.callouts.updateExtremeMarkers(true),
-    onDeformScale: (s) => this.sectionField.setDefScale(s),
+    onDeformScale: (s) => {
+      this.sectionField.setDefScale(s);
+      // The refinement overlay rides the SAME exaggeration as the part.
+      this.refineDeformScale = s;
+      this.applyRefinePositions();
+    },
   });
 
   // Surface coloring: BC repaint/hover tint, scalar-field LUT paths, banding.
@@ -459,7 +491,15 @@ export class SceneManager {
     canvas.addEventListener("pointerup", this.onPointerUp);
     // RMB is a selection tool (erase) — never the browser context menu.
     // OrbitControls only suppresses it while enabled; brush mode disables them.
-    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      // DESIGN §27: right-click over a result surface offers "Refine here".
+      // The handler is installed only while a refinable result is live, so
+      // brush/erase modes never see it.
+      if (!this.onRefinePick) return;
+      const p = this.pickRefinePoint(e);
+      if (p) this.onRefinePick({ point: p, clientX: e.clientX, clientY: e.clientY });
+    });
     canvas.addEventListener("pointerleave", () => {
       this.colorMgr.setHover(null);
       if (this.probeEl) this.probeEl.style.display = "none";
@@ -2284,6 +2324,18 @@ export class SceneManager {
   /** The surface currently carrying probeable values, with a per-vertex
    *  value accessor (vertex index into the non-indexed soup). */
   private probeSource(): { mesh: THREE.Mesh; valueAt: (i: number) => number } | null {
+    // DESIGN §27: while a refinement is drawn it OWNS the probe and the pin
+    // callouts. Everything around it is ghosted, so reading the global field
+    // there hands back a number from a surface the user is not looking at —
+    // pointing at a refined red cell and being told the coarse value is the
+    // single most misleading thing this feature could do.
+    const ov = this.refineOverlay;
+    if (ov && this.refineHullOn) {
+      const m = this.refineGroup.children.find((c): c is THREE.Mesh => c instanceof THREE.Mesh);
+      if (m && ov.values.length * 3 === ov.base.length) {
+        return { mesh: m, valueAt: (i) => ov.values[i] };
+      }
+    }
     if (this.results.voxResultActive()) {
       const vr = this.results.voxRes!;
       const m = vr.group.children.find((c): c is THREE.Mesh => c instanceof THREE.Mesh);
@@ -3104,6 +3156,330 @@ export class SceneManager {
     this.refreshView();
   }
 
+  // ---------- DESIGN §27: local refinement ----------
+
+  /** World point under the cursor on the result surface, in UNDEFORMED
+   *  (analysis) coordinates.
+   *
+   *  The ray hits the DISPLAYED geometry, which in a result view is deformed by
+   *  the exaggeration factor — a box centred on that point would sit beside the
+   *  part rather than in it. So the hit's barycentric weights are re-applied to
+   *  the surface's BASE positions, which is exact for any exaggeration.
+   */
+  private pickRefinePoint(ev: MouseEvent): [number, number, number] | null {
+    const vr = this.results.voxResultActive() ? this.results.voxRes : null;
+    const target = vr ? vr.group.children[0] : this.mesh;
+    const base = vr ? vr.base : this.basePositions;
+    if (!target || !base || !(target as THREE.Mesh).isMesh) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObject(target as THREE.Object3D, false);
+    const hit = hits.length ? hits[0] : null;
+    if (!hit || hit.faceIndex == null) return null;
+    const geo = (target as THREE.Mesh).geometry as THREE.BufferGeometry;
+    const pos = (geo.getAttribute("position") as THREE.BufferAttribute).array as Float32Array;
+    const f = hit.faceIndex;
+    if (9 * f + 8 >= base.length) return null;
+    const tri = new THREE.Triangle(
+      new THREE.Vector3(pos[9 * f], pos[9 * f + 1], pos[9 * f + 2]),
+      new THREE.Vector3(pos[9 * f + 3], pos[9 * f + 4], pos[9 * f + 5]),
+      new THREE.Vector3(pos[9 * f + 6], pos[9 * f + 7], pos[9 * f + 8])
+    );
+    const b = new THREE.Vector3();
+    tri.getBarycoord(hit.point, b);
+    const w = [b.x, b.y, b.z];
+    const out: [number, number, number] = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      for (let d = 0; d < 3; d++) out[d] += w[k] * base[9 * f + 3 * k + d];
+    }
+    return out;
+  }
+
+  /** DESIGN §28.6: paint the voxels that leave a gap in the part unresolved
+   *  red, and frame them. Two passes: opaque cubes slightly larger than a
+   *  cell (they win over the hull faces they sit on), and a faint copy drawn
+   *  through everything, so a bridged cell buried inside the hull still shows
+   *  where it is. Mesh view only (`refreshView`). `null` clears. */
+  setGapCells(centers: Float32Array | null, h: number) {
+    for (const d of this.gapDisposables) d.dispose();
+    this.gapDisposables = [];
+    this.gapGroup.clear();
+    if (this.gapGroup.parent) this.scene.remove(this.gapGroup);
+    const n = centers ? centers.length / 3 : 0;
+    if (centers && n > 0 && h > 0) {
+      const geo = new THREE.BoxGeometry(1.04 * h, 1.04 * h, 1.04 * h);
+      const solid = new THREE.MeshStandardMaterial({
+        color: 0xd8341c,
+        emissive: 0x5a0d02,
+        roughness: 0.6,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const xray = new THREE.MeshBasicMaterial({
+        color: 0xff3b1f,
+        transparent: true,
+        opacity: 0.22,
+        depthTest: false,
+        depthWrite: false,
+      });
+      this.gapDisposables.push(geo, solid, xray);
+      const m = new THREE.Matrix4();
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      const meshes = [new THREE.InstancedMesh(geo, solid, n), new THREE.InstancedMesh(geo, xray, n)];
+      for (let i = 0; i < n; i++) {
+        const [x, y, z] = [centers[3 * i], centers[3 * i + 1], centers[3 * i + 2]];
+        m.makeTranslation(x, y, z);
+        for (const im of meshes) im.setMatrixAt(i, m);
+        for (const [d, v] of [x, y, z].entries()) {
+          lo[d] = Math.min(lo[d], v - h / 2);
+          hi[d] = Math.max(hi[d], v + h / 2);
+        }
+      }
+      meshes[1].renderOrder = 6;
+      for (const im of meshes) {
+        im.instanceMatrix.needsUpdate = true;
+        im.computeBoundingSphere();
+        this.gapGroup.add(im);
+      }
+      this.scene.add(this.gapGroup);
+      // Frame the cells with some context around them.
+      const pad = Math.max(6 * h, 0.4 * Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+      this.frameBox([lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad]);
+    }
+    this.refreshView();
+  }
+
+  /** Re-centre the orbit on box `b` ([lo, hi]) and fit it to the viewport,
+   *  keeping the view direction — `fitView` for a region instead of the part. */
+  frameBox(b: [number, number, number, number, number, number]) {
+    if (!this.camera || !this.controls) return;
+    const center = new THREE.Vector3((b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-12) dir.set(0.7, -0.8, 0.55);
+    dir.normalize();
+    this.camera.position.copy(center).addScaledVector(dir, this.bboxDiag * 2.2);
+    this.controls.target.copy(center);
+    this.camera.near = this.bboxDiag / 100;
+    this.camera.far = this.bboxDiag * 50;
+    this.camera.lookAt(center);
+    this.camera.updateMatrixWorld();
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    let ex = 0;
+    let ey = 0;
+    const p = new THREE.Vector3();
+    for (let i = 0; i < 8; i++) {
+      p.set(b[i & 1 ? 3 : 0], b[i & 2 ? 4 : 1], b[i & 4 ? 5 : 2]).sub(center);
+      ex = Math.max(ex, Math.abs(p.dot(right)));
+      ey = Math.max(ey, Math.abs(p.dot(up)));
+    }
+    const aspect = this.viewH > 0 ? this.viewW / this.viewH : 1;
+    this.camera.zoom = 1;
+    this.orthoHalf = Math.max(ey, ex / aspect, 1e-6) * 1.08;
+    this.updateFrustum();
+    this.controls.update();
+    this.lastOrbitPivot = center.clone();
+  }
+
+  /** The refinement box outline, drawn as soon as the user picks a point so the
+   *  size slider has something to move. `null` clears it. With `nested` (a §28
+   *  deep probe whose gate fired) the nested box — the one the overlay is read
+   *  on — is the solid outline and the outer box goes faint and dashed. */
+  setRefineBox(
+    lo: [number, number, number] | null,
+    hi?: [number, number, number],
+    nested?: { lo: [number, number, number]; hi: [number, number, number] }
+  ) {
+    for (const l of this.refineBoxLines) {
+      this.scene.remove(l);
+      l.geometry.dispose();
+      (l.material as THREE.Material).dispose();
+    }
+    this.refineBoxLines = [];
+    const outline = (
+      lo: [number, number, number],
+      hi: [number, number, number],
+      material: THREE.LineBasicMaterial
+    ) => {
+      const c: number[] = [];
+      const v = (i: number): [number, number, number] => [
+        i & 1 ? hi[0] : lo[0],
+        i & 2 ? hi[1] : lo[1],
+        i & 4 ? hi[2] : lo[2],
+      ];
+      const EDGES: [number, number][] = [
+        [0, 1], [2, 3], [4, 5], [6, 7],
+        [0, 2], [1, 3], [4, 6], [5, 7],
+        [0, 4], [1, 5], [2, 6], [3, 7],
+      ];
+      for (const [a, b] of EDGES) c.push(...v(a), ...v(b));
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(c, 3));
+      const lines = new THREE.LineSegments(geo, material);
+      if (material instanceof THREE.LineDashedMaterial) lines.computeLineDistances();
+      lines.renderOrder = 5;
+      this.scene.add(lines);
+      this.refineBoxLines.push(lines);
+    };
+    if (lo && hi) {
+      if (nested) {
+        const dash = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 40;
+        outline(
+          lo,
+          hi,
+          new THREE.LineDashedMaterial({
+            color: 0xffb224,
+            dashSize: dash,
+            gapSize: dash,
+            opacity: 0.55,
+            depthTest: false,
+            transparent: true,
+          })
+        );
+        outline(
+          nested.lo,
+          nested.hi,
+          new THREE.LineBasicMaterial({ color: 0xffb224, depthTest: false, transparent: true })
+        );
+      } else {
+        outline(lo, hi, new THREE.LineBasicMaterial({ color: 0xffb224, depthTest: false, transparent: true }));
+      }
+    }
+    this.refreshView();
+  }
+
+  /** The refined box drawn in place — the part surface clipped to the box, or
+   *  the sub grid's voxel hull — coloured on the GLOBAL legend range (§27
+   *  dec. 15: one legend, one scale — two surfaces on different ranges in one
+   *  image is exactly how an FEA screenshot gets misread). While it is shown,
+   *  the global surface ghosts back so the box is what you look at. `null`
+   *  clears. */
+  setRefineHull(
+    data: {
+      positions: Float32Array;
+      edges: Float32Array;
+      values: Float32Array;
+      displacements: Float32Array;
+      edgeDisplacements: Float32Array;
+    } | null
+  ) {
+    for (const o of this.refineDisposables) o.dispose();
+    this.refineDisposables = [];
+    if (this.refineGroup.parent) this.scene.remove(this.refineGroup);
+    this.refineGroup.clear();
+    this.refineHullOn = false;
+    this.refineOverlay = null;
+    if (data && data.positions.length) {
+      const n = data.positions.length / 3;
+      const geo = new THREE.BufferGeometry();
+      // The buffer three.js draws from is a COPY: `base` stays the rest pose so
+      // the deformation can be re-applied at any scale (as the part's is).
+      geo.setAttribute("position", new THREE.BufferAttribute(data.positions.slice(), 3));
+      geo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+      const mat = new THREE.MeshStandardMaterial({
+        map: this.colorMgr.lutJet,
+        roughness: 0.55,
+        metalness: 0.05,
+        side: THREE.DoubleSide,
+        // The box sits exactly where the global surface is; bias it toward the
+        // camera so the two never z-fight.
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      this.refineGroup.add(mesh);
+      this.refineDisposables.push(geo, mat);
+      let lineGeo: THREE.BufferGeometry | null = null;
+      if (data.edges.length) {
+        lineGeo = new THREE.BufferGeometry();
+        lineGeo.setAttribute("position", new THREE.BufferAttribute(data.edges.slice(), 3));
+        const lmat = new THREE.LineBasicMaterial({
+          color: 0x2b2f36,
+          transparent: true,
+          opacity: 0.25,
+        });
+        this.refineGroup.add(new THREE.LineSegments(lineGeo, lmat));
+        this.refineDisposables.push(lineGeo, lmat);
+      }
+      this.refineOverlay = {
+        geo,
+        base: data.positions,
+        disp: data.displacements,
+        values: data.values,
+        lineGeo,
+        lineBase: data.edges.length ? data.edges : null,
+        lineDisp: data.edgeDisplacements.length ? data.edgeDisplacements : null,
+      };
+      this.scene.add(this.refineGroup);
+      this.refineHullOn = true;
+      this.applyRefinePositions();
+    }
+    // Min/max marks read the box while it is drawn, the whole result otherwise.
+    const ov = this.refineOverlay;
+    if (ov && ov.values.length * 3 === ov.base.length) this.callouts.setBoxExtremes(ov.geo, ov.values);
+    else this.callouts.setBoxExtremes(null);
+    this.refreshView();
+  }
+
+  /** Re-write the overlay's uv channel from the range `applyColors` just used,
+   *  so it tracks legend edits, the fit button and banding like every other
+   *  surface. Cheap: one pass over the overlay's vertices. */
+  private applyRefineColors() {
+    const o = this.refineOverlay;
+    if (!o) return;
+    const n = o.base.length / 3;
+    const uv = o.geo.getAttribute("uv") as THREE.BufferAttribute;
+    const uvs = uv.array as Float32Array;
+    const r = this.colorMgr.appliedRange;
+    if (o.values.length === n && r) {
+      writeFieldUvs(uvs, o.values, r.lo, r.hi, r.flip);
+    } else {
+      for (let i = 0; i < n; i++) {
+        uvs[2 * i] = 0.5;
+        uvs[2 * i + 1] = LUT_ROW_MASK;
+      }
+    }
+    uv.needsUpdate = true;
+  }
+
+  /** Deform the overlay exactly like the part around it — with the refinement's
+   *  OWN displacements, at the viewport's exaggeration. Left at the rest pose it
+   *  would sit visibly outside the ghosted surface it belongs to (the default
+   *  exaggeration puts peak deflection at 8 % of the bbox diagonal). */
+  private applyRefinePositions() {
+    const o = this.refineOverlay;
+    if (!o) return;
+    const s = this.refineDeformScale;
+    const move = (geo: THREE.BufferGeometry, base: Float32Array, disp: Float32Array | null) => {
+      const attr = geo.getAttribute("position") as THREE.BufferAttribute;
+      const out = attr.array as Float32Array;
+      if (s !== 0 && disp && disp.length === base.length) {
+        for (let i = 0; i < base.length; i++) out[i] = base[i] + s * disp[i];
+      } else {
+        out.set(base);
+      }
+      attr.needsUpdate = true;
+    };
+    move(o.geo, o.base, o.disp);
+    o.geo.computeVertexNormals();
+    if (o.lineGeo && o.lineBase) move(o.lineGeo, o.lineBase, o.lineDisp);
+    this.callouts.updateExtremeMarkers(true); // box marks ride the deflection
+  }
+
+  /** Fired on right-click over the result surface: the world point picked and
+   *  where on screen to anchor the card. Null target clears the handler. */
+  setRefinePickHandler(
+    fn: ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void) | null
+  ) {
+    this.onRefinePick = fn;
+  }
+
   /** Volumetric payload for the field-mapped section cap (null clears — the
    *  cap falls back to its plain cut color). */
   setSectionVolume(data: SectionVolume | null) {
@@ -3452,7 +3828,12 @@ export class SceneManager {
     // Mesh view: the STL stays as a transparent overlay on the voxel hull,
     // so the approximation quality is visible at a glance.
     const meshView = this.viewMode === "mesh";
-    const ghost = infill || showShape || meshView;
+    // §27 dec. 15: while a refined box is drawn in place, the global surface
+    // ghosts back so the refinement is what you look at.
+    const ghost = infill || showShape || meshView || this.refineHullOn;
+    // The voxel-result surface ghosts on the same rule — it is the OTHER thing
+    // that would otherwise sit opaque over the refined box.
+    this.results.setVoxResGhost(this.refineHullOn);
     mat.transparent = ghost;
     mat.opacity = ghost ? 0.15 : 1.0;
     mat.depthWrite = !ghost;
@@ -3470,6 +3851,7 @@ export class SceneManager {
     this.mesh.visible = !voxResult && !hideHull && !this.results.peelMap && this.mmMeshes.length === 0;
     for (const m of this.mmMeshes) m.visible = true;
     this.results.voxelGroup.visible = this.viewMode === "mesh";
+    this.gapGroup.visible = this.viewMode === "mesh";
     if (this.results.voxRes) this.results.voxRes.group.visible = voxResult;
     // Wireframe overlay: undeformed model views only (its lines are built from
     // the rest shape, so it would not track a deformed result).
@@ -3495,6 +3877,7 @@ export class SceneManager {
     this.refreshClipping(); // mesh view exempts the ghost STL from the cut
     this.results.applyPositions();
     this.colorMgr.applyColors();
+    this.applyRefineColors(); // §27 dec. 15: the box shares the global legend
     this.syncCapField(); // cap follows the range applyColors just used
   }
 

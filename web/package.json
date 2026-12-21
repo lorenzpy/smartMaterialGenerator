@@ -1,13 +1,14 @@
 {
   "name": "filasim-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "wasm": "node scripts/build-wasm.mjs",
     "wasm:st": "node scripts/build-wasm.mjs st",
     "wasm:mt": "node scripts/build-wasm.mjs mt",
+    "bench:browser": "node scripts/bench-browser.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "check:units": "node scripts/check-units.mjs",

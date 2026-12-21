@@ -103,8 +103,7 @@ fn modal_f1(
 ) -> Result<f64, OptimizeError> {
     let eps = crate::simp::build_eps(grid, skin, design, skin_frac, x, exp, coeff);
     let vfrac = crate::simp::build_vfrac(grid, design, skin_frac, x);
-    let cache = SolverCache::prepare(slot, grid, levels, problem, settings, eps.clone());
-    cache.solver.update_eps(eps);
+    let cache = SolverCache::prepare(slot, grid, levels, problem, settings, eps);
     let cfg = crate::modal::ModalConfig::new(fs.resolved_modes());
     let res = crate::modal::analyze(
         &mut cache.solver,

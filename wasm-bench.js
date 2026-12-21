@@ -3,7 +3,7 @@
 //
 // Phase-1 WASM benchmark harness (Node >= 18).
 // Times the same scenarios as the native bench in single-threaded WASM.
-// Usage: node wasm-bench.js [label]
+// Usage: node wasm-bench.js [label] [--quick]
 const fs = require("fs");
 const path = require("path");
 
@@ -40,8 +40,16 @@ function time(label, fn) {
   return dt;
 }
 
-const label = process.argv[2] || "unlabeled build";
+const args = process.argv.slice(2);
+const label = args.find((arg) => arg !== "--quick") || "unlabeled build";
 console.log(`wasm module: ${(bytes.length / 1024).toFixed(0)} KiB, single thread, ${label}`);
+if (args.includes("--quick")) {
+  // Warm up the same solver before timing. Keep full precision for comparisons.
+  e.bench_solve(48, 16, 16, 0.5);
+  time("solid 96x24x24 ratio", () => e.bench_solve(96, 24, 24, 0.5));
+  time("shell 80x48x32 w2 max_u", () => e.bench_solve_shell(80, 48, 32, 2, 0.25));
+  return;
+}
 time("voxelize sphere h=0.5 (1.05M cells)", () => e.bench_voxelize(0.5));
 time("voxelize sphere h=0.3 (4.66M cells)", () => e.bench_voxelize(0.3));
 time("solve 128x32x32 (0.13M cells) ratio", () => e.bench_solve(128, 32, 32, 0.5).toFixed(4));

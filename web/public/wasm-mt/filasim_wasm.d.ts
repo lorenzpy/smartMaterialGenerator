@@ -80,6 +80,16 @@ export class Model {
      */
     clear_load_cases(): void;
     /**
+     * Drop the refinement. A reading, not a result: the front end calls this
+     * on every input change (§27 dec. 16), and the engine drops it whenever
+     * the grid or the result roster does.
+     */
+    clear_refine(): void;
+    /**
+     * Drop a pending re-tessellation without probing.
+     */
+    clear_refine_surface(): void;
+    /**
      * Drop every stashed result (geometry/grid change — all are stale and the
      * node grid they sample no longer matches the part).
      */
@@ -190,6 +200,20 @@ export class Model {
      */
     static from_mesh(positions: Float32Array, indices: Uint32Array, face_of_tri: Uint32Array, solid_of_tri: Uint32Array, name: string): Model;
     /**
+     * DESIGN §28.6, shown on request: the centres of the analysis cells that
+     * leave the in-body gaps unresolved (`thingap::critical_cells`), xyz per
+     * cell, for the Mesh view to paint red. At most 200 000 cells.
+     */
+    gap_cells(): Float32Array;
+    /**
+     * DESIGN §28.6 dec. 19: the thin-gap summary over the whole part for the
+     * result notice — in-body gaps the analysis grid has fewer than three
+     * cells across (flagged), and gaps between bodies (information: what the
+     * grid bonds, what it leaves open). Needs a grid (any solve builds one).
+     * `ms` is the scan's own time (0 when it was cached).
+     */
+    gap_report(): string;
+    /**
      * True when this model was imported from STEP and exact BREP faces are
      * available as a surface-patch source.
      */
@@ -223,6 +247,29 @@ export class Model {
      * shows exactly which cells the score ignores.
      */
     layer_sf_voxel_field(a: number, b: number, c: number, ids: Array<any>): Float32Array;
+    /**
+     * Stiffness of the current ANALYSIS solution as seen by each applied load:
+     * a JSON object `{ complianceNmm, strainEnergyNmm, loads: [...] }`. One
+     * `loads` entry per current BC in `bcs` order — `null` for supports.
+     * For a load: its resultant force (N) and moment about the mean node
+     * (N·mm), the WORK it does on the solution `w = Σ f·u` (N·mm), the
+     * force-weighted mean displacement (mm), the peak displacement among its
+     * nodes, and the equivalent stiffness `k = |F|² / w` (N/mm; for a pure
+     * couple `|M|² / w`, N·mm/rad). For a single load `w = F·δ`, so `k` is the
+     * familiar F/δ along the load. `compliance` is the work of ALL forces
+     * (loads + self-weight): 2 × strain energy.
+     */
+    load_stiffness(): string;
+    /**
+     * Run a local refinement around a picked point (DESIGN §27).
+     *
+     * Two solves on one sub grid — walls re-derived (the headline) and the
+     * parent's material inherited (the attribution + the face diagnostic) —
+     * except on a solid model, where the two coincide and only one runs.
+     * The result is kept for `refine_hull`/`refine_field` until anything
+     * invalidates it; it is a READING, never a stashed result.
+     */
+    local_refine(opts_json: string): string;
     /**
      * Number of mesh objects found in the imported file (UI warns when >1).
      */
@@ -338,6 +385,56 @@ export class Model {
      * fixed patch.
      */
     reaction_forces(): string;
+    /**
+     * Field on the refined hull: one value per hull vertex (3 per triangle),
+     * same convention as `voxel_result_field` so the box shades like the
+     * global surface it sits in — and, per §27 dec. 15, is coloured on the
+     * GLOBAL legend range by the caller.
+     *
+     * Cells the reading is NOT allowed to come from — the driven-face shell and
+     * the BC singularity zone (§27 dec. 12) — come back NaN, which the renderer
+     * draws in its neutral mask grey. Same idiom as the §20 criterion fields,
+     * and it is what makes the picture and the reported number describe the
+     * same cells: colouring the excluded shell put values on screen that are
+     * above anything the card is willing to report.
+     */
+    refine_field(kind: string): Float32Array;
+    /**
+     * The refined box's own voxel hull + cell edges, for the viewport. Drawn
+     * in place inside the box with the global surface ghosted (§27 dec. 15).
+     * `[positions, edges, displacements, edgeDisplacements]` — the same shape
+     * `voxel_results` returns, so the box deflects with the part instead of
+     * hanging at the rest pose while the surface around it moves.
+     */
+    refine_hull(): Array<any>;
+    /**
+     * Plan a refinement box WITHOUT touching the mesh — the live cell estimate
+     * the card shows before anything is voxelized, so an over-cap request is
+     * refused with the two fixes named instead of being attempted.
+     * JSON: `{ lo, hi, h, cells, overCap }`.
+     */
+    refine_plan(x: number, y: number, z: number, half_cells: number, refine: number, cell_cap: number): string;
+    /**
+     * DESIGN §28 dec. 8: the per-face meshStep overrides a probe at this
+     * point needs, priced from the working mesh alone (no solve). JSON array
+     * of `{ face, rhoMm, hTarget, normalDev, maxEdge }` — `face` the dense
+     * CAD face id; empty for a mesh import or when no face needs it.
+     */
+    refine_retess_request(x: number, y: number, z: number, half_cells: number, refine: number, normal_dev_deg: number, max_edge: number): string;
+    /**
+     * The PART SURFACE inside the box, carrying the refined field: the CAD
+     * triangles clipped to the box, sampled off the sub grid exactly the way
+     * `result_field` samples the global one.
+     *
+     * Why clip rather than select whole triangles: tessellation has nothing to
+     * do with the box. One flat CAD face can be two triangles spanning the
+     * whole part, and a whole-triangle test would then show an empty box —
+     * or, taking any triangle that touches, paint refined colour far outside
+     * the region that was actually refined.
+     *
+     * `[positions, values, displacements]`, flat f32, 3 vertices per triangle.
+     */
+    refine_surface(kind: string): Array<any>;
     /**
      * ORIGINAL (as-imported) triangle index per working-mesh triangle — the
      * display-refinement parent map (identity when no refinement ran). The
@@ -459,6 +556,14 @@ export class Model {
      * fields are recomputed on the next fetch; the safety factor is unaffected.
      */
     set_material_stress(on: boolean): void;
+    /**
+     * Hand over a re-tessellation of the part for the next deep probe
+     * (DESIGN §28 dec. 9): indexed positions in the ANALYSIS frame, and a
+     * dense CAD face id per triangle (the import's numbering). Must cover the
+     * whole part — the box voxelizes it with the same winding-number test as
+     * the global grid.
+     */
+    set_refine_surface(positions: Float32Array, indices: Uint32Array, face_of_tri: Uint32Array): void;
     set_resolution(target_cells: number): void;
     /**
      * Smoothed stress display on/off (see the `smooth_stress` field).
@@ -550,6 +655,33 @@ export class Model {
      * recall it instantly later. Re-stashing the same id replaces it.
      */
     stash_result(id: string): void;
+    /**
+     * DESIGN §27.6 — the WHOLE-MODEL surface reading: stress computed on the
+     * part's own CAD triangles with `σ·n = 0` imposed, one value per soup
+     * vertex (3 per triangle), exactly the layout `result_field` returns so the
+     * renderer needs no new path.
+     *
+     * Where it is BLANK, and why each case has to be:
+     *
+     * * elements the shell could not read (slivers, no fully-active support at
+     *   depth) — a renormalized guess there is how the whole method goes wrong;
+     * * every triangle attached to a load or support, plus the §17/§20 BC
+     *   singularity zone around a rigid one. The closure is `σ·n = 0`, which is
+     *   exactly false where a traction or a reaction is applied. A pressure
+     *   face could in principle be projected onto its known traction, but a
+     *   support's is a REACTION, not an input, so there is no honest value —
+     *   one rule for both, and it is the mask-grey the criterion fields already
+     *   use.
+     *
+     * Smoothing follows the global `smooth_stress` toggle, through
+     * `surfshell::smooth_to_corners`: area-weighted at shared vertices, but
+     * never across a CAD feature edge, where the stress genuinely jumps.
+     *
+     * Recomputed per call rather than cached — the same discipline
+     * `result_field` follows (it re-derives its cell field every time), and the
+     * element TENSOR is what costs, so all three quantities come from one pass.
+     */
+    surface_field(kind: string): Float32Array;
     /**
      * Rigid-transform the part in place: p' = R·p + t with `m` =
      * [r00,r01,r02, r10,r11,r12, r20,r21,r22, tx,ty,tz] (row-major R, mm t).
@@ -703,6 +835,8 @@ export interface InitOutput {
     readonly model_check: (a: number) => [number, number, number, number];
     readonly model_clear_bcs: (a: number) => void;
     readonly model_clear_load_cases: (a: number) => void;
+    readonly model_clear_refine: (a: number) => void;
+    readonly model_clear_refine_surface: (a: number) => void;
     readonly model_clear_results: (a: number) => void;
     readonly model_criterion_sf: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_density_isosurface: (a: number, b: number) => [number, number, number];
@@ -715,10 +849,14 @@ export interface InitOutput {
     readonly model_field_uncertainty: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_fit_cylinder: (a: number, b: number, c: number) => [number, number];
     readonly model_from_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly model_gap_cells: (a: number) => [number, number, number, number];
+    readonly model_gap_report: (a: number) => [number, number, number, number];
     readonly model_has_cad_faces: (a: number) => number;
     readonly model_inherent_strain_voxels: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly model_layer_sf_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly model_layer_sf_voxel_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
+    readonly model_load_stiffness: (a: number) => [number, number, number, number];
+    readonly model_local_refine: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_mesh_object_count: (a: number) => number;
     readonly model_mm_region_count: (a: number) => number;
     readonly model_mm_region_indices: (a: number, b: number) => [number, number];
@@ -738,6 +876,11 @@ export interface InitOutput {
     readonly model_peel_map: (a: number, b: number, c: number) => [number, number, number];
     readonly model_positions: (a: number) => [number, number];
     readonly model_reaction_forces: (a: number) => [number, number, number, number];
+    readonly model_refine_field: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_refine_hull: (a: number) => [number, number, number];
+    readonly model_refine_plan: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly model_refine_retess_request: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly model_refine_surface: (a: number, b: number, c: number) => [number, number, number];
     readonly model_refinement_parents: (a: number) => [number, number];
     readonly model_region_count: (a: number) => number;
     readonly model_region_density: (a: number, b: number) => number;
@@ -757,6 +900,7 @@ export interface InitOutput {
     readonly model_set_layer_shear: (a: number, b: number) => void;
     readonly model_set_material: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly model_set_material_stress: (a: number, b: number) => void;
+    readonly model_set_refine_surface: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly model_set_resolution: (a: number, b: number) => void;
     readonly model_set_smooth_stress: (a: number, b: number) => void;
     readonly model_set_snap_wall: (a: number, b: number) => void;
@@ -768,6 +912,7 @@ export interface InitOutput {
     readonly model_solve_optimized: (a: number) => [number, number, number, number];
     readonly model_solve_printed: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_stash_result: (a: number, b: number, c: number) => [number, number];
+    readonly model_surface_field: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_transform: (a: number, b: number, c: number) => [number, number];
     readonly model_transform_matrix: (a: number) => [number, number];
     readonly model_triangle_count: (a: number) => number;
@@ -783,8 +928,8 @@ export interface InitOutput {
     readonly model_voxel_results: (a: number, b: number) => [number, number, number];
     readonly project_manifest: (a: number, b: number) => [number, number, number, number];
     readonly project_model: (a: number, b: number) => [number, number, number, number];
-    readonly set_cancel_flag: (a: any) => void;
     readonly set_progress_buffer: (a: any, b: any) => void;
+    readonly set_cancel_flag: (a: any) => void;
     readonly __wbg_wbg_rayon_poolbuilder_free: (a: number, b: number) => void;
     readonly initThreadPool: (a: number) => any;
     readonly wbg_rayon_poolbuilder_build: (a: number) => void;

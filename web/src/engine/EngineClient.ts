@@ -17,6 +17,13 @@ import type {
   OrientationSweepResult,
   ReactionForce,
   LoadStiffnessResult,
+  RefineMode,
+  RefineOverlay,
+  RefinePlan,
+  RefineRetessFace,
+  GapReport,
+  RefineResult,
+  RefineSurface,
   SectionVolume,
   SettingsSweepOptions,
   SettingsSweepProgress,
@@ -229,6 +236,10 @@ export class EngineClient {
    *  stress at finite-cell cut cells instead of the occupancy-scaled value —
    *  removes the curved-skin staircase stripes. Pure post-processing; the
    *  solution and the safety factor are untouched. */
+  setSurfaceRecovery(on: boolean): Promise<void> {
+    return this.call({ op: "setSurfaceRecovery", on });
+  }
+
   setMaterialStress(on: boolean): Promise<void> {
     return this.call({ op: "setMaterialStress", on });
   }
@@ -471,6 +482,13 @@ export class EngineClient {
     return this.call({ op: "resultField", kind });
   }
 
+  /** DESIGN §27.6 — the same field read on the CAD surface itself (traction-free
+   *  closure) instead of sampled off the cells. Same length and layout as
+   *  `resultField`, so the renderer is unchanged. */
+  surfaceField(kind: string): Promise<Float32Array> {
+    return this.call({ op: "surfaceField", kind });
+  }
+
   /** Support reactions of the live analysis solution, in `setBcs` push order
    *  (`null` entries are loads). Read-only — no solve, nothing invalidated. */
   reactionForces(): Promise<(ReactionForce | null)[]> {
@@ -481,6 +499,99 @@ export class EngineClient {
    *  `LoadStiffnessResult`). Read-only — no solve, nothing invalidated. */
   loadStiffness(): Promise<LoadStiffnessResult> {
     return this.call({ op: "loadStiffness" });
+  }
+
+  /** DESIGN §27 — what a refinement box would cost. No voxelization, no solve,
+   *  so the card can re-price live while the size slider moves. */
+  refinePlan(
+    at: [number, number, number],
+    halfCells: number,
+    refine: number,
+    cellCap: number
+  ): Promise<RefinePlan> {
+    return this.call({
+      op: "refinePlan",
+      x: at[0],
+      y: at[1],
+      z: at[2],
+      halfCells,
+      refine,
+      cellCap,
+    });
+  }
+
+  /** DESIGN §27 — run the refinement. In the solving modes this is long: two
+   *  solves on a grid routinely bigger than the global one, so it goes through
+   *  the same cancel buffer as every other solve. `mode: "surface"` (§27.6)
+   *  solves nothing and returns immediately. */
+  localRefine(
+    at: [number, number, number],
+    halfCells: number,
+    refine: number,
+    cellCap: number,
+    kind: string,
+    mode: RefineMode,
+    printed: PrintedOptions | null
+  ): Promise<RefineResult> {
+    return this.call({
+      op: "localRefine",
+      x: at[0],
+      y: at[1],
+      z: at[2],
+      halfCells,
+      refine,
+      cellCap,
+      kind,
+      mode,
+      printed,
+    });
+  }
+
+  /** §28 dec. 8 — the per-face re-tessellation a probe at this point needs. */
+  refineRetess(
+    at: [number, number, number],
+    halfCells: number,
+    refine: number,
+    normalDev: number,
+    maxEdge: number
+  ): Promise<RefineRetessFace[]> {
+    return this.call({ op: "refineRetess", x: at[0], y: at[1], z: at[2], halfCells, refine, normalDev, maxEdge });
+  }
+
+  /** §28 dec. 9 — hand over a re-tessellation for the next `localRefine`. The
+   *  buffers are TRANSFERRED (the caller's copies are emptied). */
+  setRefineSurface(positions: Float32Array, indices: Uint32Array, faceOfTri: Uint32Array): Promise<void> {
+    return this.call(
+      { op: "setRefineSurface", positions, indices, faceOfTri },
+      [positions.buffer, indices.buffer, faceOfTri.buffer]
+    );
+  }
+
+  /** A copy of the loaded model's STEP bytes, or null for a mesh import. */
+  stepSource(): Promise<Uint8Array | null> {
+    return this.call({ op: "stepSource" });
+  }
+
+  /** DESIGN §28.6 — the thin-gap scan over the whole part (cached per grid). */
+  gapReport(): Promise<GapReport> {
+    return this.call({ op: "gapReport" });
+  }
+
+  /** DESIGN §28.6 — centres (xyz per cell) and size of the cells that leave
+   *  the in-body gaps unresolved. */
+  gapCells(): Promise<{ centers: Float32Array; h: number }> {
+    return this.call({ op: "gapCells" });
+  }
+
+  /** The refined box drawn in place — the part surface clipped to the box, or
+   *  the sub grid's own voxel hull — with its field and its displacements. */
+  refineOverlay(kind: string, surface: RefineSurface): Promise<RefineOverlay> {
+    return this.call({ op: "refineOverlay", kind, surface });
+  }
+
+  /** Drop the live refinement (§27 dec. 16 — any input change clears it). */
+  clearRefine(): Promise<void> {
+    return this.call({ op: "clearRefine" });
   }
 
   /** Volumetric section payload (nodal field over the full solution grid +

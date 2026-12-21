@@ -8,12 +8,21 @@ import {
   type OptPhase,
   type OptRegion,
   type OptSummary,
+  type PrintedOptions,
   type SlicerFlavor,
 } from "./engine/EngineClient";
 import { EngineSession } from "./engine/EngineSession";
 import type {
   CriterionWorst,
+  GapReport,
   LoadedModelData,
+  RefineMode,
+  RefineOverlay,
+  RefineDeep,
+  RefinePlan,
+  RefineResult,
+  RefineSurface,
+  ResultSurface,
   SectionVolume,
   SettingsCandidate,
   SettingsSweepResult,
@@ -21,9 +30,11 @@ import type {
 import {
   isStepName,
   looksLikeStep,
+  meshstepSupportsFaceOverrides,
   stepImporter,
   stepImportNotices,
   type AssemblyTreeNode,
+  type StepFaceOverride,
   type StepMeshPayload,
   type StepTessOpts,
 } from "./engine/StepImporter";
@@ -276,6 +287,58 @@ export function budgetBounds(s: {
 
 /** The TYPE of a retained result. A result's full identity is (kind, load
  *  step) — see `ResultEntry.id` / `resultStashId`. */
+/** Refinement tiers (DESIGN §27 dec. 4): h/2, h/4 (default), h/8. */
+export const REFINE_TIERS = [2, 4, 8] as const;
+export type RefineTier = (typeof REFINE_TIERS)[number];
+
+/** Default box half-width in GLOBAL cells (§27 dec. 3) — the conservative end
+ *  of the ±1.5×/±3× feature-size rule for a driver of unknown quality. */
+export const REFINE_HALF_CELLS = 8;
+export const REFINE_HALF_MIN = 3;
+export const REFINE_HALF_MAX = 32;
+
+/** Hard ceiling on sub cells per run. Measured, not guessed: the sub grid plus
+ *  its multigrid hierarchy runs about 210 bytes per cell in the wasm heap
+ *  (`eps` + two TI weight fields + the padded node vectors + every coarse
+ *  level), so 8 M cells is ~1.7 GB — the most a 32-bit wasm heap can carry
+ *  alongside the global model without an allocation failure that would take the
+ *  session's result with it. Two runs go sequentially, so this bounds the peak. */
+export const REFINE_CELL_CAP = 8_000_000;
+
+/** The live refinement's UI state. */
+export interface RefineUi {
+  /** The clicked point, in analysis (undeformed) world mm. */
+  at: [number, number, number];
+  /** Where the click landed, in client pixels — the box marker, not the card. */
+  screen: { x: number; y: number };
+  /** Card position in client pixels. It docks out of the way rather than over
+   *  the point: the box IS the thing being looked at, and anchoring the panel
+   *  to it puts the panel on top of it. Dragged by the header from there. */
+  card: { x: number; y: number } | null;
+  halfCells: number;
+  tier: RefineTier;
+  /** How the stress is read (§27.6). Only offered on a STEP import. */
+  mode: RefineMode;
+  /** Which surface the box is drawn on (§27 dec. 15). */
+  surface: RefineSurface;
+  /** The box, priced without voxelizing anything — updates live with the slider. */
+  plan: RefinePlan | null;
+  /** Null until it has been run. */
+  result: RefineResult | null;
+  /** Value range of what is actually DRAWN in the box, so "fit to visible" can
+   *  fit to the refinement rather than to the whole part it sits in. */
+  range: [number, number] | null;
+  /** The result id + field the refinement was read off, so the card can be
+   *  dropped the moment either changes. */
+  resultId: string | null;
+  field: string;
+  busy: boolean;
+  /** What the running refinement is doing right now (§28: re-tessellating the
+   *  faces in the box, then solving), for the card's run button. */
+  stage: string | null;
+  error: string | null;
+}
+
 export type ResultKind =
   | "optimized"
   | "uniform"
@@ -755,8 +818,19 @@ interface AppState {
   /** Material (occupancy-decoupled) stress display: report the true material
    *  stress at finite-cell cut cells (eps ÷ occupancy) instead of the
    *  occupancy-scaled value — removes the curved-skin staircase stripes.
-   *  Display-side only; the safety factor is unchanged. */
+   *  Display-side only; the safety factor is unchanged. ALWAYS ON since
+   *  2026-10-06: the occupancy-scaled alternative under-reads every cut cell,
+   *  and the switch confused experts. The engine setter stays for tests. */
   materialStress: boolean;
+  /** Paint the SURFACE-RECOVERED field instead of the raw read-back: every
+   *  boundary cell shows a patch fit of the clean interior around it rather
+   *  than its own staircase-polluted reading. Off by default — the fit is
+   *  degree-1, so it reads a stress CONCENTRATION low (see the wasm
+   *  `surface_recovery` note); the recovered value is still what the
+   *  mesh-stability band is measured from. Display-side only. ALWAYS OFF
+   *  since 2026-10-06 (no switch): painting a field that reads peaks low is
+   *  the unsafe picture; the recovered value still feeds the band. */
+  surfaceRecovery: boolean;
   /** Include the interlayer SHEAR term in the layer-adhesion criterion
    *  (DESIGN §15 dec. 1). Off = pure tension across the layers. Affects the
    *  sfz/sf fields, the orientation sweep and its preview — display-side
@@ -819,6 +893,11 @@ interface AppState {
   importingStep: boolean;
   error: string | null;
   notice: string | null;
+  /** DESIGN §28.6: the analysis grid does not resolve a gap inside the part
+   *  (set after a solve; its own banner, clickable). */
+  gapAlert: GapReport | null;
+  /** How many critical voxels the Mesh view is painting red (null = none). */
+  gapShown: number | null;
   check: CheckReport | null;
   stats: SolveStats | null;
   hasResult: boolean;
@@ -888,6 +967,27 @@ interface AppState {
     legendMin: number | null;
     legendMax: number | null;
     showExtremes: boolean;
+  } | null;
+  /** DESIGN §27 — the live LOCAL REFINEMENT. One at a time, session-only, and
+   *  dropped on any input change: it is a reading, not a result, so it has no
+   *  staleness badge, no roster entry and nothing in the project file. */
+  refine: RefineUi | null;
+  /** A right-click that landed on a refinable surface, awaiting the "Refine
+   *  here" confirmation. The menu step exists so the exaggeration can be
+   *  dropped to 0 BEFORE the box is drawn: the pick is re-projected onto the
+   *  undeformed geometry (that is where the analysis grid lives), so on an
+   *  exaggerated part the box would otherwise appear detached from the surface
+   *  that was clicked. */
+  refineOffer: { at: [number, number, number]; screen: { x: number; y: number } } | null;
+  /** Deformation exaggeration from before a refinement zeroed it — restored on
+   *  close. Same handshake the reaction view uses (`reactionPrevDeform`). */
+  refinePrevDeform: number | null;
+  /** The legend from before a refinement reading pinned its critical end to
+   *  the box's extreme (`prev`), and what it pinned (`applied`). Handed back
+   *  when the reading goes away — unless the legend was changed meanwhile. */
+  refineLegend: {
+    prev: [number | null, number | null];
+    applied: [number | null, number | null];
   } | null;
   /** Retained, selectable results for the Results view's switcher. */
   results: ResultEntry[];
@@ -998,7 +1098,7 @@ interface AppState {
   /** Result field shown in the Deformed view ("u" or a stress/strain kind). */
   resultField: string;
   /** Surface the results are mapped on: smooth STL or the analysis voxels. */
-  resultSurface: "stl" | "voxel";
+  resultSurface: ResultSurface;
   /** Min/max of the active stress/strain field, for the legend. */
   fieldRange: { min: number; max: number } | null;
   /** Per-support reactions of the "reaction" result view (legend table +
@@ -1263,7 +1363,6 @@ interface AppState {
   setStrainLayer(layer: number): Promise<void>;
   setSmoothStress(on: boolean): void;
   setLayerShear(on: boolean): void;
-  setMaterialStress(on: boolean): void;
   /** Flip between smooth and discrete (banded) result contours. */
   toggleBandedContour(): void;
   /** Set the discrete band count (turns banding on); clamped to MIN..MAX. */
@@ -1290,7 +1389,7 @@ interface AppState {
    *  the export level — re-extracts the geometry and what later exports use. */
   setDensityThreshold(v: number): void;
   setExportSlicer(s: SlicerFlavor): void;
-  setResultSurface(surface: "stl" | "voxel"): Promise<void>;
+  setResultSurface(surface: ResultSurface): Promise<void>;
   consentDisclaimer(): void;
   setDisclaimerSkipped(on: boolean): void;
   setSampleSkipped(on: boolean): void;
@@ -1312,6 +1411,31 @@ interface AppState {
   logNote(msg: string): void;
   /** Switch the Results view to a retained result (instant — engine-stashed). */
   selectResult(id: string): Promise<void>;
+  // ---- DESIGN §27: local refinement ----
+  /** Right-click landed on the result surface: offer "Refine here" at the
+   *  cursor. Nothing is drawn and nothing moves until it is taken. */
+  offerRefine(point: [number, number, number], screen: { x: number; y: number }): void;
+  dismissRefineOffer(): void;
+  /** Take the offer: drop the exaggeration to 0, open the card on that point
+   *  and price its default box. Does NOT solve — the user sets the box first. */
+  beginRefine(point: [number, number, number], screen: { x: number; y: number }): Promise<void>;
+  /** Resize the box (slider / mouse wheel) or change the tier, and re-price. */
+  setRefineBox(halfCells: number): Promise<void>;
+  setRefineTier(tier: RefineTier): Promise<void>;
+  /** Redraw the box on the part surface or on the sub grid's voxel hull. Free
+   *  — the refinement is already solved, only the overlay is refetched. */
+  setRefineSurface(surface: RefineSurface): Promise<void>;
+  /** Pick how the stress is read (§27.6). Drops the current reading — the two
+   *  modes are different conventions, not two views of one number. Ignored
+   *  unless `surfaceRefinable`. */
+  setRefineMode(mode: RefineMode): Promise<void>;
+  /** Move the card (header drag). */
+  setRefineCardPos(pos: { x: number; y: number }): void;
+  /** Voxelize, drive and solve — the expensive part, behind its own button so
+   *  the cost is always consented to. */
+  runRefine(): Promise<void>;
+  /** Drop the refinement, in the engine and in the viewport. */
+  closeRefine(): void;
   /** Pin the legend's color range to the CURRENT step's data (the "fit"
    *  button) so stepping through load cases stays comparable. */
   fitLegend(): void;
@@ -1363,6 +1487,11 @@ interface AppState {
   /** Open a `.filasim` project: restore model, settings, design, and results. */
   openProject(file: File): Promise<void>;
   setViewMode(mode: ViewMode): Promise<void>;
+  /** §28.6: switch to the Mesh (voxel) view and paint the voxels that leave
+   *  the flagged gaps unresolved red, framed in the view. */
+  showGapVoxels(): Promise<void>;
+  /** Close the thin-gap banner and drop its red voxels. */
+  dismissGapAlert(): void;
   setWireframe(on: boolean): void;
   setSmoothShading(on: boolean): void;
   setFeatureEdges(on: boolean): void;
@@ -1568,6 +1697,18 @@ function pushScalarField(set: SetState, get: () => AppState): Promise<void> {
       s.setDeformScale(prev);
     }
   }
+  // §27.6: the surface reading is only defined under `surfaceResultBlockedReason`'s
+  // three conditions, and two of them (the displayed field, the section plane)
+  // can be changed from elsewhere while it is active. Fall back to the STL
+  // surface rather than asking the engine for a field it cannot produce —
+  // every route that changes either one funnels through here.
+  {
+    const s = get();
+    if (s.resultSurface === "surface" && surfaceResultBlockedReason(s) !== null) {
+      set({ resultSurface: "stl" });
+      sceneEvents.onResultSurface?.("stl");
+    }
+  }
   return fieldServer.pushActiveField(
     () => {
       const s = get();
@@ -1641,8 +1782,8 @@ async function computeMinSf(
         engine.resultField("sfm"),
         engine.resultField("sfz"),
       ]);
-      session.setField("sfm", false, sfm);
-      session.setField("sfz", false, sfz);
+      session.setField("sfm", "stl", sfm);
+      session.setField("sfz", "stl", sfz);
     }
     const [m, z] = await Promise.all([
       engine.criterionSf("material"),
@@ -1860,6 +2001,41 @@ function appendLog(set: SetState, msg: string) {
   }));
 }
 
+/** DESIGN §28.6 dec. 19: after a solve, say where the analysis grid has fewer
+ *  than three voxels across a gap INSIDE a body: the global model does not
+ *  resolve it, so stresses near it read low. Gaps BETWEEN bodies only go to
+ *  the log: that is how an assembly fuses into one part, which is wanted.
+ *  Display-only — a scan that fails never blocks a result. */
+async function reportThinGaps(set: SetState, get: () => AppState): Promise<void> {
+  // A new grid or solution: whatever was flagged or painted before is stale.
+  sceneEvents.onGapCells?.(null, 0);
+  set({ gapAlert: null, gapShown: null });
+  let g: GapReport;
+  try {
+    g = await engine.gapReport();
+  } catch {
+    return;
+  }
+  if (g.flagged && g.widthMm !== null && g.at && g.resolvingH !== null) {
+    set({ gapAlert: g });
+    appendLog(
+      set,
+      `  thin gap: ${g.inBodyArea.toFixed(1)} mm² of wall under 3 voxels across inside a body ` +
+        `(narrowest ${g.widthMm.toFixed(2)} mm = ${(g.cellsAcross ?? 0).toFixed(1)} voxels, ` +
+        `${Math.round((100 * g.inBodyBridgedArea) / Math.max(g.inBodyArea, 1e-12))} % bridged) — ` +
+        `voxel ≤ ${g.resolvingH.toFixed(2)} mm resolves it`
+    );
+  }
+  if (g.betweenArea > 0) {
+    appendLog(
+      set,
+      `  bodies: bonded across ${g.betweenBridgedArea.toFixed(0)} mm² of narrow gaps; ` +
+        `${(g.betweenArea - g.betweenBridgedArea).toFixed(0)} mm² of narrow gaps stay open at this voxel size`
+    );
+  }
+  if (g.ms > 0) appendLog(set, `  thin-gap scan: ${g.sites.toLocaleString()} sites in ${(g.ms / 1000).toFixed(2)} s`);
+}
+
 /** Run the meshStep import worker on STEP bytes, narrating progress through
  *  the busy chip (which shows Stop while `importingStep`). The worker
  *  transfers its argument, so the caller's `bytes` are passed as a copy and
@@ -2010,6 +2186,9 @@ export interface SceneEvents {
     edges: Float32Array | null,
     density?: Float32Array | null
   ) => void;
+  /** §28.6: the critical voxels (centres, cell size) painted red in the Mesh
+   *  view and framed; null clears them. */
+  onGapCells?: (centers: Float32Array | null, h: number) => void;
   /** Build-sim live preview: faint full-hull ghost (deactivated voxels). */
   onBuildGhost?: (positions: Float32Array | null) => void;
   /** Build-sim live preview: growing deformed active hull (printed voxels),
@@ -2102,7 +2281,7 @@ export interface SceneEvents {
     edgeDisplacements: Float32Array | null
   ) => void;
   /** Which surface the deformed view shows: smooth STL or analysis voxels. */
-  onResultSurface?: (surface: "stl" | "voxel") => void;
+  onResultSurface?: (surface: ResultSurface) => void;
   /** User override of the color-scale range (nulls = auto). */
   onLegendRange?: (min: number | null, max: number | null) => void;
   /** Min/max location markers; unit drives the label formatting. */
@@ -2118,9 +2297,318 @@ export interface SceneEvents {
   /** Display-only orientation preview (DESIGN §15): rotate the part so the
    *  given layer normal (part frame) points up; null restores the true pose. */
   onOrientationPreview?: (dir: [number, number, number] | null) => void;
+  /** DESIGN §27 — the local-refinement box outline (nulls clear). `nested`:
+   *  the §28 nested box the overlay is read on; the outer box then draws
+   *  dashed, as the box that was solved only to drive it. */
+  onRefineBox?: (
+    lo: [number, number, number] | null,
+    hi?: [number, number, number],
+    nested?: { lo: [number, number, number]; hi: [number, number, number] }
+  ) => void;
+  /** DESIGN §27 — the refined box drawn in place (null clears). */
+  onRefineHull?: (data: RefineOverlay | null) => void;
+  /** DESIGN §27 — install/remove the right-click "Refine here" pick handler.
+   *  Installed only while a refinable result is live, so brush/erase modes,
+   *  setup views and non-stress fields never see it. */
+  onRefinePickHandler?: (
+    fn:
+      | ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void)
+      | null
+  ) => void;
 }
 
 export const sceneEvents: SceneEvents = {};
+
+// ---- DESIGN §27: local refinement helpers ----
+
+/** Which quantity a refinement headlines for a given display field. Mirrors
+ *  `normalize_refine_kind` in the engine — the two must agree or the card would
+ *  label the wrong number. */
+export function refineHeadlineKind(field: string): "s1" | "vm" | "sf" {
+  if (/^sf/.test(field)) return "sf";
+  if (field === "vm" || field === "svm") return "vm";
+  return "s1";
+}
+
+/** May the live result be refined (§27 dec. 1)? As-printed and Solid only,
+ *  and only while a stress or safety-factor field is displayed — an optimized
+ *  or uniform result carries a density field that is a solve OUTPUT, and Part
+ *  Topo masks its shape; modal and build-sim are out of scope entirely.
+ *  The envelope pseudo-step has no single driver, so it is excluded too
+ *  (§27 dec. 10 — the UI offers a one-click switch to the governing step). */
+export function refinableResult(s: AppState): boolean {
+  const e = s.results.find((r) => r.id === s.activeResultId);
+  if (!e || isEnvelope(e)) return false;
+  if (e.kind !== "asprinted" && e.kind !== "solid") return false;
+  if (resultStale(e, s.resultEpochs)) return false;
+  return /^(s1|s2|s3|vm|svm|sxx|syy|szz|sxy|syz|szx|sf)/.test(s.resultField);
+}
+
+/** Fields that HAVE a surface-shell analogue (§27.6). A displacement or a
+ *  density is not a traction-free surface stress state, and the greyed criterion
+ *  fields (`sfx`/`sfmx`/`sfzx`) are a cell-SCORED quantity by construction. */
+const SURFACE_FIELD_RE = /^(s1|s2|s3|vm|svm|sxx|syy|szz|sxy|syz|szx|sf|sfm|sfz)$/;
+
+/** May the whole-model SURFACE reading be shown right now (§27.6)? Returns the
+ *  reason it may not, or `null` when it may — one predicate so the chip, the
+ *  setter and the auto-drop below cannot drift apart.
+ *
+ *  Three conditions, each from the physics rather than from taste:
+ *  1. a STEP import — the tessellation IS the element mesh;
+ *  2. a stress or safety-factor field — see `SURFACE_FIELD_RE`;
+ *  3. no section plane — the closure is `σ·n = 0`, which holds on an outer
+ *     surface and is false on a cut face, where it reads ~0.35× the truth. */
+export function surfaceResultBlockedReason(s: AppState): string | null {
+  if (s.stepInfo === null) {
+    return "Needs a STEP import. On a mesh file this reading depends on how the file was triangulated, and no check of the triangles can tell when it is right. For stress analysis, import the part as STEP.";
+  }
+  if (!SURFACE_FIELD_RE.test(s.resultField)) {
+    return "Only stress and safety-factor fields have a surface reading.";
+  }
+  if (s.sectionOn) {
+    return "Not available while a section is cutting — the reading assumes a traction-free outer surface, which a cut face is not.";
+  }
+  if (resultIsSolidBody(s)) {
+    return "The optimized Part Topo body has no CAD surface to read.";
+  }
+  return null;
+}
+
+/** May the SURFACE-SHELL modes be offered (§27.6)?
+ *
+ *  Only on a STEP import. The reading is a constant-strain triangle on the
+ *  part's own tessellation, so the tessellation IS the element mesh: a coarse or
+ *  sliver-ridden STL would be differentiated as faithfully as a good one and
+ *  would report the mesher's noise as stress. meshStep tessellates from the
+ *  exact CAD surface with a controlled sag, which is the precondition the mode
+ *  needs and the reason it is gated rather than merely warned about.
+ *
+ *  (`surfshell` still drops slivers and reports the edge-length distribution —
+ *  the gate is the first line of defence, not the only one.)
+ *
+ *  DESIGN §29 tested opening it to STL (conditioned elements + a quality gate
+ *  on Q1–Q5): no gate exists. The peak depends on the element mesh itself, so
+ *  well-shaped STL meshes still read 5–65 points apart. The gate stays, and
+ *  the UI recommends STEP for stress analysis instead. */
+export function surfaceRefinable(s: AppState): boolean {
+  return s.stepInfo !== null;
+}
+
+/** Why the surface modes are unavailable — shown in place of the picker rather
+ *  than leaving a dead control with no explanation. */
+export function surfaceRefineBlockedReason(s: AppState): string | null {
+  if (surfaceRefinable(s)) return null;
+  return "Surface reading needs a STEP import. On a mesh file it depends on how the file was triangulated, and no check of the triangles can tell when it is right. For stress analysis, import the part as STEP.";
+}
+
+/** The print structure the walls-resolved run rebuilds — null for a Solid
+ *  result, where both material modes coincide and one solve runs. */
+function refinePrintedOpts(s: AppState): PrintedOptions | null {
+  const e = s.results.find((r) => r.id === s.activeResultId);
+  if (!e || e.kind !== "asprinted") return null;
+  const curve = s.curves[s.pattern];
+  return {
+    infillPct: s.printInfill,
+    exponent: curve.exponent,
+    coeff: curve.coeff,
+    perimeters: s.perimeters,
+    lineWidth: s.lineWidth,
+    topBottomLayers: s.topBottomLayers,
+    layerHeight: s.layerHeight,
+    anisotropic: s.anisotropicInfill,
+    tiRatios: activeTiRatios(s),
+  };
+}
+
+/** Fetch the box's overlay, falling back to the voxel hull when the part
+ *  surface has nothing inside the box — a refinement around an INTERIOR
+ *  concentration is a perfectly good refinement, it just has no skin to paint.
+ *  Returns the surface actually drawn. */
+async function fetchRefineOverlay(
+  field: string,
+  surface: RefineSurface
+): Promise<{ data: RefineOverlay; surface: RefineSurface; range: [number, number] | null }> {
+  let data: RefineOverlay;
+  let drawn: RefineSurface = surface;
+  if (surface === "stl") {
+    try {
+      data = await engine.refineOverlay(field, "stl");
+    } catch {
+      data = await engine.refineOverlay(field, "voxel");
+      drawn = "voxel";
+    }
+  } else {
+    data = await engine.refineOverlay(field, "voxel");
+  }
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of data.values) {
+    if (!Number.isFinite(v)) continue; // NaN = a cell the reading excludes
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return { data, surface: drawn, range: lo <= hi ? [lo, hi] : null };
+}
+
+/** The one number a refinement headlines, whichever mode produced it.
+ *
+ *  A SURFACE reading supersedes the cell reading when both are present: it is
+ *  the one the user asked for by picking the mode, and putting two different
+ *  conventions on screen with equal weight is how a reader ends up quoting
+ *  whichever is larger. The cell reading stays available underneath, labelled. */
+export function refineHeadline(
+  result: RefineResult | null,
+  field: string
+): { value: number; global: number; deltaPct: number; fromShell: boolean } | null {
+  const kind = refineHeadlineKind(field);
+  const sh = result?.shell?.fields.find((x) => x.kind === kind);
+  if (sh) return { value: sh.value, global: sh.global, deltaPct: sh.deltaPct, fromShell: true };
+  // §28: a Solid voxel box is headlined by A1eq.
+  const d = result?.deep?.fields.find((x) => x.kind === kind);
+  if (d) return { value: d.value, global: d.global, deltaPct: d.deltaPct, fromShell: false };
+  const f = result?.fields.find((x) => x.kind === kind);
+  if (f) return { value: f.value, global: f.global, deltaPct: f.deltaPct, fromShell: false };
+  return null;
+}
+
+/** Stretch the drawn range to contain the number the card reports, so "fit to
+ *  the box" produces a scale the headline actually sits on. They differ by the
+ *  nodal averaging: the card reports a CELL extreme over the scored set, the
+ *  picture shows that field averaged to the nodes and interpolated at the
+ *  surface, which always shaves the peak. Without this the legend tops out
+ *  BELOW the reported number and nothing on screen is saturated — which reads
+ *  as the two disagreeing when they are the same field. */
+function widenToReported(
+  range: [number, number] | null,
+  result: RefineResult | null,
+  field: string
+): [number, number] | null {
+  const f = refineHeadline(result, field);
+  if (!f || !Number.isFinite(f.value)) return range;
+  // §28 dec. 6: an under-resolved deep reading is an interval; the scale must
+  // hold both ends of what the card says to quote.
+  const iv = result?.deep?.fields.find((x) => x.kind === refineHeadlineKind(field))?.interval ?? null;
+  const lo = Math.min(f.value, iv ? iv[0] : f.value);
+  const hi = Math.max(f.value, iv ? iv[1] : f.value);
+  if (!range) return [lo, hi];
+  return [Math.min(range[0], lo), Math.max(range[1], hi)];
+}
+
+/** Pin the legend's CRITICAL end to the box: the top to its max on a stress
+ *  field, the bottom to its min on a safety factor (the red end there). The
+ *  other end stays as the user had it. Still one scale for both surfaces
+ *  (§27 dec. 15) — only its end moves, so the box's peak saturates instead of
+ *  sitting somewhere mid-scale under a hotter spot elsewhere on the part. */
+function pinRefineLegend(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState,
+  range: [number, number] | null,
+  field: string
+): void {
+  restoreRefineLegend(set, get);
+  if (!range) return;
+  const s = get();
+  const sf = refineHeadlineKind(field) === "sf";
+  let min = sf ? range[0] : s.legendMin;
+  let max = sf ? s.legendMax : range[1];
+  // A user bound on the other end that would invert the scale goes back to auto.
+  if (min !== null && max !== null && !(max > min)) {
+    if (sf) max = null;
+    else min = null;
+  }
+  set({ refineLegend: { prev: [s.legendMin, s.legendMax], applied: [min, max] }, legendMin: min, legendMax: max });
+  sceneEvents.onLegendRange?.(min, max);
+}
+
+/** Hand the legend back as it was before `pinRefineLegend` — only if it is
+ *  still what was pinned. A manual edit or the fit button is the user's own
+ *  choice, and a result/field switch has already reset it for the new plot. */
+function restoreRefineLegend(set: (p: Partial<AppState>) => void, get: () => AppState): void {
+  const s = get();
+  const rl = s.refineLegend;
+  if (!rl) return;
+  set({ refineLegend: null });
+  if (s.legendMin === rl.applied[0] && s.legendMax === rl.applied[1]) {
+    set({ legendMin: rl.prev[0], legendMax: rl.prev[1] });
+    sceneEvents.onLegendRange?.(rl.prev[0], rl.prev[1]);
+  }
+}
+
+/** DESIGN §28 dec. 8–9: before a Solid voxel probe on a STEP import, have
+ *  meshStep re-tessellate the curved CAD faces the box touches so their facets
+ *  are no longer than the box cell, and hand that surface to the engine for
+ *  the box. Returns the card's facet note. Never throws: any failure leaves the
+ *  engine on the imported facets and says why. */
+async function prepareRefineSurface(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState,
+  r: RefineUi
+): Promise<NonNullable<RefineDeep["facets"]>> {
+  const si = get().stepInfo;
+  if (!si) return { skipped: "mesh import: there is no CAD surface to re-tessellate" };
+  if (!meshstepSupportsFaceOverrides(si.meshstepVersion)) {
+    return { skipped: `meshStep ${si.meshstepVersion} cannot re-tessellate single faces (needs 0.1.2)` };
+  }
+  if (assemblyCache) return { skipped: "multi-body STEP: per-face re-tessellation is not supported yet" };
+  try {
+    const t0 = performance.now();
+    const req = await engine.refineRetess(r.at, r.halfCells, r.tier, si.opts.normalDeviation, si.opts.maxEdge);
+    if (req.length === 0) return { faces: 0, triangles: 0, ms: 0 };
+    const bytes = await engine.stepSource();
+    if (!bytes) return { skipped: "the STEP source is not available in this session" };
+    const overrides: Record<number, StepFaceOverride> = {};
+    for (const o of req) {
+      const entity = si.faceEntityIds[o.face];
+      if (entity === undefined) continue;
+      overrides[entity] = { normalDeviation: o.normalDev, maxEdge: Math.min(o.maxEdge, si.opts.maxEdge) };
+    }
+    const now = get().refine;
+    if (now) set({ refine: { ...now, stage: `Re-tessellating ${req.length} CAD face${req.length === 1 ? "" : "s"}…` } });
+    const p = await stepImporter.import(bytes.buffer as ArrayBuffer, undefined, si.opts, undefined, overrides);
+    // The import's dense face ids follow first appearance, which a different
+    // tessellation can reorder: map through the entity ids to the ORIGINAL
+    // import's dense numbering, the one the engine's faces carry.
+    const denseOf = new Map<number, number>();
+    si.faceEntityIds.forEach((entity, dense) => denseOf.set(entity, dense));
+    const face = new Uint32Array(p.faceOfTri.length);
+    for (let t = 0; t < face.length; t++) {
+      const d = denseOf.get(p.faceEntityIds[p.faceOfTri[t]]);
+      if (d === undefined) return { skipped: "the re-tessellation produced a face the import does not have" };
+      face[t] = d;
+    }
+    const positions = isIdentityTransform(si.toWorld) ? p.positions : transformPoints(si.toWorld, p.positions);
+    const ntri = face.length;
+    await engine.setRefineSurface(positions, p.indices, face);
+    return { faces: req.length, triangles: ntri, ms: performance.now() - t0 };
+  } catch (err) {
+    return { skipped: `re-tessellation failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** Re-price the box and redraw its outline. Free — no voxelization, no solve —
+ *  so it can run on every slider tick. */
+async function priceRefineBox(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState
+): Promise<void> {
+  const r = get().refine;
+  if (!r) return;
+  try {
+    const plan = await engine.refinePlan(r.at, r.halfCells, r.tier, REFINE_CELL_CAP);
+    const now = get().refine;
+    if (!now || now.at !== r.at || now.halfCells !== r.halfCells || now.tier !== r.tier) return;
+    set({ refine: { ...now, plan, error: null } });
+    sceneEvents.onRefineBox?.(plan.lo, plan.hi);
+  } catch (err) {
+    const now = get().refine;
+    if (now) {
+      set({
+        refine: { ...now, plan: null, error: err instanceof Error ? err.message : String(err) },
+      });
+    }
+    sceneEvents.onRefineBox?.(null);
+  }
+}
 
 /** Resolve the BCs the solver should see for one load step (DESIGN §13):
  *  drop BCs deactivated in the step and apply its per-step force / pressure
@@ -4025,6 +4513,7 @@ async function applyActiveSet(set: SetState, get: () => AppState, mask: boolean[
     await engine.setCompositeSkin(get().compositeSkin);
     await engine.setSmoothStress(get().smoothStress);
     await engine.setMaterialStress(get().materialStress);
+      await engine.setSurfaceRecovery(get().surfaceRecovery);
     await engine.setLayerShear(get().layerShear);
     // 5. Segmentation source: the reply's patches are the load default (CAD
     //    faces for STEP, engine crease default otherwise) — restore the
@@ -4508,7 +4997,10 @@ async function prebuildMeshView(set: SetState, get: () => AppState) {
  *  the whole set (engine stash included) and snap out of any result view. */
 function invalidateResults(set: (p: Partial<AppState>) => void, get: () => AppState) {
   clearEnvelopeCache();
+  sceneEvents.onGapCells?.(null, 0);
   set({
+    gapAlert: null,
+    gapShown: null,
     check: null,
     stats: null,
     hasResult: false,
@@ -4796,7 +5288,11 @@ function orientFetchField(set: SetState, get: () => AppState) {
         const sw = get().orientSweep;
         if (!sel || !sw) break;
         const dir = orientDir(-90 + sel.ip * sw.stepDeg, -90 + sel.ir * sw.stepDeg);
-        const values = await engine.layerSfField(dir, sw.ids, get().resultSurface);
+        // The §15 orientation preview samples the LAYER criterion, which is a
+        // cell quantity with no surface-shell analogue — the surface reading
+        // borrows the STL geometry, so it borrows the STL sampling here too.
+        const surf = get().resultSurface;
+        const values = await engine.layerSfField(dir, sw.ids, surf === "voxel" ? "voxel" : "stl");
         const now = get().orientSel;
         if (!now) break;
         if (now.ip !== sel.ip || now.ir !== sel.ir) continue; // stale — refetch newest
@@ -5499,6 +5995,7 @@ function collectSettings(s: AppState) {
     anisotropicInfill: s.anisotropicInfill,
     smoothStress: s.smoothStress,
     materialStress: s.materialStress,
+    surfaceRecovery: s.surfaceRecovery,
     analyzeMode: s.analyzeMode,
     buildBedTemp: s.buildBedTemp,
     buildChamberTemp: s.buildChamberTemp,
@@ -5708,6 +6205,7 @@ export const useStore = create<AppState>((set, get) => ({
   smoothStress: true,
   layerShear: true,
   materialStress: true,
+  surfaceRecovery: false,
   bandedContour: false,
   bandCount: CONTOUR_BANDS,
   colorSteps: CONTOUR_BANDS,
@@ -5733,6 +6231,8 @@ export const useStore = create<AppState>((set, get) => ({
   importingStep: false,
   error: null,
   notice: null,
+  gapAlert: null,
+  gapShown: null,
   check: null,
   stats: null,
   hasResult: false,
@@ -5748,6 +6248,10 @@ export const useStore = create<AppState>((set, get) => ({
   settingsSfTarget: 2.0,
   settingsApplied: null,
   criterionViewPrev: null,
+  refine: null,
+  refineOffer: null,
+  refinePrevDeform: null,
+  refineLegend: null,
   results: [],
   activeResultId: null,
   resultEpochs: { ...ZERO_EPOCHS },
@@ -5925,6 +6429,7 @@ export const useStore = create<AppState>((set, get) => ({
       await engine.setCompositeSkin(get().compositeSkin);
       await engine.setSmoothStress(get().smoothStress);
       await engine.setMaterialStress(get().materialStress);
+      await engine.setSurfaceRecovery(get().surfaceRecovery);
       await engine.setLayerShear(get().layerShear);
       const freshStep = makeLoadStep("Load step 1");
       set({
@@ -5996,6 +6501,8 @@ export const useStore = create<AppState>((set, get) => ({
       sceneEvents.onRegions?.(null);
       sceneEvents.onAnimateMode?.(null);
       sceneEvents.onVoxelMesh?.(null, null);
+      sceneEvents.onGapCells?.(null, 0);
+      set({ gapAlert: null, gapShown: null });
       sceneEvents.onOptShape?.(null, null);
       mmParts = null;
       mmPalette = null;
@@ -7399,23 +7906,6 @@ export const useStore = create<AppState>((set, get) => ({
     })();
   },
 
-  setMaterialStress(on) {
-    set({ materialStress: on });
-    if (!get().model) return;
-    void (async () => {
-      await engine.setMaterialStress(on);
-      // Pure post-processing: re-fetch the active field under the new modulus.
-      // (SF is unaffected — the same factor cancels — but refresh it anyway so
-      // the dock stays consistent if the user toggles mid-session.)
-      session.clearAllFields();
-      clearEnvelopeCache(); // reduced fields were sampled at the old setting
-      if (get().hasResult) {
-        await pushScalarField(set, get);
-        await refreshMinSf(set, get);
-      }
-    })();
-  },
-
   onSectionPlaneMoved(normal, constant) {
     lastSectionPlane = { normal, constant };
     if (get().viewMode !== "mesh" || !get().sectionOn) return;
@@ -7593,6 +8083,245 @@ export const useStore = create<AppState>((set, get) => ({
 
   logNote(msg) {
     appendLog(set, msg);
+  },
+
+  // ---- DESIGN §27: local refinement ----------------------------------------
+
+  offerRefine(point, screen) {
+    if (!refinableResult(get())) return;
+    set({ refineOffer: { at: point, screen } });
+  },
+
+  dismissRefineOffer() {
+    if (get().refineOffer) set({ refineOffer: null });
+  },
+
+  async beginRefine(point, screen) {
+    const s = get();
+    if (!refinableResult(s)) return;
+    // §27 dec. 15, amended: the box lives on the UNDEFORMED geometry (that is
+    // where the analysis grid is), so an exaggerated part would show it floating
+    // off the surface that was clicked. Drop the exaggeration for the duration
+    // and put it back on close — the same handshake the reaction view uses.
+    if (s.refinePrevDeform === null && s.deformScale !== 0) {
+      set({ refinePrevDeform: s.deformScale });
+      s.setDeformScale(0);
+    }
+    set({
+      refineOffer: null,
+      refine: {
+        at: point,
+        screen,
+        // Keep the card wherever it was last dragged to this session: reopening
+        // it at the dock every time undoes the user's arrangement.
+        card: s.refine?.card ?? null,
+        halfCells: REFINE_HALF_CELLS,
+        tier: 4,
+        // The voxel re-solve stays the default everywhere, including on a STEP
+        // import: it is the validated shipping path, and the surface modes are
+        // a different read-back convention rather than a strictly better one.
+        // Sticky within a session once the user picks another.
+        mode: (surfaceRefinable(s) && s.refine?.mode) || "voxel",
+        // Cells, not the part surface: the refined sub-grid's own hull is the
+        // mesh the reported number was read off, and it shows the refinement
+        // plainly — the part surface has to be clipped to the box and carries
+        // the same staircase the refinement exists to see past. Sticky within
+        // a session once the user picks the other one.
+        surface: s.refine?.surface ?? "voxel",
+        plan: null,
+        result: null,
+        range: null,
+        resultId: s.activeResultId,
+        field: s.resultField,
+        busy: false,
+        stage: null,
+        error: null,
+      },
+    });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineBox(halfCells) {
+    const r = get().refine;
+    if (!r || r.busy) return;
+    const n = Math.round(Math.min(REFINE_HALF_MAX, Math.max(REFINE_HALF_MIN, halfCells)));
+    if (n === r.halfCells) return;
+    // Changing the box invalidates the reading it produced, never silently
+    // leaving old numbers next to a new outline.
+    set({ refine: { ...r, halfCells: n, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineTier(tier) {
+    const r = get().refine;
+    if (!r || r.busy || r.tier === tier) return;
+    set({ refine: { ...r, tier, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineMode(mode) {
+    const s = get();
+    const r = s.refine;
+    if (!r || r.busy || r.mode === mode) return;
+    if (mode !== "voxel" && !surfaceRefinable(s)) return;
+    // A surface reading has no voxel hull to draw on, so the "Draw on" choice
+    // collapses to the part surface. Leaving it on Cells would paint the CELL
+    // field beside a surface number — two conventions, one legend, which is the
+    // exact confusion §27 dec. 15 exists to prevent.
+    const surface: RefineSurface = mode === "voxel" ? r.surface : "stl";
+    set({ refine: { ...r, mode, surface, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineSurface(surface) {
+    const r = get().refine;
+    if (!r || r.busy || r.surface === surface) return;
+    set({ refine: { ...r, surface } });
+    if (!r.result) return; // nothing drawn yet
+    try {
+      const ov = await fetchRefineOverlay(r.field, surface);
+      sceneEvents.onRefineHull?.(ov.data);
+      const now = get().refine;
+      if (now) {
+        const range = widenToReported(ov.range, now.result, now.field);
+        set({ refine: { ...now, surface: ov.surface, range } });
+        pinRefineLegend(set, get, range, now.field);
+      }
+    } catch {
+      sceneEvents.onRefineHull?.(null);
+      restoreRefineLegend(set, get);
+    }
+  },
+
+  setRefineCardPos(pos) {
+    const r = get().refine;
+    if (r) set({ refine: { ...r, card: pos } });
+  },
+
+  async runRefine() {
+    const s = get();
+    const r = s.refine;
+    if (!r || r.busy || (r.plan?.overCap && r.mode !== "surface")) return;
+    const printed = refinePrintedOpts(s);
+    set({ refine: { ...r, busy: true, error: null } });
+    appendLog(
+      set,
+      `Local refinement at (${r.at.map((v) => v.toFixed(2)).join(", ")}) — ` +
+        (r.mode === "surface"
+          ? `surface reading on the CAD triangles in a ±${r.halfCells}-cell box (no solve)`
+          : `box ±${r.halfCells} cells at h/${r.tier}, ~${(r.plan?.cells ?? 0).toLocaleString()} cells` +
+            (printed ? " — walls resolved + material inherited (2 solves)" : " — solid (1 solve)") +
+            (r.mode === "both" ? ", then read on the CAD triangles" : ""))
+    );
+    try {
+      // §28: a Solid voxel probe reads the CAD surface, so on a STEP import the
+      // faces in the box are re-tessellated to the box cell first.
+      const deepRun = printed === null && r.mode === "voxel";
+      const facets = deepRun ? await prepareRefineSurface(set, get, r) : null;
+      const mid = get().refine;
+      if (!mid || mid.at !== r.at) return;
+      set({ refine: { ...mid, stage: deepRun ? "Solving the box…" : null } });
+      const out = await engine.localRefine(
+        r.at,
+        r.halfCells,
+        r.tier,
+        REFINE_CELL_CAP,
+        r.field,
+        r.mode,
+        printed
+      );
+      if (out.deep && facets) out.deep.facets = facets;
+      // The user may have moved on while it solved.
+      const now = get().refine;
+      if (!now || now.at !== r.at) return;
+      // §28 dec. 3: a deep reading lives on the part SURFACE (A1eq corner
+      // values); the sub-grid hull carries the cell field, a different number.
+      const surface: RefineSurface = out.deep ? "stl" : r.surface;
+      const ov = await fetchRefineOverlay(r.field, surface);
+      sceneEvents.onRefineHull?.(ov.data);
+      // The overlay is clipped to the DEEPEST box. When the gate nested, that
+      // is a quarter-width box inside the one outlined, so outline it too —
+      // otherwise the picture looks like a fraction of the box was simulated.
+      const lv = out.deep?.levels;
+      if (lv && lv.length === 2) {
+        sceneEvents.onRefineBox?.(lv[0].lo, lv[0].hi, { lo: lv[1].lo, hi: lv[1].hi });
+      }
+      const range = widenToReported(ov.range, out, r.field);
+      set({
+        refine: {
+          ...now,
+          busy: false,
+          stage: null,
+          result: out,
+          surface: ov.surface,
+          range,
+        },
+      });
+      pinRefineLegend(set, get, range, r.field);
+      if (out.deep) {
+        const d = out.deep;
+        const last = d.levels[d.levels.length - 1];
+        const rho = last.rhoCells === null || last.rhoCells >= 1e4 ? "flat" : `${last.rhoCells.toFixed(1)} cells/radius`;
+        const fc = d.facets;
+        appendLog(
+          set,
+          `  deep probe (A1eq): ${d.levels.length === 2 ? "gate fired, nested box h " + last.h.toFixed(4) : "one box"}, ${rho}` +
+            (d.resolved ? "" : " — UNDER-RESOLVED, quote the interval") +
+            (d.nestError ? `; nested box refused: ${d.nestError}` : "") +
+            `; surface ${d.surface}` +
+            (fc && "skipped" in fc ? ` (${fc.skipped})` : fc && fc.faces > 0 ? ` (${fc.faces} faces, ${fc.triangles.toLocaleString()} tris, ${(fc.ms / 1000).toFixed(1)} s)` : "")
+        );
+      }
+      const f = refineHeadline(out, r.field);
+      const solveLine = out.solve && out.diag
+        ? `${out.solve.iterations} iterations, driver slip ${(100 * out.diag.driverSlip).toFixed(3)} %, ` +
+          `cut faces ${(100 * out.diag.faceStress).toFixed(1)} %` +
+          (out.diag.faceOk ? "" : " — BOX TOO SMALL")
+        : "no solve";
+      const shellLine = out.shell
+        ? `; surface ${out.shell.trisScored.toLocaleString()}/${out.shell.trisTotal.toLocaleString()} elements` +
+          `, edge/h ${out.shell.edgeHMean.toFixed(2)}` +
+          (out.shell.skippedSliver > 0 ? `, ${out.shell.skippedSliver} slivers dropped` : "")
+        : "";
+      appendLog(
+        set,
+        `  ${solveLine}${shellLine}` +
+          (f
+            ? `; ${refineHeadlineKind(r.field)} ${f.value.toPrecision(4)} vs ` +
+              `${f.fromShell ? "cells" : "global"} ${f.global.toPrecision(4)} ` +
+              `(${f.deltaPct >= 0 ? "+" : ""}${f.deltaPct.toFixed(1)} %)`
+            : "")
+      );
+    } catch (err) {
+      const now = get().refine;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (now) set({ refine: { ...now, busy: false, stage: null, error: msg } });
+      appendLog(set, `  local refinement failed: ${msg}`);
+    }
+  },
+
+  closeRefine() {
+    const s = get();
+    if (!s.refine && !s.refineOffer) return;
+    set({ refine: null, refineOffer: null });
+    // Hand the exaggeration back exactly as it was found.
+    if (s.refinePrevDeform !== null) {
+      const prev = s.refinePrevDeform;
+      set({ refinePrevDeform: null });
+      s.setDeformScale(prev);
+    }
+    sceneEvents.onRefineBox?.(null);
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    void engine.clearRefine().catch(() => {});
   },
 
   async selectResult(id) {
@@ -8098,6 +8827,8 @@ export const useStore = create<AppState>((set, get) => ({
           // stash failed — the solve still shows, it just isn't switchable
         }
       }
+      // §28.6: gaps this grid cannot resolve (build sim runs on its own grid).
+      if (!buildsim) await reportThinGaps(set, get);
       set({ busy: null });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -8935,6 +9666,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
       sceneEvents.onOptShape?.(null, null);
       sceneEvents.onVertexDensity?.(out.vertexDensity);
+      void reportThinGaps(set, get); // §28.6, on the optimizer's grid
       // The result set after this run is: any surviving as-printed result plus
       // optimized + (infill modes) the uniform/solid baselines. Anchor the
       // exaggeration on the stiffest of those so switching keeps it equal.
@@ -9380,7 +10112,10 @@ export const useStore = create<AppState>((set, get) => ({
         // default OFF on load rather than silently changing their results.
         anisotropicInfill: st.anisotropicInfill ?? false,
         smoothStress: st.smoothStress,
-        materialStress: st.materialStress,
+        // No longer switchable (2026-10-06): a project saved with either
+        // display switch flipped opens with the fixed display.
+        materialStress: true,
+        surfaceRecovery: false,
         analyzeMode: projIso ? "solid" : st.analyzeMode,
         // Pre-temperature-ladder projects lack the temps (and older files may
         // carry a now-removed `buildMaterial` preset id — silently ignored;
@@ -9445,7 +10180,8 @@ export const useStore = create<AppState>((set, get) => ({
       await engine.setSmoothStress(st.smoothStress);
       // Session display setting, not part of the project manifest.
       await engine.setLayerShear(get().layerShear);
-      await engine.setMaterialStress(st.materialStress);
+      await engine.setMaterialStress(true);
+      await engine.setSurfaceRecovery(false);
       // Replay the saved orientation (clears the engine grid + opt; restore
       // rebuilds them), then push the loads/supports.
       if (Array.isArray(mf.transform) && mf.transform.length === 12) {
@@ -9639,6 +10375,27 @@ export const useStore = create<AppState>((set, get) => ({
     sceneEvents.onWireframe?.(on);
   },
 
+  async showGapVoxels() {
+    if (!get().gapAlert || get().busy) return;
+    await get().setViewMode("mesh");
+    if (get().viewMode !== "mesh") return;
+    try {
+      const { centers, h } = await engine.gapCells();
+      if (!get().gapAlert) return; // dismissed or re-solved meanwhile
+      sceneEvents.onGapCells?.(centers, h);
+      const n = centers.length / 3;
+      set({ gapShown: n });
+      appendLog(set, `  thin gap: ${n.toLocaleString()} voxels painted red in the Mesh view`);
+    } catch (e) {
+      set({ error: e instanceof Error ? e.message : String(e) });
+    }
+  },
+
+  dismissGapAlert() {
+    sceneEvents.onGapCells?.(null, 0);
+    set({ gapAlert: null, gapShown: null });
+  },
+
   setSmoothShading(on) {
     set({ smoothShading: on });
     sceneEvents.onSmoothShading?.(on);
@@ -9687,6 +10444,7 @@ export const useStore = create<AppState>((set, get) => ({
     if (get().resultSurface === surface) return;
     // The Part Topo body has no STL skin to map results onto — voxels only.
     if (surface === "stl" && resultIsSolidBody(get())) return;
+    if (surface === "surface" && surfaceResultBlockedReason(get()) !== null) return;
     set({ resultSurface: surface });
     try {
       if (surface === "voxel") {
@@ -9710,6 +10468,19 @@ export const useStore = create<AppState>((set, get) => ({
   fitLegend() {
     // Rescale (and pin) the legend to the CURRENT step's data — the shared-scale
     // escape hatch when one load case dwarfs the others.
+    //
+    // With a local refinement on screen, "visible" means THE BOX: the part
+    // around it is ghosted, and fitting to the whole part's range is what leaves
+    // the refinement a flat block of one colour — the range across a few
+    // millimetres is a fraction of the range across the part (§27 dec. 15 keeps
+    // both surfaces on ONE scale, so fitting the box rescales both).
+    const s = get();
+    if (s.refine?.range) {
+      const [lo, hi] = s.refine.range;
+      set({ legendMin: lo, legendMax: hi });
+      sceneEvents.onLegendRange?.(lo, hi);
+      return;
+    }
     const r = currentLegendRange(get());
     if (r) {
       set({ legendMin: r[0], legendMax: r[1] });

@@ -369,6 +369,54 @@ fn for_live_blocks(lo: usize, hi: usize, live: &[bool], blk3: usize, mut f: impl
     }
 }
 
+/// One CG update per live block. Accumulate the norm with the same block
+/// boundaries and summation order as dot64_live. Stage the next V-cycle's
+/// f32 RHS while r is hot, even on the final iteration (where it is unused).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cg_update_live(
+    u: &mut [f64], r: &mut [f64], next: &mut [f32],
+    alpha: f64, p: &[f64], q: &[f64], live: &[bool], blk3: usize,
+) -> f64 {
+    let n = r.len();
+    assert_eq!(u.len(), n);
+    assert_eq!(next.len(), n);
+    assert_eq!(p.len(), n);
+    assert_eq!(q.len(), n);
+    let update = |off: usize, uc: &mut [f64], rc: &mut [f64], nc: &mut [f32]| {
+        let mut sum = 0.0;
+        for_live_blocks(off, off + rc.len(), live, blk3, |s, e| {
+            let local = s - off..e - off;
+            let block = &mut rc[local.clone()];
+            for (ui, pi) in uc[local.clone()].iter_mut().zip(&p[s..e]) {
+                *ui += alpha * pi;
+            }
+            for (ri, qi) in block.iter_mut().zip(&q[s..e]) {
+                *ri += -alpha * qi;
+            }
+            for (dst, ri) in nc[local].iter_mut().zip(block.iter()) {
+                *dst = *ri as f32;
+            }
+            sum += block.iter().map(|v| v * v).sum::<f64>();
+        });
+        sum
+    };
+    #[cfg(feature = "parallel")]
+    {
+        let chunk = live_chunk(blk3);
+        u.par_chunks_mut(chunk)
+            .zip(r.par_chunks_mut(chunk))
+            .zip(next.par_chunks_mut(chunk))
+            .enumerate()
+            .map(|(i, ((uc, rc), nc))| update(i * chunk, uc, rc, nc))
+            .reduce(|| 0.0, |a, b| a + b)
+            .sqrt()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        update(0, u, r, next).sqrt()
+    }
+}
+
 /// `y[i] += a * x[i]` over live blocks.
 pub fn axpy64_live(y: &mut [f64], a: f64, x: &[f64], live: &[bool], blk3: usize) {
     debug_assert_eq!(y.len(), x.len());
@@ -513,4 +561,31 @@ pub fn chunks_mut<A: Send, F: Fn(usize, &mut [A]) + Sync + Send>(a: &mut [A], si
     a.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
     #[cfg(not(feature = "parallel"))]
     a.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fused_cg_matches_separate_passes_across_chunks() {
+        let block = 48;
+        let n = 2 * live_chunk(block) + 17;
+        let live: Vec<_> = (0..n.div_ceil(block)).map(|i| i % 3 != 1).collect();
+        let data = |k: usize| (0..n).map(|i| ((i * k) % 47) as f64 / 19. - 1.).collect::<Vec<_>>();
+        let (p, q) = (data(7), data(11));
+        let (mut u, mut r) = (data(3), data(5));
+        let mut next = vec![0f32; n];
+        let (mut u0, mut r0, mut next0) = (u.clone(), r.clone(), next.clone());
+        let alpha = 0.123456789;
+        axpy64_live(&mut u0, alpha, &p, &live, block);
+        axpy64_live(&mut r0, -alpha, &q, &live, block);
+        demote_live(&mut next0, &r0, &live, block);
+        let norm0 = norm2_64_live(&r0, &live, block);
+        let norm = cg_update_live(&mut u, &mut r, &mut next, alpha, &p, &q, &live, block);
+        assert_eq!(u, u0);
+        assert_eq!(r, r0);
+        assert_eq!(next, next0);
+        assert!((norm - norm0).abs() <= 2. * f64::EPSILON * norm0);
+    }
 }

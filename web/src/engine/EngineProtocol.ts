@@ -103,6 +103,7 @@ export interface EngineRequests {
   setCompositeSkin: { on: boolean };
   setSmoothStress: { on: boolean };
   setMaterialStress: { on: boolean };
+  setSurfaceRecovery: { on: boolean };
   setCancelBuffer: { buf: SharedArrayBuffer };
   setProgressBuffer: { buf: SharedArrayBuffer };
   /** PrintedOpts object — serialized to JSON for the wasm API. */
@@ -121,6 +122,10 @@ export interface EngineRequests {
   resmooth: { iters: number };
   setIsoThreshold: { threshold: number; smoothIters: number };
   resultField: { kind: string };
+  /** DESIGN §27.6 — the whole-model SURFACE reading: stress computed on the CAD
+   *  triangles with σ·n = 0 imposed. Same layout as `resultField` (one value per
+   *  soup vertex), NaN on BC patches and wherever the shell could not read. */
+  surfaceField: { kind: string };
   peelField: { kind: "peel" | "peelshear" };
   peelMap: { kind: "peel" | "peelshear" };
   inherentStrainVoxels: { layerMax: number; shrinkXy: number; shrinkZ: number };
@@ -177,6 +182,62 @@ export interface EngineRequests {
   /** Support reactions of the live analysis solution (read-only). */
   reactionForces: Empty;
   loadStiffness: Empty;
+  /** Local refinement (DESIGN §27): price a box without voxelizing anything. */
+  refinePlan: {
+    x: number;
+    y: number;
+    z: number;
+    halfCells: number;
+    refine: number;
+    cellCap: number;
+  };
+  /** Local refinement: voxelize the box, drive its artificial cut faces from
+   *  the live solution and solve it — twice on a printed model (walls resolved
+   *  + parent material inherited), once on a solid one. `printed` null = a
+   *  solid (CAD-ideal) result. */
+  localRefine: {
+    x: number;
+    y: number;
+    z: number;
+    halfCells: number;
+    refine: number;
+    cellCap: number;
+    /** The field the viewport is showing — picks the headline quantity. */
+    kind: string;
+    /** Which reading to produce (§27.6). Omitted = "voxel", the shipping path. */
+    mode: RefineMode;
+    printed: PrintedOptions | null;
+    /** §28: read a Solid voxel box with A1eq + the resolution gate (default
+     *  on in the engine). `false` keeps the plain §27 reading. */
+    deep?: boolean;
+  };
+  /** §28 dec. 8: which CAD faces the box at this point needs re-tessellated
+   *  finer, and how — priced from the working mesh, nothing solved. */
+  refineRetess: {
+    x: number;
+    y: number;
+    z: number;
+    halfCells: number;
+    refine: number;
+    /** The import's global meshStep options. */
+    normalDev: number;
+    maxEdge: number;
+  };
+  /** §28 dec. 9: hand the engine a re-tessellation of the part (analysis
+   *  frame, dense CAD face ids) for the NEXT `localRefine`. */
+  setRefineSurface: { positions: Float32Array; indices: Uint32Array; faceOfTri: Uint32Array };
+  /** A copy of the STEP bytes the engine holds for the loaded model (the
+   *  source a re-tessellation runs on); null when the model is not a STEP. */
+  stepSource: Empty;
+  /** DESIGN §28.6: the thin-gap scan over the whole part (needs a grid). */
+  gapReport: Empty;
+  /** DESIGN §28.6: centres of the cells that leave the in-body gaps
+   *  unresolved, for the Mesh view to paint red. */
+  gapCells: Empty;
+  /** The refined box drawn in place: either its own voxel hull or the part
+   *  surface clipped to the box, both carrying the refined field. */
+  refineOverlay: { kind: string; surface: RefineSurface };
+  clearRefine: Empty;
 }
 
 export type Op = keyof EngineRequests;
@@ -247,6 +308,7 @@ export interface EngineResponses {
   setCompositeSkin: void;
   setSmoothStress: void;
   setMaterialStress: void;
+  setSurfaceRecovery: void;
   setCancelBuffer: void;
   setProgressBuffer: void;
   solvePrinted: SolveResult<PrintedStats>;
@@ -259,6 +321,7 @@ export interface EngineResponses {
   resmooth: { regions: OptRegion[] };
   setIsoThreshold: { regions: OptRegion[] };
   resultField: Float32Array;
+  surfaceField: Float32Array;
   peelField: Float32Array;
   peelMap: { positions: Float32Array; values: Float32Array };
   inherentStrainVoxels: {
@@ -305,6 +368,291 @@ export interface EngineResponses {
   criterionSf: CriterionSfResult;
   reactionForces: (ReactionForce | null)[];
   loadStiffness: LoadStiffnessResult;
+  refinePlan: RefinePlan;
+  localRefine: RefineResult;
+  refineRetess: RefineRetessFace[];
+  setRefineSurface: void;
+  stepSource: Uint8Array | null;
+  gapReport: GapReport;
+  gapCells: { centers: Float32Array; h: number };
+  refineOverlay: RefineOverlay;
+  clearRefine: void;
+}
+
+/** Which surface the RESULTS view paints, and with which reading.
+ *
+ *  - `stl`     — the part's smooth surface, carrying the CELL field sampled onto
+ *                it. The long-standing default.
+ *  - `voxel`   — the analysis hull, exact nodal displacements, per-cell values.
+ *  - `surface` — DESIGN §27.6: stress computed ON the CAD triangles with
+ *                σ·n = 0 imposed. Same geometry as `stl`, a DIFFERENT physical
+ *                quantity — which is why it carries its own field cache and
+ *                cannot share one with `stl`.
+ *
+ *  `surface` is offered only on a STEP import, only for stress/SF fields, and
+ *  never while a section plane is cutting (the closure is false on a cut face). */
+export type ResultSurface = "stl" | "voxel" | "surface";
+
+/** How a local refinement reads the stress (DESIGN §27.6).
+ *
+ *  - `voxel`   — re-voxelize the box at h/N and re-solve it. The shipping path.
+ *  - `surface` — no solve at all: read the EXISTING displacement field on the
+ *                part's own CAD triangles, with σ·n = 0 imposed exactly. Needs a
+ *                fine, well-shaped tessellation, hence the STEP-import gate.
+ *  - `both`    — re-solve the box, then read the surface off ITS field. */
+export type RefineMode = "voxel" | "surface" | "both";
+
+/** Which surface a refinement is drawn on (§27 dec. 15). `stl` is the part's
+ *  own CAD surface clipped to the box — what the feature is read off; `voxel`
+ *  is the sub grid's hull, which shows the mesh the number came from. */
+export type RefineSurface = "stl" | "voxel";
+
+/** `refineOverlay`: the box drawn in place. `edges` is empty for the part
+ *  surface (there are no cell edges to draw). Displacements ride along so the
+ *  overlay deflects with the deformed view instead of hanging at rest. */
+export interface RefineOverlay {
+  positions: Float32Array;
+  edges: Float32Array;
+  values: Float32Array;
+  displacements: Float32Array;
+  edgeDisplacements: Float32Array;
+}
+
+/** `refinePlan`: what a box would cost, before anything is voxelized. */
+export interface RefinePlan {
+  lo: [number, number, number];
+  hi: [number, number, number];
+  /** Sub cell size (mm). */
+  h: number;
+  cells: number;
+  overCap: boolean;
+  cellCap: number;
+}
+
+/** One quantity the refinement reports (DESIGN §27 dec. 13). */
+export interface RefineField {
+  /** "s1" | "vm" | "sf". */
+  kind: string;
+  /** The refined extreme over the SCORED cells — max for a stress, min for SF. */
+  value: number;
+  /** The global's reading of the same quantity over the same box. */
+  global: number;
+  deltaPct: number;
+  /** Un-recovered (conservative) extreme; null for the safety factor. */
+  bound: number | null;
+  band: number | null;
+  /** "resolved" | "marginal" | "unresolved"; null for the safety factor. */
+  quality: string | null;
+  /** Is the extreme cell wall/skin, or infill? A peak inside infill is a
+   *  homogenized-continuum value at a scale far below the infill's own period
+   *  (§27 dec. 7) — real material it is not. */
+  inWall: boolean;
+  at: { x: number; y: number; z: number };
+}
+
+/** One quantity read on the part SURFACE (§27.6). Deliberately a different
+ *  shape from `RefineField`: a surface element has no recovered-vs-raw band
+ *  (there is no cut cell to recover) and no wall/infill provenance (it is always
+ *  wall — that is the modelling assumption), and it carries instead the
+ *  extreme-value check a per-triangle peak needs. */
+export interface RefineShellField {
+  /** "s1" | "vm" | "sf". */
+  kind: string;
+  /** The extreme over the scored elements — max for a stress, min for SF. */
+  value: number;
+  /** The 99.9th percentile of the same set (0.1st for SF). Far from `value`
+   *  means the headline rests on ONE element, not on a field. */
+  robust: number;
+  /** What the CELL field says about the same quantity over the same box. */
+  global: number;
+  deltaPct: number;
+}
+
+/** The surface-shell block of a refinement (§27.6). A shell has no solve, so
+ *  its trustworthiness lives in the mesh statistics instead of a residual. */
+export interface RefineShell {
+  /** Was it read off the refined sub grid, or off the global one? */
+  onSubmodel: boolean;
+  fields: RefineShellField[];
+  trisTotal: number;
+  trisOk: number;
+  trisScored: number;
+  /** Dropped as slivers — their constant-strain gradient is noise. */
+  skippedSliver: number;
+  /** Dropped for want of a fully-active displacement sample at depth. */
+  skippedUnsupported: number;
+  /** Read only after a sideways nudge along the surface (rim elements, whose
+   *  probe runs parallel to a NEIGHBOURING face's staircase). They report the
+   *  stress a fraction of a cell away, so a sharp edge reads slightly low. */
+  shifted: number;
+  /** Largest nudge actually used, in cells. */
+  shiftMax: number;
+  /** Element edge length in units of the cell size. Well under ~0.2 and the
+   *  elements differentiate inside one cell; well over ~2 and they average
+   *  across cells and wash the peak out. */
+  edgeHMin: number;
+  edgeHMean: number;
+  edgeHMax: number;
+  /** max|σ·n| / max|σ|. Zero BY CONSTRUCTION — a non-zero value is a bug in the
+   *  tangent frame, not a property of the load. */
+  tractionResidual: number;
+}
+
+/** §28 dec. 8: one CAD face the probe wants tessellated finer. */
+export interface RefineRetessFace {
+  /** Dense CAD face id (the import's `faceOfTri` numbering). */
+  face: number;
+  /** The face's smallest curvature radius inside the box (mm). */
+  rhoMm: number;
+  /** The cell its facets must not exceed (mm). */
+  hTarget: number;
+  /** meshStep `normalDeviation` for this face (degrees). */
+  normalDev: number;
+  /** meshStep `maxEdge` for this face (mm). */
+  maxEdge: number;
+}
+
+/** One solved box of a §28 deep probe. */
+export interface RefineDeepLevel {
+  h: number;
+  driverH: number;
+  cells: number;
+  lo: [number, number, number];
+  hi: [number, number, number];
+  /** Scored surface triangles in the box, and how many of them were read —
+   *  the hot zone (§28 dec. 3, amended). */
+  scoredTris: number;
+  readTris: number;
+  /** "coarse" (one corner per cell: the gate only) or "full" (the headline). */
+  depth: "coarse" | "full";
+  /** The gate signal: A1eq's curvature radius at its peak, in this box's
+   *  cells. null = infinite (flat) or no reading. */
+  rhoCells: number | null;
+  rhoMm: number | null;
+  peak: { value: number; x: number; y: number; z: number } | null;
+  /** The peak corner sits on a sharp CAD edge (quadratic refit). */
+  peakCrease: boolean;
+  driverSlip: number;
+  faceStress: number;
+  faceOk: boolean;
+  iterations: number;
+  converged: boolean;
+}
+
+/** One quantity of a §28 deep probe: A1eq's extreme over the deepest box's
+ *  scored surface corners. */
+export interface RefineDeepField {
+  kind: string;
+  value: number;
+  at: { x: number; y: number; z: number };
+  /** The deepest box's raw cell extreme of the same quantity. */
+  cell: number;
+  /** The global's cell reading over the same box. */
+  global: number;
+  deltaPct: number;
+  /** §28 dec. 6: set when the feature is under-resolved — quote the
+   *  conservative end (the upper stress, the lower SF). */
+  interval: [number, number] | null;
+}
+
+/** The §28 deep-probe block (Solid results, Voxel method). */
+export interface RefineDeep {
+  reader: "A1eq";
+  kind: string;
+  gateCells: number;
+  gateFired: boolean;
+  nested: boolean;
+  nestError: string | null;
+  resolved: boolean;
+  /** Which tessellation the box was voxelized and read on. */
+  surface: "retessellated" | "imported";
+  /** Why a re-tessellation handed over was NOT used (a BC covering part of a
+   *  CAD face inside the box). */
+  surfaceNote: string | null;
+  stepImport: boolean;
+  levels: RefineDeepLevel[];
+  fields: RefineDeepField[];
+  /** Front-end note on the re-tessellation step (set by the store, not the
+   *  engine): what was refined, or why nothing was. */
+  facets?: { faces: number; triangles: number; ms: number } | { skipped: string };
+}
+
+/** DESIGN §28.6: gaps the analysis grid has fewer than three cells across.
+ *  A gap INSIDE one body (a notch, slot, slit or small hole) is not resolved
+ *  by the global model, so stresses near it read low: that is the flag. A gap
+ *  BETWEEN bodies is how an assembly fuses into one part: information only. */
+export interface RefineGap {
+  /** In-body narrow-gap wall ≥ h² in this region. */
+  flagged: boolean;
+  /** The analysis cell size the scan was made for (mm). */
+  h: number;
+  /** The narrowest in-body gap carrying ≥ h² of wall (mm), and where. */
+  widthMm: number | null;
+  at: { x: number; y: number; z: number } | null;
+  cellsAcross: number | null;
+  /** A voxel size that resolves it (width / 3). */
+  resolvingH: number | null;
+  /** Most of that wall is bridged (joined through solid cells) in this grid. */
+  bridged: boolean;
+  inBodyArea: number;
+  inBodyBridgedArea: number;
+  betweenArea: number;
+  betweenBridgedArea: number;
+}
+
+/** `gapReport`: the scan over the whole part. */
+export interface GapReport extends RefineGap {
+  /** The scan's own time (0 when cached) and how many sites it found. */
+  ms: number;
+  sites: number;
+}
+
+/** `localRefine`: the card's whole payload. */
+export interface RefineResult {
+  /** Which reading this is. */
+  mode: RefineMode;
+  box: { lo: [number, number, number]; hi: [number, number, number]; h: number; cells: number };
+  /** The CELL readings off the sub grid. EMPTY in `surface` mode, which solves
+   *  nothing and therefore has no sub grid to read. */
+  fields: RefineField[];
+  /** The SURFACE reading. Null in `voxel` mode. */
+  shell: RefineShell | null;
+  headline: { refined: number; global: number } | null;
+  /** Null on a solid model, where both material modes coincide. */
+  attribution: {
+    inherit: number;
+    /** What resolution alone accounts for (inherit vs global). */
+    resolutionPct: number;
+    /** What resolving the wall added on top (re-derive vs inherit). */
+    wallPct: number;
+    /** The two runs disagree by more than twice the correction — the box is
+     *  too small and the cut faces sit in material the driver never saw. */
+    disagree: boolean;
+  } | null;
+  /** Null in `surface` mode: no solve, no driver, nothing to diagnose. */
+  diag: {
+    drivenNodes: number;
+    undrivenNodes: number;
+    /** max|u_sub − u_driver| over the driven nodes, relative. ~0 = the driver
+     *  landed; this is where `|u|` shows up, since it is an INPUT here. */
+    driverSlip: number;
+    /** Relative stress disagreement in the shell just inside the driven faces. */
+    faceStress: number;
+    faceOk: boolean;
+    excludedCells: number;
+    scoredCells: number;
+    /** The peak sits within a few cells of a box face — the concentration may
+     *  extend outside the box. */
+    peakNearFace: boolean;
+  } | null;
+  /** Null in `surface` mode. */
+  solve: { iterations: number; converged: boolean } | null;
+  surfaceRecovery: boolean;
+  faceDisagreeLimit: number;
+  /** §28: present when a Solid voxel box was read by A1eq. */
+  deep?: RefineDeep | null;
+  /** §28.6: the thin-gap scan summed over the (first) box. */
+  gap?: RefineGap | null;
 }
 
 /** Stiffness of the live solution as seen by each applied load (`loadStiffness`),
