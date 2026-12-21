@@ -23,7 +23,19 @@
 //! ```
 //! Selections pick the triangles of the working mesh whose centre lies in `box`
 //! and (optionally) whose normal is within `tolDeg` of `normal`; `patches` picks
-//! by face id as `info` lists them.
+//! by face id as `info` lists them; `faces` picks by face NAME (needs `faceMap`).
+//!
+//! Optional keys:
+//! - `"faceMap": "faces.json"` — `{ "names": ["A1", ...], "triangleFaces": [0, 0, 3, ...] }`,
+//!   one entry per triangle of the (binary) STL, in file order: the CAD face each
+//!   triangle belongs to. The faces then become the patches, and `select.faces`
+//!   can name them (e.g. the persistent face names of the CAD model).
+//! - `"mode": "check"` — no optimization: solve the model as given and report
+//!   displacement, compliance, per-load stiffness and support reactions
+//!   (re-checking a finished, trimmed part against the job's loads).
+//! - BC kinds besides the basic ones: `cylindrical` (`radial`/`tangential`/`axial`
+//!   booleans, default true/false/true) and `mass` (`massKg`, `cgMm` [x,y,z],
+//!   `rigid`, loads only under `accelMmS2`).
 
 use filasim_wasm::{take_last_error, Model, OptSink};
 use serde_json::{json, Value};
@@ -75,22 +87,107 @@ fn read_model(path: &Path) -> Model {
     ok(Model::new(&bytes, &path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()), "load model")
 }
 
+/// Raw triangles of a BINARY STL in file order (9 floats each), no filtering.
+fn read_binary_stl_raw(path: &Path) -> Vec<[f32; 9]> {
+    let data = std::fs::read(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    if data.len() < 84 {
+        fail(format!("{}: too short for a binary STL", path.display()));
+    }
+    let n = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+    if data.len() != 84 + 50 * n {
+        fail(format!("{}: `faceMap` needs a binary STL (size does not match {n} triangles)", path.display()));
+    }
+    (0..n)
+        .map(|i| {
+            let base = 84 + 50 * i + 12;
+            let mut t = [0f32; 9];
+            for (k, v) in t.iter_mut().enumerate() {
+                let o = base + 4 * k;
+                *v = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+            }
+            t
+        })
+        .collect()
+}
+
+/// Same rule as the STL importer: drop non-finite and exactly degenerate triangles.
+fn keep_triangle(t: &[f32; 9]) -> bool {
+    if t.iter().any(|x| !x.is_finite()) {
+        return false;
+    }
+    let e1 = [t[3] - t[0], t[4] - t[1], t[5] - t[2]];
+    let e2 = [t[6] - t[0], t[7] - t[1], t[8] - t[2]];
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    n != [0.0, 0.0, 0.0]
+}
+
+/// Load the job's model. With a `faceMap` the STL is read in file order, every
+/// triangle tagged with its CAD face, and the faces become the model's patches.
+/// Returns the face names (empty without a face map).
+fn load_model(model_path: &Path, face_map: Option<&Path>) -> (Model, Vec<String>) {
+    let Some(fm) = face_map else {
+        return (read_model(model_path), Vec::new());
+    };
+    let map: Value = serde_json::from_str(&std::fs::read_to_string(fm).unwrap_or_else(|e| fail(format!("{}: {e}", fm.display()))))
+        .unwrap_or_else(|e| fail(format!("faceMap: {e}")));
+    let names: Vec<String> = map["names"]
+        .as_array()
+        .unwrap_or_else(|| fail("faceMap needs `names`"))
+        .iter()
+        .map(|v| v.as_str().unwrap_or_else(|| fail("faceMap.names: strings expected")).to_string())
+        .collect();
+    let faces: Vec<u32> = map["triangleFaces"]
+        .as_array()
+        .unwrap_or_else(|| fail("faceMap needs `triangleFaces`"))
+        .iter()
+        .map(|v| v.as_u64().unwrap_or_else(|| fail("faceMap.triangleFaces: integers expected")) as u32)
+        .collect();
+    let raw = read_binary_stl_raw(model_path);
+    if raw.len() != faces.len() {
+        fail(format!("faceMap: {} entries for {} triangles", faces.len(), raw.len()));
+    }
+    if let Some(&bad) = faces.iter().find(|&&f| f as usize >= names.len()) {
+        fail(format!("faceMap: face index {bad} but only {} names", names.len()));
+    }
+    let mut pos = Vec::with_capacity(raw.len() * 9);
+    let mut fot = Vec::with_capacity(raw.len());
+    for (t, &f) in raw.iter().zip(&faces) {
+        if keep_triangle(t) {
+            pos.extend_from_slice(t);
+            fot.push(f);
+        }
+    }
+    let idx: Vec<u32> = (0..(pos.len() / 3) as u32).collect();
+    let name = model_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    (ok(Model::from_mesh(&pos, &idx, &fot, &[], &name), "load model"), names)
+}
+
 fn v3(v: &Value, what: &str) -> [f64; 3] {
     let a = v.as_array().filter(|a| a.len() == 3).unwrap_or_else(|| fail(format!("{what}: expected [x,y,z]")));
     [a[0].as_f64().unwrap_or(f64::NAN), a[1].as_f64().unwrap_or(f64::NAN), a[2].as_f64().unwrap_or(f64::NAN)]
 }
 
 /// Triangles selected by a job `select` object.
-fn select_tris(model: &Model, sel: &Value) -> Vec<u32> {
+fn select_tris(model: &Model, sel: &Value, face_names: &[String]) -> Vec<u32> {
     let pos = model.positions();
     let n = pos.len() / 9;
     let patches = model.patch_ids();
-    let want: Option<Vec<u32>> = sel["patches"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect());
+    let mut want: Option<Vec<u32>> = sel["patches"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect());
+    if let Some(names) = sel["faces"].as_array() {
+        if face_names.is_empty() {
+            fail("select.faces needs a `faceMap` in the job");
+        }
+        let ids = names.iter().map(|n| {
+            let n = n.as_str().unwrap_or_else(|| fail("select.faces: strings expected"));
+            face_names.iter().position(|x| x == n).unwrap_or_else(|| fail(format!("select.faces: unknown face \"{n}\""))) as u32
+        });
+        want = Some(want.unwrap_or_default().into_iter().chain(ids).collect());
+    }
     let bx = sel.get("box").map(|b| (v3(&b[0], "box[0]"), v3(&b[1], "box[1]")));
     let nrm = sel.get("normal").map(|v| v3(v, "normal"));
     let cos_tol = sel["tolDeg"].as_f64().unwrap_or(25.0).to_radians().cos();
     if want.is_none() && bx.is_none() {
-        fail("select needs `patches` and/or `box`");
+        fail("select needs `faces`, `patches` and/or `box`");
     }
     let mut out = Vec::new();
     for t in 0..n {
@@ -205,8 +302,9 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     std::fs::create_dir_all(out_dir).unwrap_or_else(|e| fail(format!("{}: {e}", out_dir.display())));
     let base = job_path.parent().unwrap_or(Path::new("."));
     let model_path = base.join(job["model"].as_str().unwrap_or_else(|| fail("job needs `model`")));
+    let face_map = job["faceMap"].as_str().map(|f| base.join(f));
     let t0 = Instant::now();
-    let mut model = read_model(&model_path);
+    let (mut model, face_names) = load_model(&model_path, face_map.as_deref());
     let m = &job["material"];
     let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
     model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
@@ -222,7 +320,7 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     model.clear_bcs();
     for (i, bc) in job["bcs"].as_array().unwrap_or_else(|| fail("job needs `bcs`")).iter().enumerate() {
         let kind = bc["kind"].as_str().unwrap_or("");
-        let tris = select_tris(&model, &bc["select"]);
+        let tris = select_tris(&model, &bc["select"], &face_names);
         if tris.is_empty() && kind != "accel" {
             fail(format!("bcs[{i}] ({kind}): the selection matches no triangle"));
         }
@@ -249,9 +347,24 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
                 let mm = vec("momentNmm");
                 model.add_moment(&tris, mm[0], mm[1], mm[2]);
             }
+            "cylindrical" => {
+                let b = |k: &str, d: bool| bc[k].as_bool().unwrap_or(d);
+                model.add_cylindrical(&tris, b("radial", true), b("tangential", false), b("axial", true));
+            }
+            "mass" => {
+                let kg = bc["massKg"].as_f64().unwrap_or_else(|| fail(format!("bcs[{i}]: mass needs massKg")));
+                let cg = vec("cgMm");
+                // The engine takes tonnes (mm–N–t system).
+                model.add_mass(&tris, cg[0], cg[1], cg[2], kg * 1e-3, bc["rigid"].as_bool().unwrap_or(false));
+            }
             other => fail(format!("bcs[{i}]: unsupported kind \"{other}\"")),
         }
         eprintln!("bc {i}: {kind} on {} triangles", tris.len());
+    }
+    std::fs::write(out_dir.join("job.json"), serde_json::to_string_pretty(&job).unwrap()).unwrap();
+    if job["mode"].as_str() == Some("check") {
+        check_run(&mut model, &model_path, &job, out_dir, t0);
+        return;
     }
     let opts = job.get("optimize").cloned().unwrap_or(json!({}));
     let sink = Stderr { t0: Instant::now(), quiet };
@@ -265,6 +378,7 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     sm["wallSeconds"] = json!(secs);
     sm["threads"] = json!(filasim_core::par::num_threads());
     sm["setupSeconds"] = json!(t0.elapsed().as_secs_f64() - secs);
+    sm["driver"] = driver_info();
     std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
     for i in 0..model.region_count() {
         let name = format!("region{}_density{:.0}.stl", i, model.region_density(i) * 100.0);
@@ -309,6 +423,69 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     }
     println!("{}", serde_json::to_string_pretty(&sm).unwrap());
     eprintln!("done in {:.1}s (optimize {:.1}s) → {}", t0.elapsed().as_secs_f64(), secs, out_dir.display());
+}
+
+fn driver_info() -> Value {
+    json!({ "name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION") })
+}
+
+/// `"mode": "check"`: solve the part as given (no optimization) and report what
+/// a reviewer needs to compare it with the optimizer's own numbers.
+fn check_run(model: &mut Model, model_path: &Path, job: &Value, out_dir: &Path, t0: Instant) {
+    let vox: Value = serde_json::from_str(&ok(model.voxel_info(), "voxelize")).unwrap_or(Value::Null);
+    eprintln!("grid: {vox}");
+    let report: Value = serde_json::from_str(&ok(model.check(), "check")).unwrap_or(Value::Null);
+    if report["ok"].as_bool() != Some(true) {
+        std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&json!({"mode": "check", "ok": false, "check": report})).unwrap()).unwrap();
+        fail(format!("model is under-constrained or has floating islands: {report}"));
+    }
+    let t_solve = Instant::now();
+    let sol: Value = serde_json::from_str(&ok(model.solve(), "solve")).unwrap_or(Value::Null);
+    let secs = t_solve.elapsed().as_secs_f64();
+    let stiff: Value = serde_json::from_str(&ok(model.load_stiffness(), "load stiffness")).unwrap_or(Value::Null);
+    let reactions: Value = serde_json::from_str(&ok(model.reaction_forces(), "reactions")).unwrap_or(Value::Null);
+    // Mesh volume and mass of the part as delivered (not of the voxel grid).
+    let (closed, vol) = mesh_stats_soup(&model.original_positions());
+    let density = job["material"]["density"].as_f64().unwrap_or(1.2);
+    let sm = json!({
+        "mode": "check",
+        "ok": true,
+        "model": model_path.file_name().map(|s| s.to_string_lossy().into_owned()),
+        "grid": vox,
+        "iterations": sol["iterations"],
+        "converged": sol["converged"],
+        "relResidual": sol["relResidual"],
+        "maxDisplacement": sol["maxDisplacement"],
+        "complianceNmm": stiff["complianceNmm"],
+        "loads": stiff["loads"],
+        "reactions": reactions,
+        "meshClosed": closed,
+        "volumeMm3": vol,
+        "massGrams": vol * density * 1e-3,
+        "solveSeconds": secs,
+        "threads": filasim_core::par::num_threads(),
+        "driver": driver_info(),
+    });
+    std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
+    println!("{}", serde_json::to_string_pretty(&sm).unwrap());
+    eprintln!("check done in {:.1}s (solve {:.1}s) → {}", t0.elapsed().as_secs_f64(), secs, out_dir.display());
+}
+
+/// (closed?, volume mm³) of a triangle soup (9 floats per triangle): welds
+/// vertices by exact position first, then runs [`mesh_stats`].
+fn mesh_stats_soup(pos: &[f32]) -> (bool, f64) {
+    let mut ids: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::new();
+    let mut verts: Vec<f32> = Vec::new();
+    let mut idx = Vec::with_capacity(pos.len() / 3);
+    for v in pos.chunks_exact(3) {
+        let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+        let id = *ids.entry(key).or_insert_with(|| {
+            verts.extend_from_slice(v);
+            (verts.len() / 3 - 1) as u32
+        });
+        idx.push(id);
+    }
+    mesh_stats(&verts, &idx)
 }
 
 fn main() {

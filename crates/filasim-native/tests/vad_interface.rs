@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! End-to-end checks of the job interface VAD uses (`faceMap`, `select.faces`,
+//! `cylindrical`, `mass`, `accelMmS2`, `"mode": "check"`), each against a
+//! closed-form beam solution. They run the real `filasim-native` binary.
+//!
+//! Beam: 100 × 10 × 10 mm along x, E = 2000 MPa, ν = 0.3, h = 1 mm voxels,
+//! clamped at x = 0. Reference: Timoshenko cantilever (bending + shear), the
+//! same closed form `bench_solve` in filasim-wasm uses. Tolerance ±5 %.
+
+use serde_json::{json, Value};
+use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const E: f64 = 2000.0;
+const NU: f64 = 0.3;
+const L: f64 = 100.0;
+const B: f64 = 10.0;
+const H: f64 = 10.0;
+const TOL: f64 = 0.05;
+
+fn kappa_rect() -> f64 {
+    10.0 * (1.0 + NU) / (12.0 + 11.0 * NU)
+}
+fn g_mod() -> f64 {
+    E / (2.0 * (1.0 + NU))
+}
+
+/// Tip deflection of a cantilever under a tip force (bending + shear).
+fn tip_force(f: f64, l: f64, i: f64, a: f64, kappa: f64) -> f64 {
+    f * l.powi(3) / (3.0 * E * i) + f * l / (kappa * g_mod() * a)
+}
+
+struct Tri {
+    v: [[f32; 3]; 3],
+    face: u32,
+}
+
+fn quad(out: &mut Vec<Tri>, a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], face: u32) {
+    let f = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+    out.push(Tri { v: [f(a), f(b), f(c)], face });
+    out.push(Tri { v: [f(a), f(c), f(d)], face });
+}
+
+/// Box [0,L]×[0,B]×[0,H], outward normals. Faces: x0 x1 y0 y1 z0 z1.
+fn beam() -> (Vec<Tri>, Vec<&'static str>) {
+    let (l, b, h) = (L, B, H);
+    let p = |x: f64, y: f64, z: f64| [x, y, z];
+    let mut t = Vec::new();
+    quad(&mut t, p(0., 0., 0.), p(0., 0., h), p(0., b, h), p(0., b, 0.), 0); // x0 (-x)
+    quad(&mut t, p(l, 0., 0.), p(l, b, 0.), p(l, b, h), p(l, 0., h), 1); // x1 (+x)
+    quad(&mut t, p(0., 0., 0.), p(l, 0., 0.), p(l, 0., h), p(0., 0., h), 2); // y0 (-y)
+    quad(&mut t, p(0., b, 0.), p(0., b, h), p(l, b, h), p(l, b, 0.), 3); // y1 (+y)
+    quad(&mut t, p(0., 0., 0.), p(0., b, 0.), p(l, b, 0.), p(l, 0., 0.), 4); // z0 (-z)
+    quad(&mut t, p(0., 0., h), p(l, 0., h), p(l, b, h), p(0., b, h), 5); // z1 (+z)
+    (t, vec!["x0", "x1", "y0", "y1", "z0", "z1"])
+}
+
+/// Round rod of radius r along x (n-gon), length L. Faces: x0, x1, mantle split
+/// at x = clamp into "mantle_clamp" and "mantle_free".
+fn rod(r: f64, n: usize, clamp: f64) -> (Vec<Tri>, Vec<&'static str>) {
+    let mut t = Vec::new();
+    let pt = |x: f64, k: usize| {
+        let a = 2.0 * PI * k as f64 / n as f64;
+        [x, r * a.cos(), r * a.sin()]
+    };
+    for k in 0..n {
+        let k1 = (k + 1) % n;
+        // end caps (fans), outward normals
+        let f = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+        t.push(Tri { v: [f([0., 0., 0.]), f(pt(0., k1)), f(pt(0., k))], face: 0 });
+        t.push(Tri { v: [f([L, 0., 0.]), f(pt(L, k)), f(pt(L, k1))], face: 1 });
+        quad(&mut t, pt(0., k), pt(0., k1), pt(clamp, k1), pt(clamp, k), 2);
+        quad(&mut t, pt(clamp, k), pt(clamp, k1), pt(L, k1), pt(L, k), 3);
+    }
+    (t, vec!["x0", "x1", "mantle_clamp", "mantle_free"])
+}
+
+fn write_model(dir: &Path, tris: &[Tri], names: &[&str]) {
+    let mut out = vec![0u8; 80];
+    out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+    for t in tris {
+        out.extend_from_slice(&[0u8; 12]);
+        for v in &t.v {
+            for c in v {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    std::fs::write(dir.join("part.stl"), out).unwrap();
+    let map = json!({ "names": names, "triangleFaces": tris.iter().map(|t| t.face).collect::<Vec<_>>() });
+    std::fs::write(dir.join("faces.json"), map.to_string()).unwrap();
+}
+
+fn workdir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("vad_interface_{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Run a check job; returns summary.json.
+fn run_check(dir: &Path, extra: Value, voxel: f64, density: f64) -> Value {
+    let mut job = json!({
+        "model": "part.stl",
+        "faceMap": "faces.json",
+        "mode": "check",
+        "material": { "e0": E, "nu": NU, "density": density, "strength": 40, "strengthZ": 28 },
+        "voxelSizeMm": voxel,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        job[k] = v.clone();
+    }
+    std::fs::write(dir.join("job.in.json"), job.to_string()).unwrap();
+    let out = dir.join("out");
+    let st = Command::new(env!("CARGO_BIN_EXE_filasim-native"))
+        .arg("run")
+        .arg(dir.join("job.in.json"))
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "driver failed: {}", String::from_utf8_lossy(&st.stderr));
+    serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap()).unwrap()
+}
+
+fn mean_disp(sum: &Value, load: usize) -> [f64; 3] {
+    let m = &sum["loads"][load]["meanDisplacementMm"];
+    [m[0].as_f64().unwrap(), m[1].as_f64().unwrap(), m[2].as_f64().unwrap()]
+}
+
+fn assert_close(what: &str, got: f64, want: f64) {
+    let rel = (got - want) / want;
+    eprintln!("{what}: got {got:.6}, closed form {want:.6}, deviation {:+.2} %", rel * 100.0);
+    assert!(rel.abs() <= TOL, "{what}: {got} vs {want} ({:+.2} %)", rel * 100.0);
+}
+
+fn beam_dir(name: &str) -> PathBuf {
+    let d = workdir(name);
+    let (t, n) = beam();
+    write_model(&d, &t, &n);
+    d
+}
+
+#[test]
+fn tip_force_by_face_name_matches_timoshenko() {
+    let d = beam_dir("force");
+    let f = -10.0;
+    let s = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, f] } ] }),
+        1.0,
+        1.2,
+    );
+    assert_eq!(s["mode"], "check");
+    assert_eq!(s["converged"], true);
+    let i = B * H.powi(3) / 12.0;
+    assert_close("tip force, mean tip w", mean_disp(&s, 1)[2], tip_force(f, L, i, B * H, kappa_rect()));
+    // Delivered-part numbers: closed mesh, volume and mass of the box.
+    assert_eq!(s["meshClosed"], true);
+    assert!((s["volumeMm3"].as_f64().unwrap() - L * B * H).abs() < 1e-3);
+    assert!((s["massGrams"].as_f64().unwrap() - L * B * H * 1.2e-3).abs() < 1e-6);
+}
+
+#[test]
+fn face_names_select_the_same_triangles_as_boxes() {
+    let d = beam_dir("names_vs_box");
+    let by_name = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -10] } ] }),
+        1.0,
+        1.2,
+    );
+    let by_box = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "fixed", "select": { "box": [[-0.1, -1, -1], [0.1, 11, 11]] } },
+            { "kind": "force", "select": { "box": [[99.9, -1, -1], [100.1, 11, 11]] }, "force": [0, 0, -10] } ] }),
+        1.0,
+        1.2,
+    );
+    assert_eq!(by_name["maxDisplacement"], by_box["maxDisplacement"]);
+    assert_eq!(by_name["complianceNmm"], by_box["complianceNmm"]);
+}
+
+#[test]
+fn tip_moment_matches_closed_form() {
+    let d = beam_dir("moment");
+    // Couple about +y on the tip: bends the tip toward -z, w = M·L²/(2EI).
+    let m = 1000.0;
+    let s = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "moment", "select": { "faces": ["x1"] }, "momentNmm": [0, m, 0] } ] }),
+        1.0,
+        1.2,
+    );
+    let i = B * H.powi(3) / 12.0;
+    let w = mean_disp(&s, 1)[2];
+    assert_close("tip moment, |mean tip w|", w.abs(), m * L * L / (2.0 * E * i));
+}
+
+#[test]
+fn end_pressure_matches_axial_closed_form() {
+    let d = beam_dir("pressure");
+    let p = 1.0;
+    let s = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "pressure", "select": { "faces": ["x1"] }, "pressureMpa": p } ] }),
+        1.0,
+        1.2,
+    );
+    let u = mean_disp(&s, 1)[0];
+    assert_close("end pressure, |mean tip u|", u.abs(), p * L / E);
+}
+
+#[test]
+fn self_weight_matches_uniform_load_closed_form() {
+    let d = beam_dir("selfweight");
+    // 1000 g so the deflection is well above solver noise (linear anyway).
+    let (rho_g_cm3, a) = (1.2, 9810.0 * 1000.0);
+    let s = run_check(
+        &d,
+        json!({ "accelMmS2": [0, 0, -a], "bcs": [ { "kind": "fixed", "select": { "faces": ["x0"] } } ] }),
+        1.0,
+        rho_g_cm3,
+    );
+    let i = B * H.powi(3) / 12.0;
+    let q = rho_g_cm3 * 1e-9 * a * B * H; // N/mm
+    let exact = q * L.powi(4) / (8.0 * E * i) + q * L * L / (2.0 * kappa_rect() * g_mod() * B * H);
+    assert_close("self weight, max |u|", s["maxDisplacement"].as_f64().unwrap(), exact);
+}
+
+#[test]
+fn point_mass_at_tip_matches_tip_force() {
+    let d = beam_dir("mass");
+    // Negligible beam density, so only the point mass loads the beam: F = m·a.
+    let (kg, a) = (0.5, 9810.0 * 2.0);
+    let s = run_check(
+        &d,
+        json!({ "accelMmS2": [0, 0, -a], "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "mass", "select": { "faces": ["x1"] }, "massKg": kg, "cgMm": [L, B / 2.0, H / 2.0] } ] }),
+        1.0,
+        1e-6,
+    );
+    let f = -kg * 1e-3 * a; // N
+    let i = B * H.powi(3) / 12.0;
+    assert_close("point mass, mean tip w", mean_disp(&s, 1)[2], tip_force(f, L, i, B * H, kappa_rect()));
+}
+
+#[test]
+fn cylindrical_clamp_matches_cantilever_of_free_length() {
+    let d = workdir("cylindrical");
+    let (r, clamp) = (5.0, 10.0);
+    let (t, n) = rod(r, 96, clamp);
+    write_model(&d, &t, &n);
+    let f = -10.0;
+    let s = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "cylindrical", "select": { "faces": ["mantle_clamp"] }, "radial": true, "tangential": true, "axial": true },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, f] } ] }),
+        0.5,
+        1.2,
+    );
+    let i = PI * r.powi(4) / 4.0;
+    let a = PI * r * r;
+    let kappa_circ = 6.0 * (1.0 + NU) / (7.0 + 6.0 * NU);
+    assert_close("cylindrical clamp, mean tip w", mean_disp(&s, 1)[2], tip_force(f, L - clamp, i, a, kappa_circ));
+}
+
+#[test]
+fn unknown_face_name_is_rejected() {
+    let d = beam_dir("unknown");
+    std::fs::write(
+        d.join("job.in.json"),
+        json!({ "model": "part.stl", "faceMap": "faces.json", "mode": "check", "voxelSizeMm": 1.0,
+                "material": { "e0": E, "nu": NU },
+                "bcs": [ { "kind": "fixed", "select": { "faces": ["nope"] } } ] })
+        .to_string(),
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_filasim-native")).arg("run").arg(d.join("job.in.json")).arg("--out").arg(d.join("out")).output().unwrap();
+    assert!(!st.status.success());
+    assert!(String::from_utf8_lossy(&st.stderr).contains("unknown face \"nope\""));
+}
