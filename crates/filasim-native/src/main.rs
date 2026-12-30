@@ -36,6 +36,11 @@
 //! - BC kinds besides the basic ones: `cylindrical` (`radial`/`tangential`/`axial`
 //!   booleans, default true/false/true) and `mass` (`massKg`, `cgMm` [x,y,z],
 //!   `rigid`, loads only under `accelMmS2`).
+//! - `"loadCases": [{ "name": "LF1", "weight": 1, "bcs": [...], "accelMmS2": [0,0,0] }]` —
+//!   loads that act at DIFFERENT times. The top-level `bcs` (usually the supports)
+//!   and `accelMmS2` apply to every case. The optimizer weighs the cases against
+//!   each other instead of adding their loads up; check mode solves each case on
+//!   its own and reports them under `cases`.
 
 use filasim_wasm::{take_last_error, Model, OptSink};
 use serde_json::{json, Value};
@@ -296,31 +301,45 @@ fn write_stl(path: &Path, pos: &[f32], idx: &[u32]) {
     std::fs::write(path, out).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
 }
 
-fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
-    let job: Value = serde_json::from_str(&std::fs::read_to_string(job_path).unwrap_or_else(|e| fail(format!("{}: {e}", job_path.display()))))
-        .unwrap_or_else(|e| fail(format!("job file: {e}")));
-    std::fs::create_dir_all(out_dir).unwrap_or_else(|e| fail(format!("{}: {e}", out_dir.display())));
-    let base = job_path.parent().unwrap_or(Path::new("."));
-    let model_path = base.join(job["model"].as_str().unwrap_or_else(|| fail("job needs `model`")));
-    let face_map = job["faceMap"].as_str().map(|f| base.join(f));
-    let t0 = Instant::now();
-    let (mut model, face_names) = load_model(&model_path, face_map.as_deref());
-    let m = &job["material"];
-    let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
-    model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
-    if let Some(h) = job["voxelSizeMm"].as_f64() {
-        model.set_voxel_size(h);
-    } else if let Some(c) = job["targetCells"].as_u64() {
-        model.set_resolution(c as u32);
-    }
-    if let Some(a) = job.get("accelMmS2") {
-        let a = v3(a, "accelMmS2");
-        model.set_accel(a[0], a[1], a[2]);
-    }
+/// Loads and supports that act together.
+struct Case {
+    name: String,
+    weight: f64,
+    accel: [f64; 3],
+    bcs: Vec<Value>,
+}
+
+/// The job's load cases; a job without `loadCases` is one case.
+fn load_cases(job: &Value) -> Vec<Case> {
+    let common = job["bcs"].as_array().unwrap_or_else(|| fail("job needs `bcs`"));
+    let accel = |v: &Value| v.get("accelMmS2").map(|a| v3(a, "accelMmS2"));
+    let base = accel(job).unwrap_or([0.0; 3]);
+    let Some(list) = job.get("loadCases") else {
+        return vec![Case { name: String::new(), weight: 1.0, accel: base, bcs: common.clone() }];
+    };
+    let list = list.as_array().filter(|l| !l.is_empty()).unwrap_or_else(|| fail("loadCases: a non-empty list expected"));
+    list.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let own = c["bcs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let weight = c.get("weight").map_or(1.0, |w| w.as_f64().filter(|w| *w > 0.0).unwrap_or_else(|| fail(format!("loadCases[{i}]: weight must be > 0"))));
+            Case {
+                name: c["name"].as_str().map_or_else(|| format!("case{}", i + 1), String::from),
+                weight,
+                accel: accel(c).unwrap_or(base),
+                bcs: common.iter().chain(own).cloned().collect(),
+            }
+        })
+        .collect()
+}
+
+/// Make `case` the model's live setup.
+fn apply_case(model: &mut Model, case: &Case, face_names: &[String]) {
+    model.set_accel(case.accel[0], case.accel[1], case.accel[2]);
     model.clear_bcs();
-    for (i, bc) in job["bcs"].as_array().unwrap_or_else(|| fail("job needs `bcs`")).iter().enumerate() {
+    for (i, bc) in case.bcs.iter().enumerate() {
         let kind = bc["kind"].as_str().unwrap_or("");
-        let tris = select_tris(&model, &bc["select"], &face_names);
+        let tris = select_tris(model, &bc["select"], face_names);
         if tris.is_empty() && kind != "accel" {
             fail(format!("bcs[{i}] ({kind}): the selection matches no triangle"));
         }
@@ -359,11 +378,42 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
             }
             other => fail(format!("bcs[{i}]: unsupported kind \"{other}\"")),
         }
-        eprintln!("bc {i}: {kind} on {} triangles", tris.len());
+        eprintln!("{} bc {i}: {kind} on {} triangles", case.name, tris.len());
+    }
+}
+
+fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
+    let job: Value = serde_json::from_str(&std::fs::read_to_string(job_path).unwrap_or_else(|e| fail(format!("{}: {e}", job_path.display()))))
+        .unwrap_or_else(|e| fail(format!("job file: {e}")));
+    std::fs::create_dir_all(out_dir).unwrap_or_else(|e| fail(format!("{}: {e}", out_dir.display())));
+    let base = job_path.parent().unwrap_or(Path::new("."));
+    let model_path = base.join(job["model"].as_str().unwrap_or_else(|| fail("job needs `model`")));
+    let face_map = job["faceMap"].as_str().map(|f| base.join(f));
+    let t0 = Instant::now();
+    let (mut model, face_names) = load_model(&model_path, face_map.as_deref());
+    let m = &job["material"];
+    let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
+    model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
+    if let Some(h) = job["voxelSizeMm"].as_f64() {
+        model.set_voxel_size(h);
+    } else if let Some(c) = job["targetCells"].as_u64() {
+        model.set_resolution(c as u32);
+    }
+    let cases = load_cases(&job);
+    model.clear_load_cases();
+    for c in &cases {
+        apply_case(&mut model, c, &face_names);
+        if cases.len() > 1 {
+            model.add_load_case(c.weight);
+        }
+    }
+    if cases.len() > 1 {
+        // The optimizer verifies the design against the live setup: the first case.
+        apply_case(&mut model, &cases[0], &face_names);
     }
     std::fs::write(out_dir.join("job.json"), serde_json::to_string_pretty(&job).unwrap()).unwrap();
     if job["mode"].as_str() == Some("check") {
-        check_run(&mut model, &model_path, &job, out_dir, t0);
+        check_run(&mut model, &model_path, &job, &cases, &face_names, out_dir, t0);
         return;
     }
     let opts = job.get("optimize").cloned().unwrap_or(json!({}));
@@ -431,27 +481,55 @@ fn driver_info() -> Value {
 
 /// `"mode": "check"`: solve the part as given (no optimization) and report what
 /// a reviewer needs to compare it with the optimizer's own numbers.
-fn check_run(model: &mut Model, model_path: &Path, job: &Value, out_dir: &Path, t0: Instant) {
+fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], face_names: &[String], out_dir: &Path, t0: Instant) {
     let vox: Value = serde_json::from_str(&ok(model.voxel_info(), "voxelize")).unwrap_or(Value::Null);
     eprintln!("grid: {vox}");
+    // Mesh volume and mass of the part as delivered (not of the voxel grid).
+    let (closed, vol) = mesh_stats_soup(&model.original_positions());
+    let density = job["material"]["density"].as_f64().unwrap_or(1.2);
+    let mut results: Vec<Value> = Vec::new();
+    for c in cases {
+        apply_case(model, c, face_names);
+        results.push(check_case(model, c, out_dir));
+    }
+    // Headline numbers: the case that bends the part most.
+    let disp = |v: &Value| v["maxDisplacement"].as_f64().unwrap_or(f64::INFINITY);
+    let mut sm = results.iter().max_by(|a, b| disp(a).total_cmp(&disp(b))).cloned().unwrap_or(Value::Null);
+    let more = json!({
+        "mode": "check",
+        "ok": true,
+        "model": model_path.file_name().map(|s| s.to_string_lossy().into_owned()),
+        "grid": vox,
+        "meshClosed": closed,
+        "volumeMm3": vol,
+        "massGrams": vol * density * 1e-3,
+        "threads": filasim_core::par::num_threads(),
+        "driver": driver_info(),
+    });
+    for (k, v) in more.as_object().unwrap() {
+        sm[k.as_str()] = v.clone();
+    }
+    if job.get("loadCases").is_some() {
+        sm["cases"] = json!(results);
+    }
+    std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
+    println!("{}", serde_json::to_string_pretty(&sm).unwrap());
+    eprintln!("check done in {:.1}s → {}", t0.elapsed().as_secs_f64(), out_dir.display());
+}
+
+/// Solve the live setup and report it.
+fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
     let report: Value = serde_json::from_str(&ok(model.check(), "check")).unwrap_or(Value::Null);
     if report["ok"].as_bool() != Some(true) {
-        std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&json!({"mode": "check", "ok": false, "check": report})).unwrap()).unwrap();
-        fail(format!("model is under-constrained or has floating islands: {report}"));
+        std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&json!({"mode": "check", "ok": false, "case": case.name, "check": report})).unwrap()).unwrap();
+        fail(format!("{} model is under-constrained or has floating islands: {report}", case.name));
     }
     let t_solve = Instant::now();
     let sol: Value = serde_json::from_str(&ok(model.solve(), "solve")).unwrap_or(Value::Null);
     let secs = t_solve.elapsed().as_secs_f64();
     let stiff: Value = serde_json::from_str(&ok(model.load_stiffness(), "load stiffness")).unwrap_or(Value::Null);
     let reactions: Value = serde_json::from_str(&ok(model.reaction_forces(), "reactions")).unwrap_or(Value::Null);
-    // Mesh volume and mass of the part as delivered (not of the voxel grid).
-    let (closed, vol) = mesh_stats_soup(&model.original_positions());
-    let density = job["material"]["density"].as_f64().unwrap_or(1.2);
-    let sm = json!({
-        "mode": "check",
-        "ok": true,
-        "model": model_path.file_name().map(|s| s.to_string_lossy().into_owned()),
-        "grid": vox,
+    let mut v = json!({
         "iterations": sol["iterations"],
         "converged": sol["converged"],
         "relResidual": sol["relResidual"],
@@ -459,16 +537,12 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, out_dir: &Path, 
         "complianceNmm": stiff["complianceNmm"],
         "loads": stiff["loads"],
         "reactions": reactions,
-        "meshClosed": closed,
-        "volumeMm3": vol,
-        "massGrams": vol * density * 1e-3,
         "solveSeconds": secs,
-        "threads": filasim_core::par::num_threads(),
-        "driver": driver_info(),
     });
-    std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
-    println!("{}", serde_json::to_string_pretty(&sm).unwrap());
-    eprintln!("check done in {:.1}s (solve {:.1}s) → {}", t0.elapsed().as_secs_f64(), secs, out_dir.display());
+    if !case.name.is_empty() {
+        v["case"] = json!(case.name);
+    }
+    v
 }
 
 /// (closed?, volume mm³) of a triangle soup (9 floats per triangle): welds

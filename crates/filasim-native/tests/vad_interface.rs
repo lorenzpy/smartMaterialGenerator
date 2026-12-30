@@ -293,3 +293,60 @@ fn unknown_face_name_is_rejected() {
     assert!(!st.status.success());
     assert!(String::from_utf8_lossy(&st.stderr).contains("unknown face \"nope\""));
 }
+
+/// Loads that act at different times must not cancel each other out.
+#[test]
+fn load_cases_are_solved_one_by_one() {
+    let d = beam_dir("cases");
+    let force = |f: f64| json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, f] }]);
+    let s = run_check(
+        &d,
+        json!({ "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }],
+                "loadCases": [{ "name": "down", "bcs": force(-10.0) }, { "name": "up", "bcs": force(20.0) }] }),
+        1.0,
+        1.2,
+    );
+    let i = B * H.powi(3) / 12.0;
+    for (k, name, f) in [(0, "down", -10.0), (1, "up", 20.0)] {
+        let c = &s["cases"][k];
+        assert_eq!(c["case"], name);
+        assert_close(name, mean_disp(c, 1)[2], tip_force(f, L, i, B * H, kappa_rect()));
+    }
+    // The headline is the case that bends the part most.
+    assert_eq!(s["case"], "up");
+}
+
+#[test]
+fn optimizer_weighs_load_cases_instead_of_adding_them() {
+    let d = beam_dir("cases_opt");
+    let force = |f: [f64; 3]| json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": f }]);
+    let run = |cases: Value| {
+        let s = run_check(
+            &d,
+            json!({ "mode": "optimize", "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }], "loadCases": cases,
+                    "optimize": { "solid": true, "budgetPct": 40, "retainBc": true, "baselines": false, "fastCheck": true },
+                    "export": { "refine": 1, "smoothPasses": 0, "formats": ["stl"] } }),
+            1.25,
+            1.2,
+        );
+        // Spread of the material across the width and height, from the exported shape.
+        let stl = std::fs::read(d.join("out/shape_fine.stl")).unwrap();
+        let mut spread = [0f64; 2];
+        for t in stl[84..].chunks_exact(50) {
+            for v in 0..3 {
+                for (k, s) in spread.iter_mut().enumerate() {
+                    let o = 12 + 12 * v + 4 * (k + 1);
+                    *s += (f32::from_le_bytes(t[o..o + 4].try_into().unwrap()) as f64 - 5.0).abs();
+                }
+            }
+        }
+        (s["massFrac"].as_f64().unwrap(), spread[1] / spread[0])
+    };
+    // Opposite loads: their sum is zero, a design exists only if they are kept apart.
+    let (mass, z_only) = run(json!([{ "bcs": force([0., 0., -10.]) }, { "bcs": force([0., 0., 10.]) }]));
+    assert!(mass > 0.2 && mass < 0.6, "mass fraction {mass}");
+    // A case across the width moves material from the height into the width.
+    let (_, both) = run(json!([{ "bcs": force([0., 0., -10.]) }, { "bcs": force([0., 10., 0.]) }]));
+    eprintln!("height/width spread: z only {z_only:.3}, z and y {both:.3}");
+    assert!(both < z_only, "{both} vs {z_only}");
+}
