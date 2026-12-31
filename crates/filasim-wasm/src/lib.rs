@@ -597,6 +597,8 @@ fn map_displacements(mesh: &TriMesh, sol: &Solution) -> Vec<f32> {
 const ROUND_TOL: [f64; 2] = [2e-2, 1e-3];
 /// More changing nodes than this share are many.
 const MANY: f64 = 0.02;
+/// Fewer than this share do not matter: a node changes sides at the end only because it carries next to nothing.
+const FEW: f64 = 0.002;
 
 #[wasm_bindgen]
 pub struct Model {
@@ -2023,12 +2025,13 @@ impl Model {
             if o.share() == 0.0 || sol.u.iter().any(|x| x.abs() > size) {
                 return Err(lifted());
             }
-            if (changed == 0 && settled) || round >= MAX_ROUNDS {
-                settled = changed == 0 && settled;
+            let still = changed as f64 <= FEW * o.len() as f64;
+            if (still && settled) || round >= MAX_ROUNDS {
+                settled = still && settled;
                 break sol;
             }
             // A set found with little precision counts only after a more precise round
-            settled = changed == 0 && !many_change;
+            settled = still && !many_change;
             many_change = changed as f64 > MANY * o.len() as f64;
         };
         let mut sol = sol.into_solution(grid);
