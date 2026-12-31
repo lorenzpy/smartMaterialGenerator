@@ -149,6 +149,10 @@ pub struct PipelineCfg<'a> {
     /// goal, its binding-region view and the §20 settings sweep all score the
     /// same cells. Empty ⇒ no exclusion (the pre-§20 criterion).
     pub bc_excl: &'a [bool],
+    /// Surface of the finished part in elements of about one cell: the strength
+    /// criterion is then read there too (`surfshell::lower_to_surface`). `None` for
+    /// a blank the optimizer still carves.
+    pub surface: Option<&'a [[f32; 9]]>,
     /// Warm start: density per padded grid cell (`grid.cell_count()` long), e.g.
     /// resampled from a coarse run (coarse-to-fine). None = uniform start.
     pub warm_field: Option<&'a [f64]>,
@@ -386,6 +390,7 @@ fn strength_eval(
     solid_mode: bool,
     spec: &StrengthSpec,
     bc_excl: &[bool],
+    surface: Option<&[[f32; 9]]>,
     u_primary: &[f64],
 ) -> Result<(f64, Vec<f64>, Vec<f32>, Vec<bool>), OptimizeError> {
     let eps = build_eps(grid, skin, design_cells, skin_frac, x, eval_exp, eval_coeff);
@@ -399,7 +404,10 @@ fn strength_eval(
     let fold_step = |u64: &[f64], folded: &mut Vec<f32>| -> f64 {
         let u: Vec<f32> = u64.iter().map(|&v| v as f32).collect();
         let cells = strength::sf_cells(grid, &u, settings.e0, settings.nu, &eps, &mask, spec);
-        let sm = strength::smooth_masked(grid, &cells, &mask);
+        let mut sm = strength::smooth_masked(grid, &cells, &mask);
+        if let Some(t) = surface {
+            crate::surfshell::lower_to_surface(grid, &u, settings.e0, settings.nu, t, &mask, spec, &mut sm);
+        }
         let crit = strength::sf_min(grid, &sm, &mask);
         if folded.is_empty() {
             *folded = sm;
@@ -512,7 +520,7 @@ pub fn run_optimization(
         status(PipelinePhase::SfEval);
         let (crit, steps, folded, mask) = strength_eval(
             grid, levels, settings, loads, &split.skin, &split.design, &split.skin_frac, &x_cap,
-            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, &u_cap,
+            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, cfg.surface, &u_cap,
         )?;
         sf_cap_crit = crit;
         sf_feasible = crit >= sg.target;
@@ -688,7 +696,7 @@ pub fn run_optimization(
             let (crit, steps, folded, mask) = strength_eval(
                 grid, levels, settings, loads, &result.skin_cells, &result.design_cells,
                 &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl,
-                &u_b,
+                cfg.surface, &u_b,
             )?;
             sf_trace.push((budget_k, crit));
             let feasible_now = crit >= sg.target;
@@ -1175,6 +1183,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 4,
             bc_excl: &[],
+            surface: None,
             warm_field: None,
             checks: CheckCfg::default(),
         };
@@ -1250,6 +1259,7 @@ mod tests {
                 levels_pct: None,
                 smooth_iters: 0,
                 bc_excl: &[],
+                surface: None,
                 warm_field: None,
                 checks: CheckCfg::default(),
             };
@@ -1312,6 +1322,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            surface: None,
             warm_field: None,
             checks: CheckCfg::default(),
         };
@@ -1363,6 +1374,7 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            surface: None,
             warm_field: None,
             checks: CheckCfg::default(),
         };

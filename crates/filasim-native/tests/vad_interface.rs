@@ -371,6 +371,46 @@ fn safety_factor_matches_strength_over_stress() {
 }
 
 #[test]
+fn safety_factor_in_bending_is_read_at_the_outer_fibre() {
+    // Force and moment at the tip; by hand M/W at the place the driver names. Two, five and ten cells over the
+    // thickness: read in the middle of the cells the factor came out up to 2.3 times too high.
+    let d = beam_dir("bending");
+    let (force, moment) = (10.0, 1000.0);
+    for (kind, load) in [("force", json!([0, 0, -force])), ("moment", json!([0, moment, 0]))] {
+        for voxel in [5.0, 2.0, 1.0] {
+            let mut tip = json!({ "kind": kind, "select": { "faces": ["x1"] } });
+            tip[if kind == "force" { "force" } else { "momentNmm" }] = load.clone();
+            let s = run_check(&d, json!({ "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }, tip] }), voxel, 1.2);
+            let safety = &s["safety"];
+            let x = safety["worst"]["x"].as_f64().unwrap();
+            let m = if kind == "force" { force * (L - x) } else { moment };
+            let ratio = safety["sf"].as_f64().unwrap() * m / (B * H * H / 6.0) / 40.0;
+            assert!((0.85..=1.05).contains(&ratio), "{kind}, cell {voxel}: {ratio:.3} of the hand calculation at x = {x}");
+            assert!(safety["surfaceUnread"].as_f64().unwrap() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn lightest_infill_aims_at_the_factor_it_reports() {
+    let d = beam_dir("lightest");
+    let force = json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -30] }]);
+    let s = run_check(
+        &d,
+        json!({ "mode": "optimize", "compositeSkin": true, "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }],
+                "loadCases": [{ "name": "LF1", "bcs": force }],
+                "optimize": { "goal": "strength", "sfTarget": 1.8, "budgetPct": 20, "floorPct": 10, "capPct": 70, "exponent": 1.34, "coeff": 0.69,
+                              "perimeters": 2, "lineWidth": 0.45, "topBottomLayers": 5, "layerHeight": 0.2, "baselines": false } }),
+        1.0,
+        1.2,
+    );
+    let sf = s["cases"][0]["safety"]["sf"].as_f64().unwrap();
+    // The walls alone carry a factor of 1.3 by hand, so infill has to help
+    eprintln!("factor {sf}, infill {}", s["meanInfill"]);
+    assert!((1.75..=2.6).contains(&sf), "factor {sf}");
+}
+
+#[test]
 fn infill_design_is_recalculated_under_every_state() {
     let d = beam_dir("verify");
     let force = |f: f64| json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, f] }]);

@@ -89,6 +89,8 @@ pub struct SweepCfg<'a> {
     pub spec: StrengthSpec,
     /// BC singularity exclusion per cell (§20 dec. 5); empty ⇒ none.
     pub bc_excl: &'a [bool],
+    /// Surface of the part, see `PipelineCfg::surface`.
+    pub surface: Option<&'a [[f32; 9]]>,
     /// Material bulk density, tonne/mm³ (mass comes out in grams).
     pub material_density: f64,
 }
@@ -381,7 +383,11 @@ impl<'a> Sweep<'a> {
             &self.mask,
             &self.cfg.spec,
         );
-        let sm = strength::smooth_masked(self.grid, &cells, &self.mask);
+        let mut sm = strength::smooth_masked(self.grid, &cells, &self.mask);
+        if let Some(t) = self.cfg.surface {
+            let (e0, nu) = (self.settings.e0, self.settings.nu);
+            crate::surfshell::lower_to_surface(self.grid, &u, e0, nu, t, &self.mask, &self.cfg.spec, &mut sm);
+        }
         strength::sf_min(self.grid, &sm, &self.mask)
     }
 }
@@ -602,6 +608,7 @@ mod tests {
                 shear_z: 21.0,
             },
             bc_excl: &excl,
+            surface: None,
             material_density: 1.24e-9,
         };
         let loads = LoadSet::default();
@@ -680,6 +687,7 @@ mod tests {
                 shear_z: 21.0,
             },
             bc_excl: &excl,
+            surface: None,
             material_density: 1.24e-9,
         };
         let loads = LoadSet::default();
@@ -740,6 +748,7 @@ mod tests {
                 target: 2.0,
                 spec,
                 bc_excl,
+                surface: None,
                 material_density: 1.24e-9,
             }
         }

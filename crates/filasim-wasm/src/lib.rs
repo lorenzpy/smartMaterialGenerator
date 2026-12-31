@@ -930,6 +930,9 @@ fn normalize_surface_kind(kind: &str) -> &'static str {
     }
 }
 
+/// Share of the scored surface that may stay unread before the grid counts as too coarse.
+const UNREAD_LIMIT: f64 = 0.05;
+
 /// See [`Model::sweep`]. Pixel layout (n per axis, roll fastest) is reported
 /// by `orientation_sweep_begin`'s meta JSON; here only the flat dir list.
 struct SweepCtx {
@@ -3213,16 +3216,24 @@ impl Model {
         // reported number would disagree for a display reason, which is exactly
         // the confusion these kinds exist to remove. The plain `sf`/`sfm`/`sfz`
         // fields stay raw and unmasked: they keep showing the clamp hotspot.
-        let criterion = |cells: Vec<f32>, this: &Self| -> Vec<f32> {
+        let criterion = |cells: Vec<f32>, measure: filasim_core::strength::SfMeasure, this: &Self| -> Vec<f32> {
             let excl = this.bc_exclusion_live();
             let excl = if excl.len() == cells.len() { excl } else { Vec::new() };
             let mask = filasim_core::strength::criterion_mask(grid, &[], &[], false, &excl);
-            filasim_core::strength::smooth_masked(grid, &cells, &mask)
+            let mut sm = filasim_core::strength::smooth_masked(grid, &cells, &mask);
+            let spec = filasim_core::strength::StrengthSpec {
+                measure,
+                strength: this.strength,
+                strength_z: this.strength_z,
+                shear_z: this.shear_strength_z_eff(),
+            };
+            this.lower_to_surface(grid, &sol.u, &mask, &spec, &mut sm);
+            sm
         };
         // F3 / surface recovery: the `…x` CRITERION fields are excluded on
         // purpose — they must stay exactly the field the reported number is
         // computed from (§20 dec. 7), and that number comes from the core
-        // `sf_cells` path, which does its own masked smoothing.
+        // `sf_cells` path, which does its own masked smoothing and surface reading.
         // The patch is restricted to cells of the same MATERIAL as the boundary
         // cell (`mat` = the per-cell stiffness share). On an as-printed part the
         // skin→infill step is a real discontinuity — extrapolating a degree-1
@@ -3252,9 +3263,9 @@ impl Model {
             "sfm" => sf_material(),
             "sfz" => sf_layer()?,
             "sf" => sf_worst()?,
-            "sfmx" => criterion(sf_material(), self),
-            "sfzx" => criterion(sf_layer()?, self),
-            "sfx" => criterion(sf_worst()?, self),
+            "sfmx" => criterion(sf_material(), filasim_core::strength::SfMeasure::Material, self),
+            "sfzx" => criterion(sf_layer()?, filasim_core::strength::SfMeasure::Layer, self),
+            "sfx" => criterion(sf_worst()?, filasim_core::strength::SfMeasure::Both, self),
             _ => {
                 let k = FieldKind::parse(kind).ok_or_else(|| err("unknown result field"))?;
                 cell_field_cut(
@@ -5160,12 +5171,27 @@ impl Model {
         self.bc_exclusion(grid, &[&self.bcs]).unwrap_or_default()
     }
 
+    /// Reads the criterion at the part's surface too, where bending is largest
+    /// (`surfshell::lower_to_surface`). Returns the share of it that is unreadable.
+    fn lower_to_surface(
+        &self,
+        grid: &VoxelGrid,
+        u: &[f32],
+        mask: &[bool],
+        spec: &filasim_core::strength::StrengthSpec,
+        sf: &mut [f32],
+    ) -> f64 {
+        use filasim_core::surfshell as sh;
+        let (tris, _) = sh::condition_sliced(&self.mesh_orig.tris, grid.h);
+        sh::lower_to_surface(grid, u, self.settings.e0, self.settings.nu, &tris, mask, spec, sf)
+    }
+
     /// The §17/§20 criterion of ONE displacement field on the analysis grid:
-    /// `sf_cells → smooth_masked → sf_min` over the BC-excluded mask — i.e.
+    /// `sf_cells → smooth_masked → surface → sf_min` over the BC-excluded mask — i.e.
     /// the MINIMUM of exactly the field `result_field("sfx")` plots.
-    /// Returns (SF_crit, smoothed field, mask, exclusion-dropped).
+    /// Returns (SF_crit, smoothed field, mask, exclusion-dropped, unread surface share).
     ///
-    /// The last flag is `true` when the support exclusion covered every cell
+    /// The flag is `true` when the support exclusion covered every cell
     /// and had to be dropped to keep the criterion meaningful — see
     /// `strength::criterion_mask_checked`. It travels with the number because
     /// the fallback is a WEAKER criterion than the caller asked for, and
@@ -5178,7 +5204,7 @@ impl Model {
         eps: &[f32],
         measure: filasim_core::strength::SfMeasure,
         bc_excl: &[bool],
-    ) -> (f64, Vec<f32>, Vec<bool>, bool) {
+    ) -> (f64, Vec<f32>, Vec<bool>, bool, f64) {
         use filasim_core::strength as sg;
         let spec = sg::StrengthSpec {
             measure,
@@ -5188,9 +5214,10 @@ impl Model {
         };
         let (mask, dropped) = sg::criterion_mask_checked(grid, &[], &[], false, bc_excl);
         let cells = sg::sf_cells(grid, u, self.settings.e0, self.settings.nu, eps, &mask, &spec);
-        let sm = sg::smooth_masked(grid, &cells, &mask);
+        let mut sm = sg::smooth_masked(grid, &cells, &mask);
+        let unread = self.lower_to_surface(grid, u, &mask, &spec, &mut sm);
         let crit = sg::sf_min(grid, &sm, &mask);
-        (crit, sm, mask, dropped)
+        (crit, sm, mask, dropped, unread)
     }
 
     /// World position + value of the WORST scored cell of a smoothed criterion
@@ -5249,7 +5276,7 @@ impl Model {
         let excl = self.bc_exclusion_live();
         let m = filasim_core::strength::SfMeasure::parse(measure)
             .unwrap_or(filasim_core::strength::SfMeasure::Both);
-        let (crit, sm, mask, excl_dropped) = self.criterion_of(grid, &sol.u, eps, m, &excl);
+        let (crit, sm, mask, excl_dropped, unread) = self.criterion_of(grid, &sol.u, eps, m, &excl);
         let worst = Self::worst_scored_cell(grid, &sm, &mask);
         // How peaked the field is at the binding cell (§17 dec. 4, 2026-07-25):
         // ~1 = a broad weak region, SF_crit is a converged property of the
@@ -5271,7 +5298,11 @@ impl Model {
             filasim_core::strength::sf_min(grid, &rec, &mask)
         };
         let sf_band = if sf_stable > 0.0 { ((sf_stable - crit) / sf_stable).max(0.0) } else { 0.0 };
-        let quality = if sf_band < filasim_core::stress::BAND_RESOLVED {
+        // Where the surface cannot be read the part is thinner than about 1.5
+        // cells, and the cell value alone is far too favourable in bending
+        let quality = if unread > UNREAD_LIMIT {
+            filasim_core::stress::MeshQuality::Unresolved
+        } else if sf_band < filasim_core::stress::BAND_RESOLVED {
             filasim_core::stress::MeshQuality::Resolved
         } else if sf_band < filasim_core::stress::BAND_MARGINAL {
             filasim_core::stress::MeshQuality::Marginal
@@ -5289,6 +5320,7 @@ impl Model {
             "sfStable": sf_stable,
             "sfBand": sf_band,
             "meshQuality": quality.as_str(),
+            "surfaceUnread": unread,
             "excludedCells": excl.iter().filter(|&&e| e).count(),
             "scoredCells": mask.iter().filter(|&&m| m).count(),
             // The support exclusion covered the whole part and was dropped:
@@ -5574,6 +5606,7 @@ impl Model {
             }
             _ => st::density_grid(),
         };
+        let surface = filasim_core::surfshell::condition_sliced(&self.mesh_orig.tris, grid.h).0;
         let cfg = st::SweepCfg {
             walls: &walls,
             densities: &densities,
@@ -5595,6 +5628,7 @@ impl Model {
                 shear_z: self.shear_strength_z_eff(),
             },
             bc_excl: &bc_excl,
+            surface: Some(&surface),
             material_density: self.density,
         };
         let full_map = opts.mode.as_deref() == Some("full");
@@ -5640,7 +5674,7 @@ impl Model {
             })
             .to_string();
             let u32f: Vec<f32> = u.iter().map(|&v| v as f32).collect();
-            let (_, sm, _, _) = self.criterion_of(grid, &u32f, eps, measure, &bc_excl);
+            let (_, sm, _, _, _) = self.criterion_of(grid, &u32f, eps, measure, &bc_excl);
             let field = if smooth {
                 let nodal = recover_nodal(grid, &sm);
                 sample_nodal_values(mesh_tris, grid, &nodal, &sm)
@@ -5728,7 +5762,7 @@ impl Model {
         if let Some(w) = winner.as_ref() {
             let (_c, u, eps) = sweep.evaluate_keep(w.wall_index, w.density_index).map_err(err)?;
             let u32f: Vec<f32> = u.iter().map(|&v| v as f32).collect();
-            let (_, sm, mask, _) = self.criterion_of(grid, &u32f, &eps, measure, &bc_excl);
+            let (_, sm, mask, _, _) = self.criterion_of(grid, &u32f, &eps, measure, &bc_excl);
             if let Some((p, v)) = Self::worst_scored_cell(grid, &sm, &mask) {
                 worst_json = serde_json::json!({"x": p[0], "y": p[1], "z": p[2], "sf": v});
                 raw_min = v;
@@ -7586,6 +7620,11 @@ impl Model {
             }
         });
         let warm = self.warm_field.take().filter(|w| w.len() == grid.cell_count());
+        let surface = if strength_goal.is_some() && !solid {
+            filasim_core::surfshell::condition_sliced(&self.mesh_orig.tris, grid.h).0
+        } else {
+            Vec::new()
+        };
         let cfg = filasim_core::pipeline::PipelineCfg {
             warm_field: warm.as_deref(),
             eval: filasim_core::pipeline::EvalLaw { exp: eval_exp, coeff: eval_coeff },
@@ -7597,6 +7636,8 @@ impl Model {
             levels_pct: levels_clean.as_deref(),
             smooth_iters,
             bc_excl: &bc_excl,
+            // The blank's surface is not the surface of a carved shape
+            surface: (!solid).then_some(surface.as_slice()),
             checks: filasim_core::pipeline::CheckCfg {
                 verify: opts.verify_design,
                 baselines: opts.baselines,

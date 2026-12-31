@@ -64,7 +64,17 @@ pub struct ShellOpts {
     /// RIM cannot be read where it stands. See [`RIM_SHIFT`]. Zero disables it
     /// and those elements stay blank.
     pub rim_shift: f64,
+    /// Correct the bending share for the thickness the grid resolves, see
+    /// [`COARSE_BENDING`]. 0 disables it (the display reads the plain field).
+    pub coarse_bending: f64,
 }
+
+/// Trilinear cells are too stiff in bending: a wall of `n` cells curves less than
+/// it should by the factor `1 + COARSE_BENDING / n²`, so its bending strain reads
+/// low even at the exact surface. Fitted to cantilevers with n = 2, 4 and 5
+/// against beam theory (deflection 15.5 / 5.9 / 4.2 % too small, less the ~2 %
+/// that stay on a fine grid: 0.62 / 0.65 / 0.58).
+pub const COARSE_BENDING: f64 = 0.62;
 
 /// Where the tangential strain is actually sampled, in cells below the surface,
 /// and the single most important number in this module.
@@ -134,7 +144,7 @@ pub const RIM_SHIFT: f64 = 1.0;
 impl ShellOpts {
     /// The shipping configuration: solid material, default sampling depths.
     pub fn new(e0: f64, nu: f64, strength: Option<StrengthSpec>) -> Self {
-        Self { e0, nu, strength, depth: DEPTH, rim_shift: RIM_SHIFT }
+        Self { e0, nu, strength, depth: DEPTH, rim_shift: RIM_SHIFT, coarse_bending: 0.0 }
     }
 }
 
@@ -398,7 +408,16 @@ pub fn shell_stress(
             q.shift_max = q.shift_max.max(used);
         }
         // Linear extrapolation to depth 0 (see `DEPTH`).
-        let (wa, wb) = (db / (db - da), da / (db - da));
+        // The slope over one cell times n/2 is the bending share of a wall n cells
+        // thick; tension has no slope and stays untouched.
+        let slope = if opts.coarse_bending > 0.0 {
+            let c = [(p[0][0] + p[1][0] + p[2][0]) / 3.0, (p[0][1] + p[1][1] + p[2][1]) / 3.0, (p[0][2] + p[1][2] + p[2][2]) / 3.0];
+            let layers = cells_below(grid, c, n).max(1.0);
+            opts.coarse_bending / (2.0 * layers * (db - da))
+        } else {
+            0.0
+        };
+        let (wa, wb) = (db / (db - da) + slope, da / (db - da) + slope);
         let e_xi = wa * ea[0] - wb * eb[0];
         let e_eta = wa * ea[1] - wb * eb[1];
         let g_xi_eta = wa * ea[2] - wb * eb[2];
@@ -1017,6 +1036,96 @@ pub fn mesh_quality_in(tris: &[[f32; 9]], keep: &[bool], h: f64) -> MeshQuality 
     q.sag_h_max = sag.iter().cloned().fold(0.0, f64::max);
     q.sag_h_p95 = pct(&mut sag, 0.95);
     q
+}
+
+/// Thickness of the material under a surface point, in cells: material passed on
+/// the way in along `-n` until the first void, partly filled cells by their share.
+fn cells_below(g: &VoxelGrid, p: [f64; 3], n: [f64; 3]) -> f64 {
+    const STEP: f64 = 0.25;
+    let (mut sum, mut k) = (0.0, 0);
+    loop {
+        let d = (k as f64 + 0.5) * STEP * g.h;
+        match cell_at(g, [p[0] - d * n[0], p[1] - d * n[1], p[2] - d * n[2]]).map(|c| g.scale[c] as f64) {
+            Some(f) if f > 0.0 => sum += f * STEP,
+            // The surface may run through an empty cell of the staircase
+            Some(_) if k < 4 => {}
+            _ => return sum,
+        }
+        k += 1;
+    }
+}
+
+fn cell_at(g: &VoxelGrid, p: [f64; 3]) -> Option<usize> {
+    let f = [0, 1, 2].map(|d| ((p[d] - g.origin[d]) / g.h).floor());
+    let inside = f.iter().zip([g.nx, g.ny, g.nz]).all(|(&x, m)| x >= 0.0 && (x as usize) < m);
+    inside.then(|| (f[2] as usize * g.ny + f[1] as usize) * g.nx + f[0] as usize)
+}
+
+/// Lowers a per-cell safety factor to what the part's SURFACE reads.
+///
+/// `strength::sf_cells` reads the middle of a cell. In bending the outermost
+/// fibre carries more: with n cells over the thickness the middle of the outer
+/// one sees only `1 - 1/n` of it, and the smoothing afterwards takes more off.
+/// Measured on a beam with a factor of 4 by hand: 8.7 at two cells, 6.1 at five,
+/// 4.5 at ten. The shell reading does not depend on the grid like that.
+///
+/// `sf` is the smoothed field, `mask` the scored cells; every element writes into
+/// the scored cell right below it, so minimum, place and binding region all come
+/// from one field. Only for a part whose mesh IS its shape: while the optimizer
+/// still carves a blank, its new surfaces have no triangles and keep the cell
+/// value. Elements `tris` must be about one cell large and free of
+/// needles ([`condition_sliced`] on the ORIGINAL mesh).
+///
+/// Returns the share of the scored surface that could not be read (thinner than
+/// about 1.5 cells, or slivers); there only the cell value stands.
+pub fn lower_to_surface(
+    grid: &VoxelGrid,
+    u: &[f32],
+    e0: f64,
+    nu: f64,
+    tris: &[[f32; 9]],
+    mask: &[bool],
+    spec: &StrengthSpec,
+    sf: &mut [f32],
+) -> f64 {
+    let opts = ShellOpts { coarse_bending: COARSE_BENDING, ..ShellOpts::new(e0, nu, Some(*spec)) };
+    let active = crate::solve::active_nodes(grid);
+    let mut field = shell_stress(grid, u, &active, tris, &opts);
+    let (mut unread, mut all) = (0.0, 0.0);
+    // Cell below each element. Elements at a support leave the pool BEFORE the
+    // smoothing, or their singular stress would spread to their neighbours
+    let cells: Vec<Option<usize>> = tris
+        .iter()
+        .zip(&mut field.tris)
+        .map(|(t, e)| {
+            let v: [[f64; 3]; 3] = std::array::from_fn(|k| [t[3 * k] as f64, t[3 * k + 1] as f64, t[3 * k + 2] as f64]);
+            let c: [f64; 3] = std::array::from_fn(|d| (v[0][d] + v[1][d] + v[2][d]) / 3.0);
+            let cr = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+            let l = norm(cr);
+            let at = |depth: f64| cell_at(grid, std::array::from_fn(|d| c[d] - depth * grid.h * cr[d] / l));
+            let cell = (l > 0.0).then(|| [0.01, 0.5, 1.0].into_iter().find_map(|d| at(d).filter(|&c| grid.scale[c] > 0.0))).flatten();
+            let scored = cell.filter(|&c| mask[c]);
+            if scored.is_some() {
+                all += 0.5 * l;
+                if !e.ok {
+                    unread += 0.5 * l;
+                }
+            } else {
+                *e = ShellTri::skipped();
+            }
+            scored
+        })
+        .collect();
+    let corners = smooth_to_corners(tris, &field, CREASE_COS);
+    let values = corner_values(&corners, "sf", &opts);
+    for (cell, v) in cells.iter().zip(values.chunks_exact(3)) {
+        if let Some(c) = cell {
+            for x in v.iter().filter(|x| x.is_finite()) {
+                sf[*c] = sf[*c].min(*x);
+            }
+        }
+    }
+    if all > 0.0 { unread / all } else { 0.0 }
 }
 
 /// Trilinear sample that insists on FULL active support: if any node carrying
