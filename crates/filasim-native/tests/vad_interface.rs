@@ -659,3 +659,38 @@ fn a_part_pulled_off_the_wall_is_an_error() {
     let text = String::from_utf8_lossy(&run.stderr);
     assert!(text.contains("lifts off"), "{text}");
 }
+
+#[test]
+fn sharp_layout_from_a_coarse_start_comes_as_a_field() {
+    // Cantilever 100 x 10 x 40, a third of the material may stay
+    let d = workdir("field");
+    let (tris, names) = beam_of(100.0, 10.0, 40.0);
+    write_model(&d, &tris, &names);
+    let layout = |projection: bool, coarse: Value| {
+        let s = run_check(
+            &d,
+            json!({ "mode": "optimize", "coarseCells": coarse, "bcs": [
+                { "kind": "fixed", "select": { "faces": ["x0"] } },
+                { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -50] } ],
+                "optimize": { "solid": true, "budgetPct": 35, "retainBc": true, "projection": projection, "baselines": false,
+                              "fastCheck": true, "maxIter": 60 },
+                "export": { "field": "density.bin", "formats": [] } }),
+            2.0,
+            1.2,
+        );
+        let f = &s["field"];
+        let n: Vec<usize> = f["cells"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+        let data = std::fs::read(d.join("out").join(f["file"].as_str().unwrap())).unwrap();
+        let x: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(x.len(), n.iter().product::<usize>(), "{f}");
+        assert!(x.iter().all(|v| (-1e-3..=1.001).contains(v)), "{f}");
+        assert!(!d.join("out/shape_fine.stl").exists());
+        // Share of the block above the middle density, the surface the shape is made from
+        (x.iter().filter(|v| **v >= 0.5).count() as f64 * f["h"].as_f64().unwrap().powi(3) / 40_000.0, s)
+    };
+    let (sharp, s) = layout(true, json!(1500));
+    eprintln!("sharp {sharp:.3}, iterations {}, converged {}", s["iterations"], s["converged"]);
+    assert!((sharp - 0.35).abs() < 0.05, "share above the middle {sharp}");
+    let (plain, _) = layout(false, Value::Null);
+    eprintln!("without projection {plain:.3}");
+}

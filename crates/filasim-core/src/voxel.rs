@@ -335,3 +335,38 @@ pub fn pick_voxel_size(
     }
     h
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::primitives;
+
+    /// The samples along lines say the same as the winding number at every point, also with overlapping bodies and with
+    /// a hole in the mesh.
+    #[test]
+    fn samples_along_lines_agree_with_the_winding_number() {
+        let sphere = primitives::sphere([5.0, 5.0, 5.0], 4.0, 24, 16);
+        let mut pair = sphere.tris.clone();
+        pair.extend(primitives::cylinder([7.0, 5.0, 5.0], 2.5, 9.0, 24).tris);
+        let mut open = sphere.tris.clone();
+        open.remove(40);
+        for (name, tris) in [("sphere", sphere.tris), ("overlapping", pair), ("open", open)] {
+            let mesh = TriMesh::from_triangles(tris);
+            let (h, n) = (0.9, 13);
+            let samples = VoxelGrid::sample(&mesh, h, [-0.8; 3], n, n, n);
+            let bvh = WindingBvh::build(&mesh);
+            let mut differ = 0;
+            for (i, s) in samples.iter().enumerate() {
+                let cell = [i % n, i / n % n, i / (n * n)];
+                for k in 0..27 {
+                    let sub = [k % 3, k / 3 % 3, k / 9];
+                    let p = std::array::from_fn(|a| -0.8 + (cell[a] as f64 + (2 * sub[a] + 1) as f64 / 6.0) * h);
+                    differ += usize::from((bvh.winding_number(p).abs() >= 0.5) != (s >> k & 1 == 1));
+                }
+            }
+            // Only a point that lies on the surface may fall to either side
+            assert!(differ <= 4, "{name}: {differ} of {} samples differ", 27 * samples.len());
+            assert!(samples.iter().any(|s| *s != 0), "{name}");
+        }
+    }
+}
