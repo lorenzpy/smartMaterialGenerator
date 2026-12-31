@@ -74,6 +74,9 @@ pub struct ShellOpts {
 /// low even at the exact surface. Fitted to cantilevers with n = 2, 4 and 5
 /// against beam theory (deflection 15.5 / 5.9 / 4.2 % too small, less the ~2 %
 /// that stay on a fine grid: 0.62 / 0.65 / 0.58).
+/// Holds for exact boundary cells too: 44 beams and rods read -26 to +5 % against
+/// theory, without it up to +24 %. Fitted along the grid axes; across them the
+/// cells are less stiff in bending and it errs on the safe side.
 pub const COARSE_BENDING: f64 = 0.62;
 
 /// Where the tangential strain is actually sampled, in cells below the surface,

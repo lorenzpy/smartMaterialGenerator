@@ -53,7 +53,7 @@ const NU: f64 = 0.3;
 /// per-cell stiffness = occupancy. `pad` adds a void ring so inflated boundary
 /// cells have somewhere to go.
 fn voxelize_production(
-    inside: &dyn Fn([f64; 3]) -> bool,
+    inside: &(dyn Fn([f64; 3]) -> bool + Sync),
     lo: [f64; 3],
     hi: [f64; 3],
     h: f64,
@@ -544,7 +544,7 @@ fn round_cantilever(r: f64, l: f64, h: f64, exact_cut: bool) -> (VoxelGrid, Vec<
 }
 
 /// Erase the closure type so both cases can share the solve helper.
-fn inside_ref<'a>(f: &'a dyn Fn([f64; 3]) -> bool) -> &'a dyn Fn([f64; 3]) -> bool {
+fn inside_ref<'a>(f: &'a (dyn Fn([f64; 3]) -> bool + Sync)) -> &'a (dyn Fn([f64; 3]) -> bool + Sync) {
     f
 }
 
@@ -555,7 +555,7 @@ fn solve_with_optional_cut(
     levels: usize,
     np: &NodeProblem,
     settings: &SolveSettings,
-    inside: &dyn Fn([f64; 3]) -> bool,
+    inside: &(dyn Fn([f64; 3]) -> bool + Sync),
     exact_cut: bool,
 ) -> Vec<f32> {
     if !exact_cut {
@@ -661,7 +661,7 @@ fn surf_round_cantilever() {
 ///
 /// Returns the padded grid and displacement field; readout is case-specific.
 fn rotated_plate(
-    inside_local: &dyn Fn([f64; 3]) -> bool,
+    inside_local: &(dyn Fn([f64; 3]) -> bool + Sync),
     lo_l: [f64; 3],
     hi_l: [f64; 3],
     phi: f64,

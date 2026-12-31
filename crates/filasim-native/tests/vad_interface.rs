@@ -422,6 +422,43 @@ fn safety_factor_in_bending_is_read_at_the_outer_fibre() {
 }
 
 #[test]
+fn safety_factor_follows_the_true_thickness_and_direction() {
+    // Thicknesses that do not fit the cells, and beams turned about y against the grid. With whole boundary cells the
+    // factor came out up to 59 % too high here. Too low is tolerated further, most of all at 45 degrees.
+    let (l, b) = (80.0, 20.0);
+    let cases = [(3.0, 0.0), (5.0, 0.0), (7.0, 0.0), (3.0, 10.0), (5.0, 20.0), (4.0, 30.0), (4.0, 45.0)];
+    for (t, deg) in cases {
+        let d = workdir(&format!("true_{t}_{deg}"));
+        let (sin, cos) = f64::to_radians(deg).sin_cos();
+        let (mut tris, names) = beam_of(l, b, t);
+        for v in tris.iter_mut().flat_map(|t| &mut t.v) {
+            let (x, z) = (v[0] as f64, v[2] as f64);
+            v[0] = (x * cos + z * sin) as f32;
+            v[2] = (z * cos - x * sin) as f32;
+        }
+        write_model(&d, &tris, &names);
+        // Ten MPa by hand at the clamp, equal strength in all directions
+        let force = 10.0 * b * t * t / 6.0 / l;
+        let s = run_check(
+            &d,
+            json!({ "exactBoundary": true,
+                    "material": { "e0": E, "nu": NU, "density": 1.2, "strength": 40, "strengthZ": 40 },
+                    "bcs": [
+                { "kind": "fixed", "select": { "faces": ["x0"] } },
+                { "kind": "force", "select": { "faces": ["x1"] }, "force": [-force * sin, 0, -force * cos] } ] }),
+            2.0,
+            1.2,
+        );
+        let safety = &s["safety"];
+        let at = |k: &str| safety["worst"][k].as_f64().unwrap();
+        let x = at("x") * cos - at("z") * sin;
+        let ratio = safety["sf"].as_f64().unwrap() * (l - x) / l / 4.0;
+        eprintln!("thickness {t}, {deg} degrees: {ratio:.3} of the hand calculation at x = {x:.1}");
+        assert!((0.7..=1.06).contains(&ratio), "thickness {t}, {deg} degrees: {ratio:.3} of the hand calculation");
+    }
+}
+
+#[test]
 fn lightest_infill_aims_at_the_factor_it_reports() {
     let d = beam_dir("lightest");
     let force = json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -30] }]);
