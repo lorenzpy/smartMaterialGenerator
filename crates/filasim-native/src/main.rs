@@ -408,6 +408,7 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
         model.set_resolution(c as u32);
     }
     model.set_composite_skin(job["compositeSkin"].as_bool().unwrap_or(false));
+    model.set_exact_boundary(job["exactBoundary"].as_bool().unwrap_or(false));
     let cases = load_cases(&job, "loadCases");
     model.clear_load_cases();
     for c in &cases {
@@ -547,6 +548,7 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
         "converged": sol["converged"],
         "relResidual": sol["relResidual"],
         "maxDisplacement": sol["maxDisplacement"],
+        "maxSurfaceDisplacement": surface_displacement(model),
         "complianceNmm": stiff["complianceNmm"],
         "loads": stiff["loads"],
         "reactions": reactions,
@@ -557,6 +559,13 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
         v["case"] = json!(case.name);
     }
     v
+}
+
+/// Largest displacement on the surface of the part. The corners of the grid around it lie partly outside the material,
+/// where a barely filled cell says nothing about the part.
+fn surface_displacement(model: &Model) -> f64 {
+    let u = ok(model.vertex_displacements(), "displacements");
+    u.chunks_exact(3).map(|v| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max)
 }
 
 /// Solve the optimized design under one load case.

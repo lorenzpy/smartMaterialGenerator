@@ -238,6 +238,9 @@ pub fn cut_moments(
     acc
 }
 
+/// Share of a box by which the sampled corners lie inside it.
+const PULL: f64 = 0.02;
+
 fn subdivide(
     world: &dyn Fn([f64; 3]) -> [f64; 3],
     inside: &dyn Fn([f64; 3]) -> bool,
@@ -246,13 +249,15 @@ fn subdivide(
     depth: u32,
     acc: &mut CellMoments,
 ) {
-    // 8 corners + centre: enough to detect a boundary crossing at this scale.
+    // 8 corners + centre: enough to detect a boundary crossing at this scale. The corners are pulled in a little, because
+    // a face of the part often lies exactly on a face of the box, where inside and outside are a matter of rounding.
+    let pull = |a: f64, b: f64| a + PULL * (b - a);
     let mut n_in = 0u32;
     for i in 0..8 {
         let q = [
-            if i & 1 == 0 { lo[0] } else { hi[0] },
-            if i & 2 == 0 { lo[1] } else { hi[1] },
-            if i & 4 == 0 { lo[2] } else { hi[2] },
+            if i & 1 == 0 { pull(lo[0], hi[0]) } else { pull(hi[0], lo[0]) },
+            if i & 2 == 0 { pull(lo[1], hi[1]) } else { pull(hi[1], lo[1]) },
+            if i & 4 == 0 { pull(lo[2], hi[2]) } else { pull(hi[2], lo[2]) },
         ];
         if inside(world(q)) {
             n_in += 1;
@@ -482,74 +487,41 @@ impl CutGeometry {
     /// exactly the cells that pay for supersampling today.
     pub fn build(
         grid: &crate::voxel::VoxelGrid,
-        inside: &dyn Fn([f64; 3]) -> bool,
+        inside: &(dyn Fn([f64; 3]) -> bool + Sync),
         depth: u32,
     ) -> Self {
         let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
-        let centre_in = |cx: usize, cy: usize, cz: usize| {
-            inside([
-                grid.origin[0] + (cx as f64 + 0.5) * grid.h,
-                grid.origin[1] + (cy as f64 + 0.5) * grid.h,
-                grid.origin[2] + (cz as f64 + 0.5) * grid.h,
-            ])
+        let corner = |ci: usize, shift: f64| {
+            [
+                grid.origin[0] + ((ci % nx) as f64 + shift) * grid.h,
+                grid.origin[1] + ((ci / nx % ny) as f64 + shift) * grid.h,
+                grid.origin[2] + ((ci / (nx * ny)) as f64 + shift) * grid.h,
+            ]
         };
-        let mut ci_flags = vec![false; nx * ny * nz];
-        for cz in 0..nz {
-            for cy in 0..ny {
-                for cx in 0..nx {
-                    ci_flags[(cz * ny + cy) * nx + cx] = centre_in(cx, cy, cz);
-                }
-            }
-        }
+        let mut centre_in = vec![false; nx * ny * nz];
+        crate::par::map_indexed(&mut centre_in, |ci| inside(corner(ci, 0.5)));
         let at = |x: i64, y: i64, z: i64| -> Option<bool> {
             if x < 0 || y < 0 || z < 0 || x >= nx as i64 || y >= ny as i64 || z >= nz as i64 {
                 None
             } else {
-                Some(ci_flags[((z as usize) * ny + y as usize) * nx + x as usize])
+                Some(centre_in[((z as usize) * ny + y as usize) * nx + x as usize])
             }
         };
-
-        let mut cells = Vec::new();
-        for cz in 0..nz {
-            for cy in 0..ny {
-                for cx in 0..nx {
-                    let ci = (cz * ny + cy) * nx + cx;
-                    if grid.scale[ci] <= 0.0 {
-                        continue; // void: nothing to integrate
-                    }
-                    let me = ci_flags[ci];
-                    let (x, y, z) = (cx as i64, cy as i64, cz as i64);
-                    let boundary = [
-                        (x - 1, y, z),
-                        (x + 1, y, z),
-                        (x, y - 1, z),
-                        (x, y + 1, z),
-                        (x, y, z - 1),
-                        (x, y, z + 1),
-                    ]
-                    .iter()
-                    .any(|&(a, b, c)| at(a, b, c) != Some(me));
-                    if !boundary {
-                        continue; // fully interior: exact full-cell moments
-                    }
-                    let origin = [
-                        grid.origin[0] + cx as f64 * grid.h,
-                        grid.origin[1] + cy as f64 * grid.h,
-                        grid.origin[2] + cz as f64 * grid.h,
-                    ];
-                    let m = cut_moments(origin, grid.h, inside, depth);
-                    if m[0] <= 0.0 {
-                        continue;
-                    }
-                    let mut f = [0f32; 27];
-                    for k in 0..27 {
-                        f[k] = m[k] as f32;
-                    }
-                    cells.push((ci as u32, f));
-                }
-            }
-        }
-        Self { cells }
+        // Void cells have nothing to integrate, interior ones the exact full-cell moments
+        let cut: Vec<u32> = (0..nx * ny * nz)
+            .filter(|&ci| {
+                let (x, y, z) = ((ci % nx) as i64, (ci / nx % ny) as i64, (ci / (nx * ny)) as i64);
+                let around =
+                    [(x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1)];
+                grid.scale[ci] > 0.0 && around.iter().any(|&(a, b, c)| at(a, b, c) != Some(centre_in[ci]))
+            })
+            .map(|ci| ci as u32)
+            .collect();
+        let mut moments = vec![[0f32; 27]; cut.len()];
+        crate::par::map_indexed(&mut moments, |k| {
+            cut_moments(corner(cut[k] as usize, 0.0), grid.h, inside, depth).map(|m| m as f32)
+        });
+        Self { cells: cut.into_iter().zip(moments).filter(|(_, m)| m[0] > 0.0).collect() }
     }
 
     pub fn len(&self) -> usize {

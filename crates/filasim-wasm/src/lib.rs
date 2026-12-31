@@ -14,7 +14,7 @@ use filasim_core::pipeline::{smooth_regions, solid_keep_bins};
 use filasim_core::segment::{body_count, segment, Segmentation};
 use filasim_core::simp::OptimizeParams;
 use filasim_core::solve::{
-    active_nodes, pad_for_levels, solve_nodes_cached, SolveSettings, Solution, SolverCache,
+    active_nodes, pad_for_levels, solve_cached, solve_nodes_cached, SolveSettings, Solution, SolverCache,
 };
 use filasim_core::stress::{
     cell_field_cut, cell_field_eigen, cut_normals, material_factor, recover_nodal,
@@ -657,6 +657,11 @@ pub struct Model {
     /// blended (skin-fraction) stiffness instead of rounding the band to
     /// whole cell layers — thin walls stay representable on coarse grids.
     composite_skin: bool,
+    /// Solid solves integrate the cells at the surface over the material really inside them (`cutcell`), see
+    /// `set_exact_boundary`.
+    exact_boundary: bool,
+    /// Shape of the cut cells of the current grid, computed when first needed.
+    cut_geometry: Option<filasim_core::cutcell::CutGeometry>,
     /// Smoothed stress display: result fields are recovered to the nodes
     /// (volume-averaged) and sampled at the true surface, instead of painting
     /// each cell's center value flat. Removes the staircase checkerboard.
@@ -1207,6 +1212,8 @@ impl Model {
             fixed_h: None,
             snap_wall: 0.0,
             composite_skin: false,
+            exact_boundary: false,
+            cut_geometry: None,
             smooth_stress: false,
             material_stress: true,
             surface_recovery: false,
@@ -1527,6 +1534,17 @@ impl Model {
         }
     }
 
+    /// Exact boundary cells for the plain solid solve on/off. Without it a cell cut by the surface counts as evenly
+    /// filled with a share of the material, which puts it too far outside: thin walls that are no multiple of the
+    /// cell come out too stiff in bending. Costs time per grid, so it is meant for displacements that must be right.
+    pub fn set_exact_boundary(&mut self, on: bool) {
+        if on != self.exact_boundary {
+            self.exact_boundary = on;
+            self.solver_cache = None;
+            self.solution = None;
+        }
+    }
+
     /// Composite skin on/off (see the `composite_skin` field). The grid
     /// itself is unaffected — only results depend on the classification.
     pub fn set_composite_skin(&mut self, on: bool) {
@@ -1721,6 +1739,7 @@ impl Model {
         }
         let (padded, levels) = pad_for_levels(&grid, self.settings.max_levels);
         self.grid = Some((padded, levels));
+        self.cut_geometry = None;
         self.gap_scan = None; // §28.6: scanned against the grid it was made for
         Ok(())
     }
@@ -1927,8 +1946,31 @@ impl Model {
                 asm.problem
             }
         };
-        let sol = solve_nodes_cached(&mut self.solver_cache, grid, *levels, &problem, &self.settings)
-            .map_err(err)?;
+        if self.exact_boundary && !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
+            use filasim_core::cutcell::{CutGeometry, CutStiffness};
+            if self.cut_geometry.is_none() {
+                let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh_orig);
+                let inside = |q: [f64; 3]| bvh.winding_number(q).abs() >= 0.5;
+                self.cut_geometry = Some(CutGeometry::build(grid, &inside, 2));
+            }
+            let geometry = self.cut_geometry.as_ref().unwrap();
+            let s = &self.settings;
+            let mut cache = SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
+            cache.set_cut(CutStiffness::build(geometry, grid.cell_count(), s.e0, s.nu, grid.h));
+            self.solver_cache = Some(cache);
+        }
+        let mut eps = filasim_core::solve::grid_eps(grid);
+        if let Some(geometry) = self.cut_geometry.as_ref().filter(|_| self.exact_boundary) {
+            // The element matrix is divided by the exact share of material, so the sampled share must not stay in eps
+            for (ci, e) in eps.iter_mut().enumerate() {
+                if let Some(share) = geometry.occupancy(ci) {
+                    *e = share as f32;
+                }
+            }
+        }
+        let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, &self.settings, eps, self.settings.tol, self.settings.max_iter)
+            .map_err(err)?
+            .into_solution(grid);
         let out = serde_json::json!({
             "iterations": sol.iterations,
             "relResidual": sol.rel_residual,

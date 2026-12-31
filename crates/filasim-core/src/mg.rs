@@ -1100,6 +1100,13 @@ impl Level {
             xl[3 * l + 1] = x[3 * n + 1];
             xl[3 * l + 2] = x[3 * n + 2];
         }
+        // An f32 matrix only nearly gives no force when the cell moves as a whole. In a thin beam the cell moves far more
+        // than it deforms, and the remainder held the beam like a spring (measured: 34 % too stiff, elsewhere the solve
+        // diverged). So the matrix sees displacements relative to the first corner, whose force balances the others.
+        for k in 3..24 {
+            xl[k] -= xl[k % 3];
+        }
+        xl[..3].fill(0.0);
         let mut yl = [0f64; 24];
         if COLUMN {
             for j in 0..24 {
@@ -1121,6 +1128,9 @@ impl Level {
                 }
                 yl[i] = e * s;
             }
+        }
+        for k in 0..3 {
+            yl[k] = -(1..8).map(|l| yl[3 * l + k]).sum::<f64>();
         }
         for l in 0..8 {
             let n = nidx[l];
