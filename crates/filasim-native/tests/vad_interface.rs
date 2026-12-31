@@ -575,3 +575,87 @@ fn infill_design_is_recalculated_under_every_state() {
     // Walls count with their true share: the mass does not depend on the grid
     assert_close("mass on a finer grid", run(1.0)["massGrams"].as_f64().unwrap(), s["massGrams"].as_f64().unwrap());
 }
+
+/// Block 40 high on a wall face of 60 × 20 mm at x = 0, pressed with 100 N acting `off` mm beside its middle.
+fn block_on_wall(name: &str, kind: &str, off: f64, voxel: f64) -> Value {
+    let d = workdir(name);
+    let (h, b, l, n) = (40.0, 60.0, 20.0, 100.0);
+    // The face on the wall gets a square in its middle that keeps the block from sliding
+    let (mut tris, names) = beam_of(h, b, l);
+    tris.retain(|t| t.face != 0);
+    let (ys, zs) = ([0.0, 25.0, 35.0, b], [0.0, 5.0, 15.0, l]);
+    for i in 0..3 {
+        for k in 0..3 {
+            let face = if (i, k) == (1, 1) { 6 } else { 0 };
+            let p = |y: f64, z: f64| [0.0, y, z];
+            quad(&mut tris, p(ys[i], zs[k]), p(ys[i], zs[k + 1]), p(ys[i + 1], zs[k + 1]), p(ys[i + 1], zs[k]), face);
+        }
+    }
+    let names: Vec<&str> = names.into_iter().chain(["middle"]).collect();
+    write_model(&d, &tris, &names);
+    run_check(
+        &d,
+        json!({ "exactBoundary": true, "surface": true, "bcs": [
+            { "kind": kind, "select": { "faces": ["x0", "middle"] }, "stiffnessNPerMm3": 1.0 },
+            { "kind": "displacement", "select": { "faces": ["middle"] }, "axes": [false, true, true] },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [-n, 0, 0] },
+            { "kind": "moment", "select": { "faces": ["x1"] }, "momentNmm": [0, 0, n * off] } ] }),
+        voxel,
+        1.2,
+    )
+}
+
+#[test]
+fn a_wall_that_only_pushes_gapes() {
+    // By hand: the pressure falls linearly to zero over 3 (b/2 - e) = 30 mm and is 2 N / (30 * 20) = 0.333 MPa at the
+    // edge. With 1 N/mm³ the edge sinks in 0.333 mm, and the turning moves the top sideways by 0.444 mm.
+    let by_hand = (1.0f64 / 3.0).hypot(4.0 / 9.0);
+    for voxel in [2.0, 1.0] {
+        let s = block_on_wall(&format!("gape_{voxel}"), "press_only", 20.0, voxel);
+        assert_eq!(s["converged"], true, "{s}");
+        assert_close("displacement of the gaping block", s["maxSurfaceDisplacement"].as_f64().unwrap(), by_hand);
+        let share = s["pressing"].as_f64().unwrap();
+        assert!((0.47..=0.54).contains(&share), "pressing share {share}, by hand 0.5");
+        assert_close("reaction", s["reactions"][0]["force"][0].as_f64().unwrap() + s["reactions"][1]["force"][0].as_f64().unwrap(), 100.0);
+    }
+    // Inside the core of the section (e < b/6) nothing gapes, and both kinds of support agree
+    let [one, two] = ["press_only", "elastic"].map(|k| block_on_wall(&format!("core_{k}"), k, 5.0, 2.0));
+    assert_eq!(one["pressing"], 1.0);
+    let mm = |s: &Value| s["maxSurfaceDisplacement"].as_f64().unwrap();
+    assert_close("no gap", mm(&one), mm(&two));
+}
+
+#[test]
+fn surface_result_covers_every_corner() {
+    let s = block_on_wall("surface", "press_only", 20.0, 2.0);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vad_interface_surface/out");
+    let read = |f: &str| -> Vec<f32> {
+        let b = std::fs::read(out.join(f)).unwrap();
+        b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+    let (points, values) = (read("surface.bin"), read("surface_0.bin"));
+    assert_eq!(points.len() / 3, values.len() / 4);
+    let largest = values.chunks_exact(4).map(|v| v[..3].iter().map(|x| x * x).sum::<f32>().sqrt()).fold(0.0, f32::max);
+    assert_close("largest corner", largest as f64, s["maxSurfaceDisplacement"].as_f64().unwrap());
+    assert!(values.chunks_exact(4).any(|v| v[3].is_finite()));
+}
+
+#[test]
+fn a_part_pulled_off_the_wall_is_an_error() {
+    let d = beam_dir("lifted");
+    std::fs::write(
+        d.join("job.in.json"),
+        json!({ "model": "part.stl", "faceMap": "faces.json", "mode": "check", "voxelSizeMm": 2.0, "exactBoundary": true,
+                "material": { "e0": E, "nu": NU, "density": 1.2, "strength": 40, "strengthZ": 28 }, "bcs": [
+            { "kind": "press_only", "select": { "faces": ["x0"] } },
+            { "kind": "displacement", "select": { "faces": ["x0"] }, "axes": [false, true, true] },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [10, 0, 0] } ] })
+        .to_string(),
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_filasim-native"))
+        .arg("run").arg(d.join("job.in.json")).arg("--out").arg(d.join("out")).output().unwrap();
+    assert!(!run.status.success());
+    let text = String::from_utf8_lossy(&run.stderr);
+    assert!(text.contains("lifts off"), "{text}");
+}

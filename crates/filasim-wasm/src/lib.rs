@@ -7,6 +7,7 @@
 //! voxel grid, boundary conditions, and the last solution. Bulk data crosses
 //! the boundary as typed arrays; small results as JSON strings.
 
+use filasim_core::onesided::{OneSided, MAX_ROUNDS};
 use filasim_core::attach::{assemble, check_problem, BcKind, BcSpec, BodyLoad};
 use filasim_core::bins::{extract_iso, extract_region_smooth, taubin_smooth, RegionMesh};
 use filasim_core::mesh::TriMesh;
@@ -584,6 +585,12 @@ fn map_displacements(mesh: &TriMesh, sol: &Solution) -> Vec<f32> {
     }
     out
 }
+
+/// Precision of the rounds in which a one-sided support finds the nodes that press: while many of them still change,
+/// and at the end.
+const ROUND_TOL: [f64; 2] = [2e-2, 1e-3];
+/// More changing nodes than this share are many.
+const MANY: f64 = 0.02;
 
 #[wasm_bindgen]
 pub struct Model {
@@ -1664,6 +1671,11 @@ impl Model {
         self.push_bc(BcSpec { kind: BcKind::Elastic(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
     }
 
+    /// Support that only pushes, like a wall; bedding modulus in N/mm³. Only [`Model::solve`] knows it.
+    pub fn add_press_only(&mut self, tris: &[u32], k: f64) {
+        self.push_bc(BcSpec { kind: BcKind::PressOnly(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
+    }
+
     pub fn add_force(&mut self, tris: &[u32], fx: f64, fy: f64, fz: f64) {
         self.push_bc(BcSpec { kind: BcKind::Force([fx, fy, fz]), tris: tris.to_vec() });
     }
@@ -1945,7 +1957,7 @@ impl Model {
     pub fn solve(&mut self) -> Result<String, JsValue> {
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
-        let problem = match self.checked_solid.take() {
+        let mut problem = match self.checked_solid.take() {
             Some(problem) => problem,
             None => {
                 // Direct callers still get the full constraint check.
@@ -1957,24 +1969,72 @@ impl Model {
                 asm.problem
             }
         };
-        if let Some(geometry) = &self.cut_geometry {
-            if !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
-                let s = &self.settings;
-                let mut cache = SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
-                cache.set_cut(geometry.stiffness(grid, s));
-                self.solver_cache = Some(cache);
-            }
+        // Supports that only push: solve, take out what would pull, solve again
+        let mut one_sided = None;
+        if self.has_one_sided_support() {
+            let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+            one_sided = OneSided::new(&self.bcs, &asm);
         }
-        let eps = filasim_core::solve::grid_eps(grid);
         let s = &self.settings;
-        let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, s, eps, s.tol, s.max_iter)
-            .map_err(err)?
-            .into_solution(grid);
+        let mut round = 0;
+        let mut settled = one_sided.is_none();
+        let mut many_change = true;
+        let lifted = || err("the part lifts off its press-only support: it needs a support that also holds it");
+        // A part without hold flies off; no real displacement is as large as the grid
+        let size = ((grid.nx * grid.nx + grid.ny * grid.ny + grid.nz * grid.nz) as f64).sqrt() * grid.h;
+        let sol = loop {
+            round += 1;
+            if let Some(o) = &one_sided {
+                problem.springs = o.springs();
+            }
+            if !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
+                // In the rounds of a one-sided support the last displacement is a good start for the next
+                let before = self.solver_cache.take().filter(|_| round > 1).map(|c| c.last_u);
+                if self.cut_geometry.is_some() || before.is_some() {
+                    let mut cache =
+                        SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
+                    if let Some(geometry) = &self.cut_geometry {
+                        cache.set_cut(geometry.stiffness(grid, s));
+                    }
+                    if let Some(u) = before {
+                        cache.last_u = u;
+                    }
+                    self.solver_cache = Some(cache);
+                }
+            }
+            // Which nodes let go shows long before the last digit; only the settled set is solved to the end
+            let tol = if settled { s.tol } else { s.tol.max(if many_change { ROUND_TOL[0] } else { ROUND_TOL[1] }) };
+            let eps = filasim_core::solve::grid_eps(grid);
+            let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, s, eps, tol, s.max_iter);
+            let sol = match sol {
+                Err(filasim_core::solve::SolveError::Diverged { .. }) if one_sided.is_some() => {
+                    return Err(lifted())
+                }
+                other => other.map_err(err)?,
+            };
+            let Some(o) = &mut one_sided else { break sol };
+            let changed = o.update(&sol.u);
+            if o.share() == 0.0 || sol.u.iter().any(|x| x.abs() > size) {
+                return Err(lifted());
+            }
+            if (changed == 0 && settled) || round >= MAX_ROUNDS {
+                settled = changed == 0 && settled;
+                break sol;
+            }
+            // A set found with little precision counts only after a more precise round
+            settled = changed == 0 && !many_change;
+            many_change = changed as f64 > MANY * o.len() as f64;
+        };
+        let mut sol = sol.into_solution(grid);
+        sol.converged &= settled;
         let out = serde_json::json!({
             "iterations": sol.iterations,
             "relResidual": sol.rel_residual,
             "converged": sol.converged,
             "maxDisplacement": sol.max_displacement(),
+            // Share of the press-only supports that really presses, and how many rounds it took to find it.
+            "pressing": one_sided.as_ref().map(OneSided::share),
+            "rounds": round,
             // MGCG relative-residual convergence target — the live plot's limit.
             "tol": self.settings.tol,
             // Per-MGCG-iteration relative residual (element 0 = initial) —
@@ -2288,6 +2348,7 @@ impl Model {
     /// interiorCells/skinLayers for the results dock.
     pub fn solve_printed(&mut self, opts_json: &str) -> Result<String, JsValue> {
         self.checked_solid = None;
+        self.refuse_one_sided()?;
         let opts: PrintedOpts = serde_json::from_str(opts_json).map_err(err)?;
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
@@ -2608,6 +2669,7 @@ impl Model {
     /// matches solve().
     pub fn solve_optimized(&mut self) -> Result<String, JsValue> {
         self.checked_solid = None;
+        self.refuse_one_sided()?;
         // ensure_grid first: a stale grid rebuilds here and clears opt_eps, so a
         // design that predates a resolution change falls through to a clean error.
         self.ensure_grid()?;
@@ -2702,6 +2764,41 @@ impl Model {
             }
         }
         Ok(largest)
+    }
+
+    /// The live solution at every corner of the working mesh (order of [`Model::positions`]): displacement in mm and
+    /// safety factor just below the surface, 4 floats per corner. Where the criterion does not score (beside rigid
+    /// supports) the factor is NaN.
+    pub fn surface_result(&self) -> Result<Vec<f32>, JsValue> {
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution — call solve() first"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let eps = self.solution_eps.as_deref().unwrap_or(&grid.scale);
+        let both = filasim_core::strength::SfMeasure::Both;
+        let (_, sf, mask, ..) = self.criterion_of(grid, &sol.u, eps, both, &self.bc_exclusion_live());
+        let mut out = Vec::with_capacity(12 * self.mesh.tris.len());
+        for t in &self.mesh.tris {
+            let normal = filasim_core::attach::unit_normal(t);
+            let middle: [f64; 3] = std::array::from_fn(|d| (0..3).map(|v| t[3 * v + d] as f64).sum::<f64>() / 3.0);
+            for v in 0..3 {
+                let p = std::array::from_fn(|d| t[3 * v + d] as f64 + 0.01 * (middle[d] - t[3 * v + d] as f64));
+                let corners = filasim_core::attach::corner_shares(grid, p, normal);
+                let u: [f64; 3] = match &corners {
+                    Some(c) if self.exact_boundary => std::array::from_fn(|d| {
+                        c.iter().map(|&(n, share)| share * sol.u[3 * n as usize + d] as f64).sum()
+                    }),
+                    _ => sol.sample_displacement(p),
+                };
+                out.extend(u.map(|x| x as f32));
+                // The first corner of a cell is its lowest node, which has the place of the cell
+                out.push(corners.map_or(f32::NAN, |c| {
+                    let n = c[0].0 as usize;
+                    let (x, rest) = (n % (grid.nx + 1), n / (grid.nx + 1));
+                    let cell = (rest / (grid.ny + 1) * grid.ny + rest % (grid.ny + 1)) * grid.nx + x;
+                    if mask[cell] { sf[cell] } else { f32::NAN }
+                }));
+            }
+        }
+        Ok(out)
     }
 
     /// Snapshot the CURRENT live solution under `id` so the Results view can
@@ -5143,6 +5240,19 @@ impl Model {
         Ok(folds)
     }
 
+    fn has_one_sided_support(&self) -> bool {
+        self.bcs.iter().any(|b| matches!(b.kind, BcKind::PressOnly(_)))
+    }
+
+    /// Only the plain solve lets go of a wall that would have to pull. Everything else would silently glue the part to it.
+    fn refuse_one_sided(&self) -> Result<(), JsValue> {
+        let one_sided = |bcs: &[BcSpec]| bcs.iter().any(|b| matches!(b.kind, BcKind::PressOnly(_)));
+        if one_sided(&self.bcs) || self.load_cases.iter().any(|(bcs, ..)| one_sided(bcs)) {
+            return Err(err("press-only supports work in check mode only"));
+        }
+        Ok(())
+    }
+
     /// Constraint-ring mask for the current grid + BCs (rigid constraints
     /// only — see `orientation_sweep_begin`).
     fn constraint_ring(&self) -> Result<Vec<bool>, JsValue> {
@@ -7485,6 +7595,7 @@ impl Model {
         progress: &dyn OptSink,
     ) -> Result<String, JsValue> {
         self.checked_solid = None;
+        self.refuse_one_sided()?;
         self.ensure_grid()?;
         let opts: OptimizeOpts = serde_json::from_str(opts_json).map_err(err)?;
         // Phase pushes ride the SAME JS progress callback, as a single

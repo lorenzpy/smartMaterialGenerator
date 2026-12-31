@@ -28,6 +28,7 @@ pub mod mg;
 pub mod mmgen;
 pub mod mmopt;
 pub mod modal;
+pub mod onesided;
 pub mod orient;
 pub mod par;
 pub mod pipeline;

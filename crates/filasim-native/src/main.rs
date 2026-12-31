@@ -38,6 +38,10 @@
 //! - BC kinds besides the basic ones: `cylindrical` (`radial`/`tangential`/`axial`
 //!   booleans, default true/false/true) and `mass` (`massKg`, `cgMm` [x,y,z],
 //!   `rigid`, loads only under `accelMmS2`).
+//! - BC kind `press_only` (`stiffnessNPerMm3`, default 100): a wall that pushes but never pulls and does not hold
+//!   sideways. Check mode only; `pressing` in the result is the share of it that carries.
+//! - `"surface": true` — check mode writes `surface.bin` (positions, 9 f32 per triangle) and per case
+//!   `surface_<number>.bin` (displacement x, y, z in mm and safety factor, 4 f32 per corner; NaN = not judged).
 //! - `"loadCases": [{ "name": "LF1", "weight": 1, "bcs": [...], "accelMmS2": [0,0,0] }]` —
 //!   loads that act at DIFFERENT times. The top-level `bcs` (usually the supports)
 //!   and `accelMmS2` apply to every case. The optimizer weighs the cases against
@@ -309,6 +313,12 @@ fn write_stl(path: &Path, pos: &[f32], idx: &[u32]) {
     std::fs::write(path, out).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
 }
 
+/// Little-endian f32 values without a header.
+fn write_floats(path: &Path, values: &[f32]) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(path, bytes).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+}
+
 /// Loads and supports that act together.
 struct Case {
     name: String,
@@ -360,6 +370,7 @@ fn apply_case(model: &mut Model, case: &Case, face_names: &[String]) {
                 let d = if bc.get("disp").is_some() { vec("disp") } else { [0.0; 3] };
                 model.add_displacement(&tris, a[0], a[1], a[2], d[0], d[1], d[2]);
             }
+            "press_only" => model.add_press_only(&tris, bc["stiffnessNPerMm3"].as_f64().unwrap_or(100.0)),
             "elastic" => model.add_elastic(&tris, bc["stiffnessNPerMm3"].as_f64().unwrap_or(100.0)),
             "force" => {
                 let f = vec("force");
@@ -502,9 +513,16 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
     let (closed, vol) = mesh_stats_soup(&model.original_positions());
     let density = job["material"]["density"].as_f64().unwrap_or(1.2);
     let mut results: Vec<Value> = Vec::new();
-    for c in cases {
+    let surface = job["surface"] == true;
+    if surface {
+        write_floats(&out_dir.join("surface.bin"), &model.positions());
+    }
+    for (i, c) in cases.iter().enumerate() {
         apply_case(model, c, face_names);
         results.push(check_case(model, c, out_dir));
+        if surface {
+            write_floats(&out_dir.join(format!("surface_{i}.bin")), &ok(model.surface_result(), "surface"));
+        }
     }
     // Headline numbers: the case that bends the part most.
     let disp = |v: &Value| v["maxDisplacement"].as_f64().unwrap_or(f64::INFINITY);
@@ -546,6 +564,8 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
     let mut v = json!({
         "iterations": sol["iterations"],
         "converged": sol["converged"],
+        "pressing": sol["pressing"],
+        "rounds": sol["rounds"],
         "relResidual": sol["relResidual"],
         "maxDisplacement": sol["maxDisplacement"],
         "maxSurfaceDisplacement": ok(model.max_surface_displacement(), "displacement"),

@@ -10,6 +10,12 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Press-only supports** (`filasim-native`, check mode): BC kind `press_only`, a wall that pushes but
+  never pulls and does not hold sideways. The nodes that would pull are released and the case is solved
+  again until nothing changes; within 1.3 % of the hand calculation of a gaping joint. A part that lifts
+  off is an error. `pressing` reports the share of the support that carries.
+- **Surface results** (`filasim-native`, check mode, `"surface": true`): displacement and safety factor at
+  every corner of the working mesh.
 - **Principal stresses in the result picker**: σ₁ (max), σ₂ (mid) and σ₃ (min)
   join the Stress (MPa) group, ordered by value rather than magnitude — σ₁ is
   the maximum-tension field a textbook Kt and a max-normal-stress (brittle)

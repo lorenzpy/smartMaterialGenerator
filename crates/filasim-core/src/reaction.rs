@@ -65,6 +65,7 @@ pub fn is_support(kind: &BcKind) -> bool {
             | BcKind::Displacement(_, _)
             | BcKind::Cylindrical(_)
             | BcKind::Elastic(_)
+            | BcKind::PressOnly(_)
     )
 }
 
