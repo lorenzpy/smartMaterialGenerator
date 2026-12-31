@@ -30,6 +30,8 @@
 //!   one entry per triangle of the (binary) STL, in file order: the CAD face each
 //!   triangle belongs to. The faces then become the patches, and `select.faces`
 //!   can name them (e.g. the persistent face names of the CAD model).
+//! - `"compositeSkin": true` — walls and top/bottom shells thinner than a cell
+//!   count with their true share instead of whole cells (infill modes only).
 //! - `"mode": "check"` — no optimization: solve the model as given and report
 //!   displacement, compliance, per-load stiffness and support reactions
 //!   (re-checking a finished, trimmed part against the job's loads).
@@ -41,6 +43,12 @@
 //!   and `accelMmS2` apply to every case. The optimizer weighs the cases against
 //!   each other instead of adding their loads up; check mode solves each case on
 //!   its own and reports them under `cases`.
+//! - `"verifyCases": [...]` — same form as `loadCases`. After an infill
+//!   optimization the printable (binned) design is solved under each of them and
+//!   reported under `cases` with its safety factor. Default: the load cases.
+//!
+//! Every reported case carries `safety`: the lowest safety factor of the part
+//! (`sf`, capped at 10), where it is, and how much of it is mesh noise.
 
 use filasim_wasm::{take_last_error, Model, OptSink};
 use serde_json::{json, Value};
@@ -309,20 +317,20 @@ struct Case {
     bcs: Vec<Value>,
 }
 
-/// The job's load cases; a job without `loadCases` is one case.
-fn load_cases(job: &Value) -> Vec<Case> {
+/// The job's load cases under `key`; a job without them is one case.
+fn load_cases(job: &Value, key: &str) -> Vec<Case> {
     let common = job["bcs"].as_array().unwrap_or_else(|| fail("job needs `bcs`"));
     let accel = |v: &Value| v.get("accelMmS2").map(|a| v3(a, "accelMmS2"));
     let base = accel(job).unwrap_or([0.0; 3]);
-    let Some(list) = job.get("loadCases") else {
+    let Some(list) = job.get(key) else {
         return vec![Case { name: String::new(), weight: 1.0, accel: base, bcs: common.clone() }];
     };
-    let list = list.as_array().filter(|l| !l.is_empty()).unwrap_or_else(|| fail("loadCases: a non-empty list expected"));
+    let list = list.as_array().filter(|l| !l.is_empty()).unwrap_or_else(|| fail(format!("{key}: a non-empty list expected")));
     list.iter()
         .enumerate()
         .map(|(i, c)| {
             let own = c["bcs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let weight = c.get("weight").map_or(1.0, |w| w.as_f64().filter(|w| *w > 0.0).unwrap_or_else(|| fail(format!("loadCases[{i}]: weight must be > 0"))));
+            let weight = c.get("weight").map_or(1.0, |w| w.as_f64().filter(|w| *w > 0.0).unwrap_or_else(|| fail(format!("{key}[{i}]: weight must be > 0"))));
             Case {
                 name: c["name"].as_str().map_or_else(|| format!("case{}", i + 1), String::from),
                 weight,
@@ -399,7 +407,8 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     } else if let Some(c) = job["targetCells"].as_u64() {
         model.set_resolution(c as u32);
     }
-    let cases = load_cases(&job);
+    model.set_composite_skin(job["compositeSkin"].as_bool().unwrap_or(false));
+    let cases = load_cases(&job, "loadCases");
     model.clear_load_cases();
     for c in &cases {
         apply_case(&mut model, c, &face_names);
@@ -429,6 +438,10 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     sm["threads"] = json!(filasim_core::par::num_threads());
     sm["setupSeconds"] = json!(t0.elapsed().as_secs_f64() - secs);
     sm["driver"] = driver_info();
+    if !opts["solid"].as_bool().unwrap_or(false) {
+        let verify = if job.get("verifyCases").is_some() { load_cases(&job, "verifyCases") } else { cases };
+        sm["cases"] = verify.iter().map(|c| verify_case(&mut model, c, &face_names)).collect();
+    }
     std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
     for i in 0..model.region_count() {
         let name = format!("region{}_density{:.0}.stl", i, model.region_density(i) * 100.0);
@@ -537,12 +550,25 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
         "complianceNmm": stiff["complianceNmm"],
         "loads": stiff["loads"],
         "reactions": reactions,
+        "safety": safety(model),
         "solveSeconds": secs,
     });
     if !case.name.is_empty() {
         v["case"] = json!(case.name);
     }
     v
+}
+
+/// Solve the optimized design under one load case.
+fn verify_case(model: &mut Model, case: &Case, face_names: &[String]) -> Value {
+    apply_case(model, case, face_names);
+    let sol: Value = serde_json::from_str(&ok(model.solve_optimized(), "verify")).unwrap_or(Value::Null);
+    json!({ "case": case.name, "converged": sol["converged"], "maxDisplacement": sol["maxDisplacement"], "safety": safety(model) })
+}
+
+/// Lowest safety factor of the live solution against material and layer strength.
+fn safety(model: &Model) -> Value {
+    serde_json::from_str(&ok(model.criterion_sf("both"), "safety factor")).unwrap_or(Value::Null)
 }
 
 /// (closed?, volume mm³) of a triangle soup (9 floats per triangle): welds

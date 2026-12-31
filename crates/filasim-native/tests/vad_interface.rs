@@ -350,3 +350,47 @@ fn optimizer_weighs_load_cases_instead_of_adding_them() {
     eprintln!("height/width spread: z only {z_only:.3}, z and y {both:.3}");
     assert!(both < z_only, "{both} vs {z_only}");
 }
+
+#[test]
+fn safety_factor_matches_strength_over_stress() {
+    // Pulled along x with 10 MPa: 40 MPa strength give a factor of 4. The sideways free support keeps the stress even.
+    let d = beam_dir("safety");
+    let s = run_check(
+        &d,
+        json!({ "bcs": [
+            { "kind": "displacement", "select": { "faces": ["x0"] }, "axes": [true, false, false] },
+            { "kind": "elastic", "select": { "faces": ["y0"] }, "stiffnessNPerMm3": 0.001 },
+            { "kind": "elastic", "select": { "faces": ["z0"] }, "stiffnessNPerMm3": 0.001 },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [1000.0, 0, 0] } ] }),
+        1.0,
+        1.2,
+    );
+    // The lowest cell counts; at the loaded edges it lies a little above the mean stress, never below
+    let sf = s["safety"]["sf"].as_f64().unwrap();
+    assert!((3.6..=4.02).contains(&sf), "safety factor {sf}, by hand 4.0");
+}
+
+#[test]
+fn infill_design_is_recalculated_under_every_state() {
+    let d = beam_dir("verify");
+    let force = |f: f64| json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, f] }]);
+    let run = |voxel: f64| {
+        run_check(
+            &d,
+            json!({ "mode": "optimize", "compositeSkin": true, "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }],
+                    "loadCases": [{ "name": "aim", "bcs": force(-10.0) }],
+                    "verifyCases": [{ "name": "aim", "bcs": force(-10.0) }, { "name": "twice", "bcs": force(-20.0) }],
+                    "optimize": { "budgetPct": 20, "exponent": 1.34, "coeff": 0.69, "perimeters": 2, "lineWidth": 0.45, "topBottomLayers": 5, "layerHeight": 0.2, "baselines": false } }),
+            voxel,
+            1.2,
+        )
+    };
+    let s = run(1.25);
+    let u = |k: usize| s["cases"][k]["maxDisplacement"].as_f64().unwrap();
+    assert_eq!((&s["cases"][0]["case"], &s["cases"][1]["case"]), (&json!("aim"), &json!("twice")));
+    assert_close("twice the load", u(1), 2.0 * u(0));
+    assert_close("same design as reported", u(0), s["maxDisplacement"].as_f64().unwrap());
+    assert!(s["cases"][1]["safety"]["sf"].as_f64().unwrap() > 1.0);
+    // Walls count with their true share: the mass does not depend on the grid
+    assert_close("mass on a finer grid", run(1.0)["massGrams"].as_f64().unwrap(), s["massGrams"].as_f64().unwrap());
+}
