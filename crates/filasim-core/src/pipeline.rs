@@ -392,7 +392,6 @@ fn strength_eval(
     bc_excl: &[bool],
     surface: Option<&[[f32; 9]]>,
     u_primary: &[f64],
-    forces_primary: &[(u32, [f64; 3])],
 ) -> Result<(f64, Vec<f64>, Vec<f32>, Vec<bool>), OptimizeError> {
     let eps = build_eps(grid, skin, design_cells, skin_frac, x, eval_exp, eval_coeff);
     let mask = strength::criterion_mask(grid, design_cells, x, solid_mode, bc_excl);
@@ -402,12 +401,12 @@ fn strength_eval(
         Vec::new()
     };
     let mut folded: Vec<f32> = Vec::new();
-    let fold_step = |u64: &[f64], forces: &[(u32, [f64; 3])], folded: &mut Vec<f32>| -> f64 {
+    let fold_step = |u64: &[f64], folded: &mut Vec<f32>| -> f64 {
         let u: Vec<f32> = u64.iter().map(|&v| v as f32).collect();
         let cells = strength::sf_cells(grid, &u, settings.e0, settings.nu, &eps, &mask, spec);
         let mut sm = strength::smooth_masked(grid, &cells, &mask);
         if let Some(t) = surface {
-            crate::surfshell::lower_to_surface(grid, &u, forces, settings.e0, settings.nu, t, &mask, spec, &mut sm);
+            crate::surfshell::lower_to_surface(grid, &u, settings.e0, settings.nu, t, &mask, spec, &mut sm);
         }
         let crit = strength::sf_min(grid, &sm, &mask);
         if folded.is_empty() {
@@ -419,12 +418,12 @@ fn strength_eval(
         }
         crit
     };
-    let mut per_step = vec![fold_step(u_primary, forces_primary, &mut folded)];
+    let mut per_step = vec![fold_step(u_primary, &mut folded)];
     for (j, (p, _w)) in loads.extra.iter().enumerate() {
         let u_j = step_displacement(
             grid, levels, p, settings, eps.clone(), loads.extra_body(j), &vfrac,
         )?;
-        per_step.push(fold_step(&u_j, &p.forces, &mut folded));
+        per_step.push(fold_step(&u_j, &mut folded));
     }
     let crit_min = per_step.iter().copied().fold(f64::INFINITY, f64::min);
     Ok((crit_min, per_step, folded, mask))
@@ -521,7 +520,7 @@ pub fn run_optimization(
         status(PipelinePhase::SfEval);
         let (crit, steps, folded, mask) = strength_eval(
             grid, levels, settings, loads, &split.skin, &split.design, &split.skin_frac, &x_cap,
-            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, cfg.surface, &u_cap, &problem.forces,
+            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, cfg.surface, &u_cap,
         )?;
         sf_cap_crit = crit;
         sf_feasible = crit >= sg.target;
@@ -697,7 +696,7 @@ pub fn run_optimization(
             let (crit, steps, folded, mask) = strength_eval(
                 grid, levels, settings, loads, &result.skin_cells, &result.design_cells,
                 &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl,
-                cfg.surface, &u_b, &problem.forces,
+                cfg.surface, &u_b,
             )?;
             sf_trace.push((budget_k, crit));
             let feasible_now = crit >= sg.target;

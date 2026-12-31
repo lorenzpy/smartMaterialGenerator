@@ -1064,43 +1064,6 @@ fn cell_at(g: &VoxelGrid, p: [f64; 3]) -> Option<usize> {
     inside.then(|| (f[2] as usize * g.ny + f[1] as usize) * g.nx + f[0] as usize)
 }
 
-/// Surface stress in multiples of the local load per area below which a reading
-/// next to that load is not trusted.
-///
-/// The shell reading assumes a face free of load and needs a smooth displacement.
-/// At a screw head near the rim of a boss neither holds: with 1.5 mm cells the
-/// reading gave 2.0 times the head's pressure, with 0.6 mm cells 0.66 times, like
-/// the cells do on every grid. The error scales with that pressure, so bending
-/// under a broad load, many times larger than the load itself, still counts.
-const LOAD_NOISE: f64 = 5.0;
-/// Reach of that disturbance around a loaded node, in cells.
-const LOAD_REACH: usize = 2;
-
-/// Largest load per area (MPa) at the nodes within [`LOAD_REACH`] of each cell.
-fn load_near_cells(g: &VoxelGrid, forces: &[(u32, [f64; 3])]) -> Vec<f64> {
-    let (mx, my) = (g.nx + 1, g.ny + 1);
-    let mut at_node = std::collections::HashMap::<u32, [f64; 3]>::new();
-    for (n, f) in forces {
-        let sum = at_node.entry(*n).or_default();
-        (0..3).for_each(|d| sum[d] += f[d]);
-    }
-    let mut out = vec![0.0; g.cell_count()];
-    for (n, f) in at_node {
-        let n = n as usize;
-        let p = norm(f) / (g.h * g.h);
-        let span = |i: usize, m: usize| i.saturating_sub(LOAD_REACH)..(i + LOAD_REACH).min(m);
-        for z in span(n / (mx * my), g.nz) {
-            for y in span(n / mx % my, g.ny) {
-                for x in span(n % mx, g.nx) {
-                    let c = &mut out[(z * g.ny + y) * g.nx + x];
-                    *c = p.max(*c);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Lowers a per-cell safety factor to what the part's SURFACE reads.
 ///
 /// `strength::sf_cells` reads the middle of a cell. In bending the outermost
@@ -1116,15 +1079,11 @@ fn load_near_cells(g: &VoxelGrid, forces: &[(u32, [f64; 3])]) -> Vec<f64> {
 /// value. Elements `tris` must be about one cell large and free of
 /// needles ([`condition_sliced`] on the ORIGINAL mesh).
 ///
-/// `forces` are the node forces behind `u`; next to a concentrated load the cell
-/// value stands alone, see [`LOAD_NOISE`].
-///
 /// Returns the share of the scored surface that could not be read (thinner than
 /// about 1.5 cells, or slivers); there only the cell value stands.
 pub fn lower_to_surface(
     grid: &VoxelGrid,
     u: &[f32],
-    forces: &[(u32, [f64; 3])],
     e0: f64,
     nu: f64,
     tris: &[[f32; 9]],
@@ -1135,8 +1094,6 @@ pub fn lower_to_surface(
     let opts = ShellOpts { coarse_bending: COARSE_BENDING, ..ShellOpts::new(e0, nu, Some(*spec)) };
     let active = crate::solve::active_nodes(grid);
     let mut field = shell_stress(grid, u, &active, tris, &opts);
-    let load = load_near_cells(grid, forces);
-    let strength = spec.strength.max(spec.strength_z);
     let (mut unread, mut all) = (0.0, 0.0);
     // Cell below each element. Elements at a support leave the pool BEFORE the
     // smoothing, or their singular stress would spread to their neighbours
@@ -1151,18 +1108,13 @@ pub fn lower_to_surface(
             let at = |depth: f64| cell_at(grid, std::array::from_fn(|d| c[d] - depth * grid.h * cr[d] / l));
             let cell = (l > 0.0).then(|| [0.01, 0.5, 1.0].into_iter().find_map(|d| at(d).filter(|&c| grid.scale[c] > 0.0))).flatten();
             let scored = cell.filter(|&c| mask[c]);
-            let Some(c) = scored else {
-                *e = ShellTri::skipped();
-                return None;
-            };
-            all += 0.5 * l;
-            if !e.ok {
-                unread += 0.5 * l;
-            } else if load[c] > 0.0 {
-                let sf = scalar_of(e.sigma.map(f64::from), "sf", &opts);
-                if sf * LOAD_NOISE * load[c] > strength {
-                    *e = ShellTri::skipped();
+            if scored.is_some() {
+                all += 0.5 * l;
+                if !e.ok {
+                    unread += 0.5 * l;
                 }
+            } else {
+                *e = ShellTri::skipped();
             }
             scored
         })

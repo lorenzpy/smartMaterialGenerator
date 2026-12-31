@@ -5250,8 +5250,7 @@ impl Model {
     ) -> f64 {
         use filasim_core::surfshell as sh;
         let (tris, _) = sh::condition_sliced(&self.mesh_orig.tris, grid.h);
-        let forces = assemble(&self.mesh, grid, &self.bcs, None, &self.settings).map_or(Vec::new(), |a| a.problem.forces);
-        sh::lower_to_surface(grid, u, &forces, self.settings.e0, self.settings.nu, &tris, mask, spec, sf)
+        sh::lower_to_surface(grid, u, self.settings.e0, self.settings.nu, &tris, mask, spec, sf)
     }
 
     /// The §17/§20 criterion of ONE displacement field on the analysis grid:
