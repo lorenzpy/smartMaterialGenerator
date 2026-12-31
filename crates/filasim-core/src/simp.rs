@@ -122,6 +122,13 @@ pub struct OptimizeParams {
     pub self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
     pub overhang_deg: f64,
+    /// Heaviside projection of the filtered field (three-field scheme: design →
+    /// filter → projection), sharpened step by step. The solve then sees members
+    /// that are solid to their edge instead of a grey fringe that the threshold
+    /// cuts away afterwards. The result carries the field BEFORE the projection:
+    /// its 0.5 level is the same surface, but without the steps of the cells.
+    /// Solid mode only.
+    pub projection: bool,
     pub max_iter: usize,
 }
 
@@ -144,6 +151,7 @@ impl Default for OptimizeParams {
             retain_bc: true,
             self_support: false,
             overhang_deg: 45.0,
+            projection: false,
             max_iter: 40,
         }
     }
@@ -793,6 +801,20 @@ impl DensityFilter {
     }
 }
 
+/// Sharpness of the Heaviside projection, step by step (0 = off). Every step
+/// lasts until the design rests or [`PROJECTION_HOLD`] iterations have passed.
+const PROJECTION_STEPS: [f64; 5] = [0.0, 2.0, 4.0, 8.0, 16.0];
+const PROJECTION_HOLD: usize = 12;
+/// A sharpened design rests when its compliance stayed within 0.5 % this many iterations.
+const STILL: usize = 6;
+
+/// Smoothed Heaviside step at 0.5 and its derivative.
+#[inline]
+fn heaviside(x: f64, beta: f64) -> (f64, f64) {
+    let (edge, t) = ((0.5 * beta).tanh(), (beta * (x - 0.5)).tanh());
+    ((edge + t) / (2.0 * edge), beta * (1.0 - t * t) / (2.0 * edge))
+}
+
 /// Forward density projection: design variables → PRINTED densities. The
 /// linear density filter (min-member / anti-checkerboard) runs first into
 /// `x_tilde` (the filtered "blueprint", clamped to the printable band), then
@@ -806,9 +828,14 @@ fn project(
     x_phys: &mut [f64],
     floor: f64,
     cap: f64,
+    beta: f64,
+    slope: &mut [f64],
 ) {
     filter.apply(x, x_tilde);
-    for v in x_tilde.iter_mut() {
+    for (v, d) in x_tilde.iter_mut().zip(slope) {
+        if beta > 0.0 {
+            (*v, *d) = heaviside(*v, beta);
+        }
         *v = v.clamp(floor, cap);
     }
     match ss {
@@ -831,10 +858,17 @@ fn project_t(
     sens_phys: &[f64],
     sens_tilde: &mut [f64],
     sens: &mut [f64],
+    beta: f64,
+    slope: &[f64],
 ) {
     match ss {
         Some(s) => s.apply_t(x_tilde, sens_phys, sens_tilde),
         None => sens_tilde.copy_from_slice(sens_phys),
+    }
+    if beta > 0.0 {
+        for (s, d) in sens_tilde.iter_mut().zip(slope) {
+            *s *= d;
+        }
     }
     filter.apply_t(sens_tilde, sens);
 }
@@ -1183,9 +1217,18 @@ pub fn optimize_cached(
     let (ks_modes, ks_kappa) = freq_spec.resolved();
     let mut f1_hz = 0f64;
     let mut mode1: Vec<f64> = Vec::new();
+    let sharpen = params.projection && params.solid_mode;
+    // A warm start brings its layout along, so the grey steps can be skipped.
+    let mut step = if x0.is_some() { 2 } else { 0 };
+    let mut held = 0usize;
+    let mut beta = if sharpen { PROJECTION_STEPS[step] } else { 0.0 };
+    let mut past: Vec<f64> = Vec::new();
+    // Slope of the projection at this iteration's filtered field, for the transpose.
+    let mut slope = vec![1f64; x.len()];
     for it in 0..params.max_iter {
         iterations = it + 1;
-        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+        held += 1;
+        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
         let eps =
             build_eps(grid, &skin, &design_cells, &skin_frac, &x_phys, params.exponent, params.coeff);
         // Multi-load: the same stiffness goes into every group's hierarchy.
@@ -1270,7 +1313,14 @@ pub fn optimize_cached(
         // spend real solve effort — otherwise u (and the sensitivities)
         // keep creeping toward the true solution for tens of iterations and
         // the design never becomes stationary.
-        let (tol_i, cap_i) = if last_mean_change < 0.012 { (2e-4, 60) } else { (5e-4, 15) };
+        let (tol_i, cap_i) = if last_mean_change >= 0.012 {
+            (5e-4, 15)
+        } else if sharpen && step + 1 < PROJECTION_STEPS.len() {
+            // The next step moves the design again anyway
+            (5e-4, 25)
+        } else {
+            (2e-4, 60)
+        };
         // DESIGN §16 dec. 4: recompute the design-dependent self-weight from THIS
         // iteration's live density and inject it on top of the density-
         // independent RHS. `vfrac` is empty (and the whole body path skipped)
@@ -1387,7 +1437,7 @@ pub fn optimize_cached(
         inner_iters = inner.iterations;
         inner_residual = inner.rel_residual;
         } // end compliance arm
-        project_t(&filter, ss.as_ref(), &x_tilde, &sens_phys, &mut sens_tilde, &mut sens);
+        project_t(&filter, ss.as_ref(), &x_tilde, &sens_phys, &mut sens_tilde, &mut sens, beta, &slope);
         if !sym_partner.is_empty() {
             symmetrize(&mut sens, &sym_partner, &mut sym_buf);
         }
@@ -1430,7 +1480,7 @@ pub fn optimize_cached(
             }
             // Volume measured on the PRINTED densities (filter + self-support)
             // for consistency with what the solve and the export will see.
-            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
             for k in 0..x.len() {
                 mean_phys += w[k] * x_phys[k];
             }
@@ -1493,16 +1543,29 @@ pub fn optimize_cached(
         // warm-started solves creeps for many iterations, so the field
         // itself is the only honest signal. The iteration cap is a safety net.
         small_streak = if mean_change < 0.005 { small_streak + 1 } else { 0 };
-        if small_streak >= 2 && it >= 6 {
+        // Sharp edges keep a few boundary cells flipping for ever, so a sharpened
+        // design also rests once its compliance has stopped moving.
+        past.push(compliance);
+        let still = sharpen
+            && held >= STILL
+            && past[past.len() - STILL..].iter().all(|c| (c / compliance - 1.0).abs() < 0.005);
+        let rests = still || small_streak >= 2 && it >= 6;
+        if sharpen && step + 1 < PROJECTION_STEPS.len() {
+            if rests || held >= PROJECTION_HOLD {
+                step += 1;
+                (beta, held, small_streak) = (PROJECTION_STEPS[step], 0, 0);
+            }
+        } else if rests {
             converged = true;
             break;
         }
     }
+    beta = 0.0;
 
     // Final physical field — symmetrized AFTER the projection so the output
     // (and the bins/regions built from it) is exactly mirror-symmetric even
     // when the filter stencil isn't.
-    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
     if !sym_partner.is_empty() {
         symmetrize(&mut x_phys, &sym_partner, &mut sym_buf);
     }

@@ -217,9 +217,28 @@ const COLUMNS: usize = 12;
 /// Cells with a smaller share of material are left out there; they carry nothing and make the equations hard to solve.
 const SLIVER: f64 = 0.02;
 
+/// Triangles by the towers of cells along z they pass over, seen from above.
+pub(crate) fn towers(mesh: &crate::mesh::TriMesh, origin: [f64; 3], h: f64, n: [usize; 2]) -> Vec<Vec<u32>> {
+    let mut towers = vec![Vec::new(); n[0] * n[1]];
+    for (t, tri) in mesh.tris.iter().enumerate() {
+        let range = |axis: usize| {
+            let v = [tri[axis], tri[axis + 3], tri[axis + 6]].map(|v| (v as f64 - origin[axis]) / h);
+            let low = v[0].min(v[1]).min(v[2]).floor().max(0.0) as usize;
+            let high = v[0].max(v[1]).max(v[2]).floor();
+            low..if high < 0.0 { 0 } else { (high as usize + 1).min(n[axis]) }
+        };
+        for y in range(1) {
+            for x in range(0) {
+                towers[y * n[0] + x].push(t as u32);
+            }
+        }
+    }
+    towers
+}
+
 /// Height at which the line along z through `at` passes the triangle, and whether it enters the part there (1) or
 /// leaves it (-1).
-fn crossing(tri: &[f32; 9], at: [f64; 2]) -> Option<(f64, i32)> {
+pub(crate) fn crossing(tri: &[f32; 9], at: [f64; 2]) -> Option<(f64, i32)> {
     let v = |i: usize| [tri[3 * i] as f64, tri[3 * i + 1] as f64];
     // Both triangles at an edge compute it from the same end, so that the line hits exactly one of them
     let side = |a: [f64; 2], b: [f64; 2]| {
@@ -558,21 +577,7 @@ impl CutGeometry {
         inside: &(dyn Fn([f64; 3]) -> bool + Sync),
     ) -> Self {
         let (nx, ny, nz, h) = (grid.nx, grid.ny, grid.nz, grid.h);
-        // Triangles by the towers of cells they pass over
-        let mut towers: Vec<Vec<u32>> = vec![Vec::new(); nx * ny];
-        for (t, tri) in mesh.tris.iter().enumerate() {
-            let range = |axis: usize, n: usize| {
-                let v = [tri[axis], tri[axis + 3], tri[axis + 6]].map(|v| (v as f64 - grid.origin[axis]) / h);
-                let low = v[0].min(v[1]).min(v[2]).floor().max(0.0) as usize;
-                let high = v[0].max(v[1]).max(v[2]).floor();
-                low..if high < 0.0 { 0 } else { (high as usize + 1).min(n) }
-            };
-            for y in range(1, ny) {
-                for x in range(0, nx) {
-                    towers[y * nx + x].push(t as u32);
-                }
-            }
-        }
+        let towers = towers(mesh, grid.origin, h, [nx, ny]);
         let mut found: Vec<Vec<(u32, [f32; 27])>> = vec![Vec::new(); nx * ny];
         crate::par::map_indexed(&mut found, |tower| {
             if towers[tower].is_empty() {

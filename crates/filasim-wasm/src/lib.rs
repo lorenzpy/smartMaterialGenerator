@@ -287,6 +287,10 @@ struct OptimizeOpts {
     /// density-filter radius; 0 = off (numerical floor only). Resolved on the
     /// JS side (defaults to 2× line width when the user leaves it on "auto").
     min_member_mm: f64,
+    /// Solid mode: sharpen the field step by step (`OptimizeParams::projection`).
+    projection: bool,
+    /// Iteration cap.
+    max_iter: usize,
 }
 
 impl Default for OptimizeOpts {
@@ -318,6 +322,8 @@ impl Default for OptimizeOpts {
             top_bottom_layers: 5,
             layer_height: 0.2,
             min_member_mm: 0.0,
+            projection: false,
+            max_iter: 80,
         }
     }
 }
@@ -7432,6 +7438,24 @@ impl Model {
         n
     }
 
+    /// The optimized density field on its grid: (cells per axis, cell size,
+    /// corner, density per cell). Load and support cells count as 1, void as 0.
+    #[allow(clippy::type_complexity)]
+    pub fn density_field(&self) -> Result<([usize; 3], f64, [f64; 3], Vec<f32>), JsValue> {
+        let opt = self.opt.as_ref().ok_or_else(|| err("no optimization result"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let mut field = vec![0f32; grid.cell_count()];
+        for (&c, &x) in opt.design_cells.iter().zip(&opt.x_cont) {
+            field[c as usize] = x as f32;
+        }
+        if opt.solid {
+            for &c in &opt.anchor_cells {
+                field[c as usize] = 1.0;
+            }
+        }
+        Ok(([grid.nx, grid.ny, grid.nz], grid.h, grid.origin, field))
+    }
+
     /// Smooth, fine-resolution surface of the optimized shape (Part Topo result):
     /// the continuous density field is re-extracted on a lattice `refine`× finer
     /// than the FE grid, smoothed, then decimated to `tolerance_mm`.
@@ -7634,7 +7658,8 @@ impl Model {
             // Cap is a safety net; the change-based convergence criterion
             // normally stops the loop earlier. Raised from 40 — complex parts
             // can still be moving at 40.
-            max_iter: 80,
+            projection: opts.projection,
+            max_iter: opts.max_iter.clamp(1, 1000),
             ..Default::default()
         };
 

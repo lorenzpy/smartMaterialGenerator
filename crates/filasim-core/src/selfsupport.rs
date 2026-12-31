@@ -37,7 +37,7 @@ const EPS_SMIN: f64 = 1e-4;
 /// less of the P-norm's upward bias), at the cost of a stiffer gradient.
 const P_SMAX: f64 = 40.0;
 /// Cap on the lateral support reach (cells) so the per-cell support stencil
-/// `(2·reach+1)²` stays cheap on very shallow angles.
+/// (a disc of `reach` cells) stays cheap on very shallow angles.
 const MAX_REACH: i64 = 6;
 
 /// Lateral support reach in cells for the self-supporting angle `deg`, measured
@@ -115,6 +115,11 @@ impl SelfSupportFilter {
             let mut full = false;
             for dy in -reach..=reach {
                 for dx in -reach..=reach {
+                    // A round reach: with the full square a diagonal slope could
+                    // lean √2 times as far, 55° instead of 45°.
+                    if dx * dx + dy * dy > reach * reach {
+                        continue;
+                    }
                     let x = cx as i64 + dx;
                     let y = cy as i64 + dy;
                     if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {

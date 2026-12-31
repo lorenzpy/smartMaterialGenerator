@@ -390,6 +390,33 @@ fn apply_case(model: &mut Model, case: &Case, face_names: &[String]) {
     }
 }
 
+/// Material, grid and load cases of the job on a fresh model; `cells` overrides the job's resolution.
+fn prepare(model: &mut Model, job: &Value, cases: &[Case], face_names: &[String], cells: Option<u64>) {
+    let m = &job["material"];
+    let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
+    model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
+    if let Some(c) = cells {
+        model.set_resolution(c as u32);
+    } else if let Some(h) = job["voxelSizeMm"].as_f64() {
+        model.set_voxel_size(h);
+    } else if let Some(c) = job["targetCells"].as_u64() {
+        model.set_resolution(c as u32);
+    }
+    model.set_composite_skin(job["compositeSkin"].as_bool().unwrap_or(false));
+    model.set_exact_boundary(job["exactBoundary"].as_bool().unwrap_or(false));
+    model.clear_load_cases();
+    for c in cases {
+        apply_case(model, c, face_names);
+        if cases.len() > 1 {
+            model.add_load_case(c.weight);
+        }
+    }
+    if cases.len() > 1 {
+        // The optimizer verifies the design against the live setup: the first case.
+        apply_case(model, &cases[0], face_names);
+    }
+}
+
 fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     let job: Value = serde_json::from_str(&std::fs::read_to_string(job_path).unwrap_or_else(|e| fail(format!("{}: {e}", job_path.display()))))
         .unwrap_or_else(|e| fail(format!("job file: {e}")));
@@ -399,28 +426,8 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     let face_map = job["faceMap"].as_str().map(|f| base.join(f));
     let t0 = Instant::now();
     let (mut model, face_names) = load_model(&model_path, face_map.as_deref());
-    let m = &job["material"];
-    let num = |k: &str, d: f64| m[k].as_f64().unwrap_or(d);
-    model.set_material(num("e0", 2000.0), num("nu", 0.35), num("density", 1.2), num("strength", 40.0), num("strengthZ", 28.0), m["shearStrengthZ"].as_f64());
-    if let Some(h) = job["voxelSizeMm"].as_f64() {
-        model.set_voxel_size(h);
-    } else if let Some(c) = job["targetCells"].as_u64() {
-        model.set_resolution(c as u32);
-    }
-    model.set_composite_skin(job["compositeSkin"].as_bool().unwrap_or(false));
-    model.set_exact_boundary(job["exactBoundary"].as_bool().unwrap_or(false));
     let cases = load_cases(&job, "loadCases");
-    model.clear_load_cases();
-    for c in &cases {
-        apply_case(&mut model, c, &face_names);
-        if cases.len() > 1 {
-            model.add_load_case(c.weight);
-        }
-    }
-    if cases.len() > 1 {
-        // The optimizer verifies the design against the live setup: the first case.
-        apply_case(&mut model, &cases[0], &face_names);
-    }
+    prepare(&mut model, &job, &cases, &face_names, None);
     std::fs::write(out_dir.join("job.json"), serde_json::to_string_pretty(&job).unwrap()).unwrap();
     if job["mode"].as_str() == Some("check") {
         check_run(&mut model, &model_path, &job, &cases, &face_names, out_dir, t0);
@@ -432,6 +439,13 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     let vox: Value = serde_json::from_str(&ok(model.voxel_info(), "voxelize")).unwrap_or(Value::Null);
     eprintln!("grid: {vox}");
     let t_opt = Instant::now();
+    // Coarse to fine: the layout forms on few cells, the fine grid only refines it.
+    if let Some(cells) = job["coarseCells"].as_u64() {
+        let (mut coarse, _) = load_model(&model_path, face_map.as_deref());
+        prepare(&mut coarse, &job, &cases, &face_names, Some(cells));
+        ok(coarse.optimize_with(&opts.to_string(), &sink), "optimize coarse");
+        eprintln!("coarse start: {} cells filled", model.warm_start_from(&coarse));
+    }
     let summary = ok(model.optimize_with(&opts.to_string(), &sink), "optimize");
     let secs = t_opt.elapsed().as_secs_f64();
     let mut sm: Value = serde_json::from_str(&summary).unwrap_or(Value::Null);
@@ -455,7 +469,14 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
             eprintln!("note: no shape.stl ({})", take_last_error());
         }
     }
-    if let Some(ex) = job.get("export") {
+    if let Some(name) = job["export"]["field"].as_str() {
+        let (n, h, corner, field) = ok(model.density_field(), "density field");
+        let data: Vec<u8> = field.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(out_dir.join(name), data).unwrap_or_else(|e| fail(format!("{name}: {e}")));
+        sm["field"] = json!({ "file": name, "cells": n, "h": h, "corner": corner });
+        std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
+    }
+    if let Some(ex) = job.get("export").filter(|ex| ex["formats"].as_array().is_none_or(|f| !f.is_empty())) {
         let t_ex = Instant::now();
         let thr = ex["threshold"].as_f64().unwrap_or(0.5);
         let refine = ex["refine"].as_u64().unwrap_or(2) as usize;
