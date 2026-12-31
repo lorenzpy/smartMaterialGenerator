@@ -44,7 +44,11 @@ fn quad(out: &mut Vec<Tri>, a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], 
 
 /// Box [0,L]×[0,B]×[0,H], outward normals. Faces: x0 x1 y0 y1 z0 z1.
 fn beam() -> (Vec<Tri>, Vec<&'static str>) {
-    let (l, b, h) = (L, B, H);
+    beam_of(L, B, H)
+}
+
+/// [`beam`] with other dimensions.
+fn beam_of(l: f64, b: f64, h: f64) -> (Vec<Tri>, Vec<&'static str>) {
     let p = |x: f64, y: f64, z: f64| [x, y, z];
     let mut t = Vec::new();
     quad(&mut t, p(0., 0., 0.), p(0., 0., h), p(0., b, h), p(0., b, 0.), 0); // x0 (-x)
@@ -349,6 +353,32 @@ fn optimizer_weighs_load_cases_instead_of_adding_them() {
     let (_, both) = run(json!([{ "bcs": force([0., 0., -10.]) }, { "bcs": force([0., 10., 0.]) }]));
     eprintln!("height/width spread: z only {z_only:.3}, z and y {both:.3}");
     assert!(both < z_only, "{both} vs {z_only}");
+}
+
+#[test]
+fn displacement_with_exact_boundary_follows_the_thickness() {
+    // Thickness and cell mostly do not fit each other. Without the exact boundary the error then depends on where the
+    // surface happens to cut the cells.
+    let (l, b) = (80.0, 10.0);
+    for (t, voxel) in [(3.0, 1.2), (3.5, 1.7), (5.0, 1.7), (5.0, 2.0), (7.0, 2.0), (7.0, 2.12)] {
+        let d = workdir(&format!("exact_{t}_{voxel}"));
+        let (tris, names) = beam_of(l, b, t);
+        write_model(&d, &tris, &names);
+        let force = t.powi(3) / 50.0;
+        let s = run_check(
+            &d,
+            json!({ "exactBoundary": true, "bcs": [
+                { "kind": "fixed", "select": { "faces": ["x0"] } },
+                { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -force] } ] }),
+            voxel,
+            1.2,
+        );
+        assert_eq!(s["converged"], true);
+        let ratio = s["maxSurfaceDisplacement"].as_f64().unwrap()
+            / tip_force(force, l, b * t.powi(3) / 12.0, b * t, kappa_rect());
+        eprintln!("thickness {t}, cell {voxel}: {ratio:.3} of beam theory");
+        assert!((0.88..=1.05).contains(&ratio), "thickness {t}, cell {voxel}: {ratio:.3} of beam theory");
+    }
 }
 
 #[test]

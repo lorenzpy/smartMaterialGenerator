@@ -1949,12 +1949,14 @@ impl Model {
                 asm.problem
             }
         };
-        if self.exact_boundary && !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
+        let usable = |c: &SolverCache| self.cut_geometry.is_some() && c.same_constraints(&problem);
+        if self.exact_boundary && !self.solver_cache.as_ref().is_some_and(usable) {
             use filasim_core::cutcell::{CutGeometry, CutStiffness};
             if self.cut_geometry.is_none() {
                 let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh_orig);
-                let inside = |q: [f64; 3]| bvh.winding_number(q).abs() >= 0.5;
-                self.cut_geometry = Some(CutGeometry::build(grid, &inside, 2));
+                self.cut_geometry = Some(CutGeometry::of_mesh(grid, &self.mesh_orig, &|q| {
+                    bvh.winding_number(q).abs() >= 0.5
+                }));
             }
             let geometry = self.cut_geometry.as_ref().unwrap();
             let s = &self.settings;
@@ -1971,7 +1973,8 @@ impl Model {
                 }
             }
         }
-        let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, &self.settings, eps, self.settings.tol, self.settings.max_iter)
+        let s = &self.settings;
+        let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, s, eps, s.tol, s.max_iter)
             .map_err(err)?
             .into_solution(grid);
         let out = serde_json::json!({

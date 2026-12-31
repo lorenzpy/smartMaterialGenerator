@@ -212,6 +212,32 @@ fn box_moments(lo: [f64; 3], hi: [f64; 3]) -> CellMoments {
     m
 }
 
+/// Lines per cell and direction in [`CutGeometry::of_mesh`].
+const COLUMNS: usize = 12;
+
+/// Height at which the line along z through `at` passes the triangle, and whether it enters the part there (1) or
+/// leaves it (-1).
+fn crossing(tri: &[f32; 9], at: [f64; 2]) -> Option<(f64, i32)> {
+    let v = |i: usize| [tri[3 * i] as f64, tri[3 * i + 1] as f64];
+    // Both triangles at an edge compute it from the same end, so that the line hits exactly one of them
+    let side = |a: [f64; 2], b: [f64; 2]| {
+        let cross = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0]);
+        if a <= b {
+            cross(a, b)
+        } else {
+            -cross(b, a)
+        }
+    };
+    let w = [side(v(1), v(2)), side(v(2), v(0)), side(v(0), v(1))];
+    let positive = w.iter().all(|&w| w > 0.0);
+    if !positive && !w.iter().all(|&w| w < 0.0) {
+        return None;
+    }
+    let z = (0..3).map(|i| w[i] * tri[3 * i + 2] as f64).sum::<f64>() / w.iter().sum::<f64>();
+    // Seen from above a triangle that runs counter-clockwise faces up: the line leaves the part
+    Some((z, if positive { -1 } else { 1 }))
+}
+
 /// Geometric moments of `cell ∩ part`, by adaptive octree subdivision.
 ///
 /// `origin` is the cell's minimum corner in world space and `h` its edge;
@@ -238,9 +264,6 @@ pub fn cut_moments(
     acc
 }
 
-/// Share of a box by which the sampled corners lie inside it.
-const PULL: f64 = 0.02;
-
 fn subdivide(
     world: &dyn Fn([f64; 3]) -> [f64; 3],
     inside: &dyn Fn([f64; 3]) -> bool,
@@ -249,15 +272,13 @@ fn subdivide(
     depth: u32,
     acc: &mut CellMoments,
 ) {
-    // 8 corners + centre: enough to detect a boundary crossing at this scale. The corners are pulled in a little, because
-    // a face of the part often lies exactly on a face of the box, where inside and outside are a matter of rounding.
-    let pull = |a: f64, b: f64| a + PULL * (b - a);
+    // 8 corners + centre: enough to detect a boundary crossing at this scale.
     let mut n_in = 0u32;
     for i in 0..8 {
         let q = [
-            if i & 1 == 0 { pull(lo[0], hi[0]) } else { pull(hi[0], lo[0]) },
-            if i & 2 == 0 { pull(lo[1], hi[1]) } else { pull(hi[1], lo[1]) },
-            if i & 4 == 0 { pull(lo[2], hi[2]) } else { pull(hi[2], lo[2]) },
+            if i & 1 == 0 { lo[0] } else { hi[0] },
+            if i & 2 == 0 { lo[1] } else { hi[1] },
+            if i & 4 == 0 { lo[2] } else { hi[2] },
         ];
         if inside(world(q)) {
             n_in += 1;
@@ -524,6 +545,88 @@ impl CutGeometry {
         Self { cells: cut.into_iter().zip(moments).filter(|(_, m)| m[0] > 0.0).collect() }
     }
 
+    /// [`Self::build`] for a triangle mesh, about a hundred times faster on a part of 100 000 triangles: [`COLUMNS`]²
+    /// lines per cell run through the part along z, and every length inside it counts with its exact ends.
+    ///
+    /// Takes in every solid cell that is not completely full. `inside` is asked only along lines on which the mesh is not closed.
+    pub fn of_mesh(
+        grid: &crate::voxel::VoxelGrid,
+        mesh: &crate::mesh::TriMesh,
+        inside: &(dyn Fn([f64; 3]) -> bool + Sync),
+    ) -> Self {
+        let (nx, ny, nz, h) = (grid.nx, grid.ny, grid.nz, grid.h);
+        // Triangles by the towers of cells they pass over
+        let mut towers: Vec<Vec<u32>> = vec![Vec::new(); nx * ny];
+        for (t, tri) in mesh.tris.iter().enumerate() {
+            let range = |axis: usize, n: usize| {
+                let v = [tri[axis], tri[axis + 3], tri[axis + 6]].map(|v| (v as f64 - grid.origin[axis]) / h);
+                let low = v[0].min(v[1]).min(v[2]).floor().max(0.0) as usize;
+                let high = v[0].max(v[1]).max(v[2]).floor();
+                low..if high < 0.0 { 0 } else { (high as usize + 1).min(n) }
+            };
+            for y in range(1, ny) {
+                for x in range(0, nx) {
+                    towers[y * nx + x].push(t as u32);
+                }
+            }
+        }
+        let mut found: Vec<Vec<(u32, [f32; 27])>> = vec![Vec::new(); nx * ny];
+        crate::par::map_indexed(&mut found, |tower| {
+            if towers[tower].is_empty() {
+                return Vec::new();
+            }
+            let (cx, cy) = (tower % nx, tower / nx);
+            let mut moments = vec![[0f64; 27]; nz];
+            let mut crossings: Vec<(f64, i32)> = Vec::new();
+            for line in 0..COLUMNS * COLUMNS {
+                let low = [line % COLUMNS, line / COLUMNS].map(|i| 2.0 * i as f64 / COLUMNS as f64 - 1.0);
+                let high = low.map(|v| v + 2.0 / COLUMNS as f64);
+                // A little off the middle, so that a line does not run exactly through the edge of two triangles
+                let middle = |a: usize, cell: usize, off: f64| {
+                    grid.origin[a] + (cell as f64 + 0.25 * (low[a] + high[a]) + 0.5 + off) * h
+                };
+                let at = [middle(0, cx, 1.234_567e-5), middle(1, cy, 2.718_281e-5)];
+                crossings.clear();
+                crossings.extend(towers[tower].iter().filter_map(|&t| crossing(&mesh.tris[t as usize], at)));
+                crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut add = |cz: usize, from: f64, to: f64| {
+                    let part = box_moments([low[0], low[1], from], [high[0], high[1], to]);
+                    moments[cz].iter_mut().zip(part).for_each(|(m, p)| *m += p);
+                };
+                if crossings.iter().map(|c| c.1).sum::<i32>() != 0 {
+                    for k in 0..nz * COLUMNS {
+                        let from = 2.0 * (k % COLUMNS) as f64 / COLUMNS as f64 - 1.0;
+                        if inside([at[0], at[1], grid.origin[2] + (k as f64 + 0.5) / COLUMNS as f64 * h]) {
+                            add(k / COLUMNS, from, from + 2.0 / COLUMNS as f64);
+                        }
+                    }
+                    continue;
+                }
+                let mut depth = 0;
+                for pair in crossings.windows(2) {
+                    depth += pair[0].1;
+                    if depth == 0 {
+                        continue;
+                    }
+                    let [from, to] =
+                        [pair[0].0, pair[1].0].map(|z| ((z - grid.origin[2]) / h).clamp(0.0, nz as f64));
+                    for cz in from as usize..(to.ceil() as usize).min(nz) {
+                        let local = |z: f64| 2.0 * (z - cz as f64).clamp(0.0, 1.0) - 1.0;
+                        add(cz, local(from), local(to));
+                    }
+                }
+            }
+            let cells = moments.iter().enumerate().map(|(cz, m)| ((cz * ny + cy) * nx + cx, m));
+            cells
+                .filter(|(ci, m)| grid.scale[*ci] > 0.0 && m[0] > 0.0 && (m[0] < 8.0 - 1e-6 || grid.scale[*ci] < 1.0))
+                .map(|(ci, m)| (ci as u32, m.map(|m| m as f32)))
+                .collect()
+        });
+        let mut cells: Vec<_> = found.into_iter().flatten().collect();
+        cells.sort_unstable_by_key(|c| c.0);
+        Self { cells }
+    }
+
     pub fn len(&self) -> usize {
         self.cells.len()
     }
@@ -786,6 +889,39 @@ mod tests {
             cg.bytes() as f64 / 1024.0,
             per_cell
         );
+    }
+
+    /// Lines through the mesh must find the same shapes as asking point by point, here on a sphere and on a plate that
+    /// ends within a layer of cells.
+    #[test]
+    fn lines_through_the_mesh_give_the_volume_of_every_cell() {
+        use crate::mesh::primitives;
+        use crate::voxel::VoxelGrid;
+
+        let closed = |_: [f64; 3]| -> bool { panic!("the mesh is closed") };
+        let mesh = primitives::sphere([0.0; 3], 8.0, 96, 48);
+        let grid = VoxelGrid::voxelize(&mesh, 1.0);
+        let bvh = crate::bvh::WindingBvh::build(&mesh);
+        let slow = CutGeometry::build(&grid, &|q| bvh.winding_number(q).abs() >= 0.5, 5);
+        let fast = CutGeometry::of_mesh(&grid, &mesh, &closed);
+        for (ci, m) in &slow.cells {
+            if let Some(f) = fast.get(*ci as usize) {
+                let worst = m.iter().zip(f).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(worst < 0.15, "cell {ci}: moments differ by {worst} of 8");
+            }
+        }
+        let volume = |g: &CutGeometry, grid: &VoxelGrid| -> f64 {
+            (0..grid.cell_count()).map(|ci| g.occupancy(ci).unwrap_or(grid.scale[ci] as f64)).sum::<f64>()
+        };
+        // The grid leaves out cells with next to no material, so a little is missing and nothing may be added
+        let share = volume(&fast, &grid) / mesh.volume().abs();
+        assert!((0.98..1.001).contains(&share), "{share} of the volume");
+
+        let plate = primitives::boxx([0.0; 3], [10.0, 10.0, 1.4]);
+        let grid = VoxelGrid::voxelize(&plate, 1.0);
+        let thin = CutGeometry::of_mesh(&grid, &plate, &closed);
+        let v = volume(&thin, &grid);
+        assert!((v / 140.0 - 1.0).abs() < 1e-3, "{v} instead of 140 mm³");
     }
 
     /// THE SAFETY TEST for the solver wiring: if every "cut" cell is actually
