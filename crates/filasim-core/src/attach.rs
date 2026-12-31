@@ -60,6 +60,10 @@ pub enum BcKind {
     /// artificially stiffened and the support-edge stress singularity of a
     /// Fixed patch is spread out physically.
     Elastic(f64),
+    /// Support that only pushes, like a wall: springs of a bedding modulus in N/mm³ along the outward normal, no hold
+    /// sideways. The springs that would pull are taken out by [`crate::onesided`]; whoever solves the assembled problem
+    /// without it treats the wall as glued on.
+    PressOnly(f64),
     /// Total force vector (N), split equally over attached nodes.
     Force([f64; 3]),
     /// Pressure (MPa), applied as total force -p * (sum of selected area vectors).
@@ -326,6 +330,19 @@ pub fn assemble(
                             }
                         }
                     }
+                }
+            }
+            BcKind::PressOnly(k_wall) => {
+                let w = area_weights(mesh, &sel, &nodes, grid, false);
+                for (i, &n) in nodes.iter().enumerate() {
+                    let k = k_wall.max(0.0) * w[i];
+                    let p = node_pos(n);
+                    let normal = unit_normal(&sub_mesh.tris[sub_bvh.closest_triangle(p).0 as usize]);
+                    if k <= 0.0 || normal == [0.0; 3] {
+                        continue;
+                    }
+                    problem.springs.push((n, normal, k));
+                    constraints.push(ConstraintDir { pos: p, dir: normal });
                 }
             }
             BcKind::Elastic(k_found) => {
