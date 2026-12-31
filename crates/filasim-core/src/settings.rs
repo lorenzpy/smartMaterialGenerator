@@ -334,7 +334,7 @@ impl<'a> Sweep<'a> {
         let converged = primary.stats.converged;
         let max_disp = max_norm(&primary.u);
 
-        let mut sf_steps = vec![self.sf_crit(&primary.u, &eps)];
+        let mut sf_steps = vec![self.sf_crit(&primary.u, &self.problem.forces, &eps)];
         for (j, (p, _w)) in self.loads.extra.iter().enumerate() {
             let u_j = step_displacement(
                 self.grid,
@@ -347,7 +347,7 @@ impl<'a> Sweep<'a> {
             )
             .map_err(OptimizeError::Solve)?;
             self.solves += 1;
-            sf_steps.push(self.sf_crit(&u_j, &eps));
+            sf_steps.push(self.sf_crit(&u_j, &p.forces, &eps));
         }
         let sf = sf_steps.iter().copied().fold(f64::INFINITY, f64::min);
         let candidate = Candidate {
@@ -372,7 +372,7 @@ impl<'a> Sweep<'a> {
     }
 
     /// The §17 criterion chain on one load step's displacement field.
-    fn sf_crit(&self, u64s: &[f64], eps: &[f32]) -> f64 {
+    fn sf_crit(&self, u64s: &[f64], forces: &[(u32, [f64; 3])], eps: &[f32]) -> f64 {
         let u: Vec<f32> = u64s.iter().map(|&v| v as f32).collect();
         let cells = strength::sf_cells(
             self.grid,
@@ -386,7 +386,7 @@ impl<'a> Sweep<'a> {
         let mut sm = strength::smooth_masked(self.grid, &cells, &self.mask);
         if let Some(t) = self.cfg.surface {
             let (e0, nu) = (self.settings.e0, self.settings.nu);
-            crate::surfshell::lower_to_surface(self.grid, &u, e0, nu, t, &self.mask, &self.cfg.spec, &mut sm);
+            crate::surfshell::lower_to_surface(self.grid, &u, forces, e0, nu, t, &self.mask, &self.cfg.spec, &mut sm);
         }
         strength::sf_min(self.grid, &sm, &self.mask)
     }

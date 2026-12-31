@@ -459,6 +459,44 @@ fn safety_factor_follows_the_true_thickness_and_direction() {
 }
 
 #[test]
+fn safety_factor_under_a_screw_head_does_not_depend_on_the_grid() {
+    // Boss of 8 mm held in its 5.5 mm bore, pressed on both sides by a ring 10/5.5 mm with 800 N, about 15 MPa, and
+    // hardly wider than the ring. On a fine grid the largest stress is 0.66 of the pressure; read at the dented
+    // surface it came out as 1.96 with 1.51 mm cells.
+    let (h, n) = (8.0, 48);
+    let mut tris = Vec::new();
+    let at = |r: f64, k: usize, z: f64| {
+        let (sin, cos) = (2.0 * PI * k as f64 / n as f64).sin_cos();
+        [r * cos, r * sin, z]
+    };
+    for k in 0..n {
+        for (r0, r1, low, high) in [(2.75, 5.0, 1, 2), (5.0, 5.3, 3, 3)] {
+            quad(&mut tris, at(r0, k, h), at(r1, k, h), at(r1, k + 1, h), at(r0, k + 1, h), high);
+            quad(&mut tris, at(r0, k, 0.0), at(r0, k + 1, 0.0), at(r1, k + 1, 0.0), at(r1, k, 0.0), low);
+        }
+        quad(&mut tris, at(2.75, k, 0.0), at(2.75, k, h), at(2.75, k + 1, h), at(2.75, k + 1, 0.0), 0);
+        quad(&mut tris, at(5.3, k, 0.0), at(5.3, k + 1, 0.0), at(5.3, k + 1, h), at(5.3, k, h), 3);
+    }
+    let d = workdir("screw_head");
+    write_model(&d, &tris, &["bore", "far end", "head", "rest"]);
+    for voxel in [1.51, 1.25, 1.0, 0.6] {
+        let s = run_check(
+            &d,
+            json!({ "exactBoundary": true,
+                    "material": { "e0": E, "nu": NU, "density": 1.2, "strength": 40, "strengthZ": 40 },
+                    "bcs": [{ "kind": "fixed", "select": { "faces": ["bore"] } },
+                            { "kind": "force", "select": { "faces": ["head"] }, "force": [0, 0, -800] },
+                            { "kind": "force", "select": { "faces": ["far end"] }, "force": [0, 0, 800] }] }),
+            voxel,
+            1.2,
+        );
+        let stress = 40.0 / s["safety"]["sf"].as_f64().unwrap() / 14.6;
+        eprintln!("cell {voxel}: {stress:.2} of the pressure at {}", s["safety"]["worst"]);
+        assert!((0.5..=0.8).contains(&stress), "cell {voxel}: {stress:.2} of the pressure");
+    }
+}
+
+#[test]
 fn lightest_infill_aims_at_the_factor_it_reports() {
     let d = beam_dir("lightest");
     let force = json!([{ "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -30] }]);
