@@ -10,6 +10,9 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Sharp shape layouts** (`filasim-native`, `"optimize": {"projection": true}`): the filtered field is projected step by
+  step, so the solve sees members that are solid to their edge. `coarseCells` lets the layout form on a coarse grid
+  first; `"export": {"field": "density.bin", "formats": []}` writes the density field instead of a mesh.
 - **Press-only supports** (`filasim-native`, check mode): BC kind `press_only`, a wall that pushes but
   never pulls and does not hold sideways. The nodes that would pull are released and the case is solved
   again until nothing changes; within 1.3 % of the hand calculation of a gaping joint. A part that lifts
