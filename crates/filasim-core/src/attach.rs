@@ -578,6 +578,14 @@ pub fn point_mass_lumping(mesh: &TriMesh, grid: &VoxelGrid, bcs: &[BcSpec]) -> V
     out
 }
 
+/// Pitch of the load samples, in cells. A node on the rim of a loaded face owns
+/// half a cell of it, so the pitch must be well below that: at 0.5 along
+/// the longest edge single nodes were off by up to 52 %, and a rod in plain
+/// tension read 1.4 times its stress in the corners of the loaded end.
+const SAMPLE_PITCH: f64 = 0.1;
+/// Upper bound of samples along one triangle edge (200 cells at full pitch).
+const SAMPLE_MAX: usize = 2000;
+
 /// Sample selected triangles on a sub-cell lattice; route each sample's area
 /// share to the nearest attached node. `f(node_slot, tri_index, sample_area)`.
 fn sample_selection<F: FnMut(usize, u32, f64)>(
@@ -604,9 +612,9 @@ fn sample_selection<F: FnMut(usize, u32, f64)>(
     let mut leftover_tris: Vec<(u32, f64)> = Vec::new();
     for &ti in sel {
         let t = &mesh.tris[ti as usize];
-        let a = [t[0] as f64, t[1] as f64, t[2] as f64];
-        let b = [t[3] as f64, t[4] as f64, t[5] as f64];
-        let c = [t[6] as f64, t[7] as f64, t[8] as f64];
+        let mut a = [t[0] as f64, t[1] as f64, t[2] as f64];
+        let mut b = [t[3] as f64, t[4] as f64, t[5] as f64];
+        let mut c = [t[6] as f64, t[7] as f64, t[8] as f64];
         let av = crate::mesh::triangle_area_vector(t);
         let area = ((av[0] as f64).powi(2) + (av[1] as f64).powi(2) + (av[2] as f64).powi(2))
             .sqrt();
@@ -616,12 +624,20 @@ fn sample_selection<F: FnMut(usize, u32, f64)>(
         let edge = |p: [f64; 3], q: [f64; 3]| {
             ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
         };
-        let longest = edge(a, b).max(edge(b, c)).max(edge(c, a));
-        let m = ((longest / (0.5 * h)).ceil() as usize).clamp(1, 48);
-        let sample_area = area / (m * m) as f64;
-        for i in 0..m {
-            for j in 0..m {
-                let (mut u, mut v) = ((i as f64 + 0.5) / m as f64, (j as f64 + 0.5) / m as f64);
+        // Span the lattice from the corner opposite the longest edge, so a long
+        // thin triangle takes few samples
+        let (ab, bc, ca) = (edge(a, b), edge(b, c), edge(c, a));
+        if ab >= bc && ab >= ca {
+            std::mem::swap(&mut a, &mut c);
+        } else if ca >= bc {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let count = |len: f64| ((len / (SAMPLE_PITCH * h)).ceil() as usize).clamp(1, SAMPLE_MAX);
+        let (mu, mv) = (count(edge(a, b)), count(edge(a, c)));
+        let sample_area = area / (mu * mv) as f64;
+        for i in 0..mu {
+            for j in 0..mv {
+                let (mut u, mut v) = ((i as f64 + 0.5) / mu as f64, (j as f64 + 0.5) / mv as f64);
                 if u + v > 1.0 {
                     u = 1.0 - u;
                     v = 1.0 - v;
@@ -634,7 +650,12 @@ fn sample_selection<F: FnMut(usize, u32, f64)>(
                 let gx = ((p[0] - grid.origin[0]) / h).round() as i64;
                 let gy = ((p[1] - grid.origin[1]) / h).round() as i64;
                 let gz = ((p[2] - grid.origin[2]) / h).round() as i64;
-                // Nearest attached node within an expanding neighborhood.
+                // The rounded node is the nearest of all; only where it is not
+                // attached, search an expanding neighborhood.
+                if let Some(&slot) = node_of(gx, gy, gz).and_then(|n| slot_of.get(&n)) {
+                    f(slot, ti, sample_area);
+                    continue;
+                }
                 let mut best: Option<(usize, f64)> = None;
                 for radius in [1i64, 2] {
                     for dz in -radius..=radius {
@@ -1126,6 +1147,31 @@ mod tests {
         let side: Vec<u32> = (0..2 * SEGS as u32).collect();
         let top: Vec<u32> = (3 * SEGS as u32..4 * SEGS as u32).collect();
         (mesh, side, top)
+    }
+
+    /// An even pull must load every node by its share of the face: full inside,
+    /// half on an edge, a quarter in a corner.
+    #[test]
+    fn a_flat_face_loads_its_rim_by_half() {
+        let mesh = primitives::boxx([0.0; 3], [10.0; 3]);
+        let top: Vec<u32> = (0..mesh.tris.len() as u32)
+            .filter(|&i| [2, 5, 8].iter().all(|&k| mesh.tris[i as usize][k] == 10.0))
+            .collect();
+        let (grid, _) = pad_for_levels(&VoxelGrid::voxelize(&mesh, 1.0), SolveSettings::default().max_levels);
+        let bcs = vec![BcSpec { kind: BcKind::Force([0.0, 0.0, 100.0]), tris: top }];
+        let asm = assemble(&mesh, &grid, &bcs, None, &SolveSettings::default()).unwrap();
+        let (mx, my) = (grid.nx + 1, grid.ny + 1);
+        let mut worst = 0.0f64;
+        for (n, f) in &asm.problem.forces {
+            let n = *n as usize;
+            let p = [
+                grid.origin[0] + (n % mx) as f64 * grid.h,
+                grid.origin[1] + (n / mx % my) as f64 * grid.h,
+            ];
+            let share: f64 = p.iter().map(|&x| if x < 0.01 || x > 9.99 { 0.5 } else { 1.0 }).product();
+            worst = worst.max((f[2] / share - 1.0).abs());
+        }
+        assert!(worst < 0.05, "node load off by {:.0} %", 100.0 * worst);
     }
 
     #[test]
