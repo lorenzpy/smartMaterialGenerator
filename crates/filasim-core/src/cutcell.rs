@@ -214,6 +214,8 @@ fn box_moments(lo: [f64; 3], hi: [f64; 3]) -> CellMoments {
 
 /// Lines per cell and direction in [`CutGeometry::of_mesh`].
 const COLUMNS: usize = 12;
+/// Cells with a smaller share of material are left out there; they carry nothing and make the equations hard to solve.
+const SLIVER: f64 = 0.02;
 
 /// Height at which the line along z through `at` passes the triangle, and whether it enters the part there (1) or
 /// leaves it (-1).
@@ -548,9 +550,10 @@ impl CutGeometry {
     /// [`Self::build`] for a triangle mesh, about a hundred times faster on a part of 100 000 triangles: [`COLUMNS`]²
     /// lines per cell run through the part along z, and every length inside it counts with its exact ends.
     ///
-    /// Takes in every solid cell that is not completely full. `inside` is asked only along lines on which the mesh is not closed.
+    /// Writes the exact share of material of every cell into `grid` and takes in the cells that are not completely full,
+    /// also those too empty for the voxelizer: on a 5 mm beam they are the outer 3 % of the thickness. `inside` is asked only along lines on which the mesh is not closed.
     pub fn of_mesh(
-        grid: &crate::voxel::VoxelGrid,
+        grid: &mut crate::voxel::VoxelGrid,
         mesh: &crate::mesh::TriMesh,
         inside: &(dyn Fn([f64; 3]) -> bool + Sync),
     ) -> Self {
@@ -616,15 +619,23 @@ impl CutGeometry {
                     }
                 }
             }
-            let cells = moments.iter().enumerate().map(|(cz, m)| ((cz * ny + cy) * nx + cx, m));
-            cells
-                .filter(|(ci, m)| grid.scale[*ci] > 0.0 && m[0] > 0.0 && (m[0] < 8.0 - 1e-6 || grid.scale[*ci] < 1.0))
-                .map(|(ci, m)| (ci as u32, m.map(|m| m as f32)))
-                .collect()
+            let cells = moments.iter().enumerate().map(|(cz, m)| (((cz * ny + cy) * nx + cx) as u32, m));
+            cells.filter(|(_, m)| m[0] >= 8.0 * SLIVER).map(|(ci, m)| (ci, m.map(|m| m as f32))).collect()
         });
+        grid.scale.fill(0.0);
         let mut cells: Vec<_> = found.into_iter().flatten().collect();
+        cells.retain(|(ci, m)| {
+            let full = m[0] > 8.0 - 1e-5;
+            grid.scale[*ci as usize] = if full { 1.0 } else { m[0] / 8.0 };
+            !full
+        });
         cells.sort_unstable_by_key(|c| c.0);
         Self { cells }
+    }
+
+    /// Element matrices of the cut cells for the solid material of `s`.
+    pub fn stiffness(&self, grid: &crate::voxel::VoxelGrid, s: &crate::solve::SolveSettings) -> CutStiffness {
+        CutStiffness::build(self, grid.cell_count(), s.e0, s.nu, grid.h)
     }
 
     pub fn len(&self) -> usize {
@@ -892,7 +903,7 @@ mod tests {
     }
 
     /// Lines through the mesh must find the same shapes as asking point by point, here on a sphere and on a plate that
-    /// ends within a layer of cells.
+    /// reaches 8 % into its last layer of cells.
     #[test]
     fn lines_through_the_mesh_give_the_volume_of_every_cell() {
         use crate::mesh::primitives;
@@ -900,28 +911,25 @@ mod tests {
 
         let closed = |_: [f64; 3]| -> bool { panic!("the mesh is closed") };
         let mesh = primitives::sphere([0.0; 3], 8.0, 96, 48);
-        let grid = VoxelGrid::voxelize(&mesh, 1.0);
+        let mut grid = VoxelGrid::voxelize(&mesh, 1.0);
         let bvh = crate::bvh::WindingBvh::build(&mesh);
         let slow = CutGeometry::build(&grid, &|q| bvh.winding_number(q).abs() >= 0.5, 5);
-        let fast = CutGeometry::of_mesh(&grid, &mesh, &closed);
+        let fast = CutGeometry::of_mesh(&mut grid, &mesh, &closed);
         for (ci, m) in &slow.cells {
             if let Some(f) = fast.get(*ci as usize) {
                 let worst = m.iter().zip(f).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
                 assert!(worst < 0.15, "cell {ci}: moments differ by {worst} of 8");
             }
         }
-        let volume = |g: &CutGeometry, grid: &VoxelGrid| -> f64 {
-            (0..grid.cell_count()).map(|ci| g.occupancy(ci).unwrap_or(grid.scale[ci] as f64)).sum::<f64>()
-        };
-        // The grid leaves out cells with next to no material, so a little is missing and nothing may be added
-        let share = volume(&fast, &grid) / mesh.volume().abs();
-        assert!((0.98..1.001).contains(&share), "{share} of the volume");
+        // Only cells with next to no material may be missing
+        let share = grid.solid_volume() / mesh.volume().abs();
+        assert!((0.998..1.001).contains(&share), "{share} of the volume");
 
-        let plate = primitives::boxx([0.0; 3], [10.0, 10.0, 1.4]);
-        let grid = VoxelGrid::voxelize(&plate, 1.0);
-        let thin = CutGeometry::of_mesh(&grid, &plate, &closed);
-        let v = volume(&thin, &grid);
-        assert!((v / 140.0 - 1.0).abs() < 1e-3, "{v} instead of 140 mm³");
+        let plate = primitives::boxx([0.0; 3], [10.0, 10.0, 1.08]);
+        let mut grid = VoxelGrid::voxelize(&plate, 1.0);
+        assert_eq!(CutGeometry::of_mesh(&mut grid, &plate, &closed).len(), 100);
+        let v = grid.solid_volume();
+        assert!((v / 108.0 - 1.0).abs() < 1e-3, "{v} instead of 108 mm³");
     }
 
     /// THE SAFETY TEST for the solver wiring: if every "cut" cell is actually

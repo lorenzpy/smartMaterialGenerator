@@ -548,7 +548,7 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
         "converged": sol["converged"],
         "relResidual": sol["relResidual"],
         "maxDisplacement": sol["maxDisplacement"],
-        "maxSurfaceDisplacement": surface_displacement(model),
+        "maxSurfaceDisplacement": ok(model.max_surface_displacement(), "displacement"),
         "complianceNmm": stiff["complianceNmm"],
         "loads": stiff["loads"],
         "reactions": reactions,
@@ -559,13 +559,6 @@ fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
         v["case"] = json!(case.name);
     }
     v
-}
-
-/// Largest displacement on the surface of the part. The corners of the grid around it lie partly outside the material,
-/// where a barely filled cell says nothing about the part.
-fn surface_displacement(model: &Model) -> f64 {
-    let u = ok(model.vertex_displacements(), "displacements");
-    u.chunks_exact(3).map(|v| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max)
 }
 
 /// Solve the optimized design under one load case.

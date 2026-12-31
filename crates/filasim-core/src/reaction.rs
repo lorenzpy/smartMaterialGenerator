@@ -33,6 +33,7 @@
 //! part (a part pushed down reports an upward reaction). Summed over all
 //! supports it balances the applied loads: `Σ R = −Σ F_applied`.
 
+use crate::cutcell::CutStiffness;
 use crate::attach::{Assembled, BcKind, BcSpec};
 use crate::fem::{ke_hex, ke_hex_c, NODE_OFFSETS};
 use crate::solve::SolveSettings;
@@ -73,7 +74,7 @@ pub fn is_support(kind: &BcKind) -> bool {
 /// `grid`'s node dimensions), `eps_solid` the per-cell SOLID stiffness share
 /// the solve used (`grid.scale` for a plain solid solve), and `ti` the infill
 /// weights + tensor ratios when the solve ran anisotropic (DESIGN §22) —
-/// `None` otherwise. `asm` must be assembled from the same `bcs` on the same
+/// `None` otherwise. `cut` holds the matrices of the cut cells if the solve used them. `asm` must be assembled from the same `bcs` on the same
 /// grid with the same settings (spring stiffnesses must match the solve).
 pub fn support_reactions(
     grid: &VoxelGrid,
@@ -82,6 +83,7 @@ pub fn support_reactions(
     u: &[f32],
     eps_solid: &[f32],
     ti: Option<(&[f32], &TiRatios)>,
+    cut: Option<&CutStiffness>,
     settings: &SolveSettings,
 ) -> Vec<Option<BcReaction>> {
     let h = grid.h;
@@ -183,6 +185,18 @@ pub fn support_reactions(
                     ul[3 * m + d] = u[3 * nn + d] as f64;
                 }
             }
+            if let Some((ke, _)) = cut.and_then(|c| c.get(ci)) {
+                // Relative to one corner, as in the solve: the f32 matrix only nearly gives no force under a shift
+                for j in (0..24).rev() {
+                    ul[j] -= ul[j % 3];
+                }
+                // Balances the others, so read the first corner from their sum
+                let force = |row: usize| (0..24).map(|j| ke[row][j] as f64 * ul[j]).sum::<f64>();
+                for (d, o) in out.iter_mut().enumerate() {
+                    *o += if l > 0 { force(3 * l + d) } else { -(1..8).map(|m| force(3 * m + d)).sum::<f64>() };
+                }
+                continue;
+            }
             for d in 0..3 {
                 let row = 3 * l + d;
                 let mut s = 0.0;
@@ -277,7 +291,7 @@ mod tests {
         let (grid, levels) = pad_for_levels(&grid0, settings.max_levels);
         let asm = assemble(mesh, &grid, &bcs, None, &settings).unwrap();
         let sol = solve_nodes(&grid, levels, &asm.problem, &settings).unwrap();
-        support_reactions(&grid, &bcs, &asm, &sol.u, &grid.scale, None, &settings)
+        support_reactions(&grid, &bcs, &asm, &sol.u, &grid.scale, None, None, &settings)
     }
 
     /// Global equilibrium: the fixed support's reaction balances the applied

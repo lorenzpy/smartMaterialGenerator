@@ -14,7 +14,7 @@ use filasim_core::pipeline::{smooth_regions, solid_keep_bins};
 use filasim_core::segment::{body_count, segment, Segmentation};
 use filasim_core::simp::OptimizeParams;
 use filasim_core::solve::{
-    active_nodes, pad_for_levels, solve_cached, solve_nodes_cached, SolveSettings, Solution, SolverCache,
+    active_nodes, pad_for_levels, solve_cached, SolveSettings, Solution, SolverCache,
 };
 use filasim_core::stress::{
     cell_field_cut, cell_field_eigen, cut_normals, material_factor, recover_nodal,
@@ -660,7 +660,7 @@ pub struct Model {
     /// Solid solves integrate the cells at the surface over the material really inside them (`cutcell`), see
     /// `set_exact_boundary`.
     exact_boundary: bool,
-    /// Shape of the cut cells of the current grid, computed when first needed.
+    /// Shape of the cut cells of the current grid with `exact_boundary`.
     cut_geometry: Option<filasim_core::cutcell::CutGeometry>,
     /// Smoothed stress display: result fields are recovered to the nodes
     /// (volume-averaged) and sampled at the true surface, instead of painting
@@ -1543,8 +1543,12 @@ impl Model {
     pub fn set_exact_boundary(&mut self, on: bool) {
         if on != self.exact_boundary {
             self.exact_boundary = on;
+            self.settings.consistent_loads = on;
+            self.checked_solid = None;
+            self.grid = None;
             self.solver_cache = None;
             self.solution = None;
+            self.opt = None;
         }
     }
 
@@ -1740,9 +1744,13 @@ impl Model {
         if grid.solid_count() == 0 {
             return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
         }
-        let (padded, levels) = pad_for_levels(&grid, self.settings.max_levels);
+        let (mut padded, levels) = pad_for_levels(&grid, self.settings.max_levels);
+        self.cut_geometry = self.exact_boundary.then(|| {
+            let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh_orig);
+            let inside = |q: [f64; 3]| bvh.winding_number(q).abs() >= 0.5;
+            filasim_core::cutcell::CutGeometry::of_mesh(&mut padded, &self.mesh_orig, &inside)
+        });
         self.grid = Some((padded, levels));
-        self.cut_geometry = None;
         self.gap_scan = None; // §28.6: scanned against the grid it was made for
         Ok(())
     }
@@ -1949,30 +1957,15 @@ impl Model {
                 asm.problem
             }
         };
-        let usable = |c: &SolverCache| self.cut_geometry.is_some() && c.same_constraints(&problem);
-        if self.exact_boundary && !self.solver_cache.as_ref().is_some_and(usable) {
-            use filasim_core::cutcell::{CutGeometry, CutStiffness};
-            if self.cut_geometry.is_none() {
-                let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh_orig);
-                self.cut_geometry = Some(CutGeometry::of_mesh(grid, &self.mesh_orig, &|q| {
-                    bvh.winding_number(q).abs() >= 0.5
-                }));
-            }
-            let geometry = self.cut_geometry.as_ref().unwrap();
-            let s = &self.settings;
-            let mut cache = SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
-            cache.set_cut(CutStiffness::build(geometry, grid.cell_count(), s.e0, s.nu, grid.h));
-            self.solver_cache = Some(cache);
-        }
-        let mut eps = filasim_core::solve::grid_eps(grid);
-        if let Some(geometry) = self.cut_geometry.as_ref().filter(|_| self.exact_boundary) {
-            // The element matrix is divided by the exact share of material, so the sampled share must not stay in eps
-            for (ci, e) in eps.iter_mut().enumerate() {
-                if let Some(share) = geometry.occupancy(ci) {
-                    *e = share as f32;
-                }
+        if let Some(geometry) = &self.cut_geometry {
+            if !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
+                let s = &self.settings;
+                let mut cache = SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
+                cache.set_cut(geometry.stiffness(grid, s));
+                self.solver_cache = Some(cache);
             }
         }
+        let eps = filasim_core::solve::grid_eps(grid);
         let s = &self.settings;
         let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, s, eps, s.tol, s.max_iter)
             .map_err(err)?
@@ -2684,6 +2677,31 @@ impl Model {
     pub fn vertex_displacements(&self) -> Result<Vec<f32>, JsValue> {
         let sol = self.solution.as_ref().ok_or_else(|| err("no solution — call solve() first"))?;
         Ok(map_displacements(&self.mesh, sol))
+    }
+
+    /// Largest displacement (mm) on the surface of the part, not at the corners of the grid around it: these lie partly
+    /// outside the material, and one that holds on to next to nothing says nothing about the part.
+    pub fn max_surface_displacement(&self) -> Result<f64, JsValue> {
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution — call solve() first"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let size = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let mut largest: f64 = 0.0;
+        for t in &self.mesh.tris {
+            let normal = filasim_core::attach::unit_normal(t);
+            let middle: [f64; 3] = std::array::from_fn(|d| (0..3).map(|v| t[3 * v + d] as f64).sum::<f64>() / 3.0);
+            for v in 0..3 {
+                // A little inside the triangle, so that the cell below belongs to this face also at an edge of the part
+                let p = std::array::from_fn(|d| t[3 * v + d] as f64 + 0.01 * (middle[d] - t[3 * v + d] as f64));
+                let u = match filasim_core::attach::corner_shares(grid, p, normal).filter(|_| self.exact_boundary) {
+                    Some(corners) => std::array::from_fn(|d| {
+                        corners.iter().map(|&(n, share)| share * sol.u[3 * n as usize + d] as f64).sum()
+                    }),
+                    None => sol.sample_displacement(p),
+                };
+                largest = largest.max(size(u));
+            }
+        }
+        Ok(largest)
     }
 
     /// Snapshot the CURRENT live solution under `id` so the Results view can
@@ -3547,6 +3565,9 @@ impl Model {
                 }
                 _ => (total, None),
             };
+        // Only the plain solid solve works with the exact cells
+        let cut = self.cut_geometry.as_ref().filter(|_| self.solution_eps.is_none() && ti.is_none());
+        let cut = cut.map(|g| g.stiffness(grid, &self.settings));
         let reactions = filasim_core::reaction::support_reactions(
             grid,
             &self.bcs,
@@ -3554,6 +3575,7 @@ impl Model {
             &sol.u,
             eps_solid,
             ti,
+            cut.as_ref(),
             &self.settings,
         );
         let items: Vec<serde_json::Value> = reactions
