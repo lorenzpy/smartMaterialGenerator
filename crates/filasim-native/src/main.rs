@@ -481,6 +481,11 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     sm["threads"] = json!(filasim_core::par::num_threads());
     sm["setupSeconds"] = json!(t0.elapsed().as_secs_f64() - secs);
     sm["driver"] = driver_info();
+    // Before the cases are verified: setting their loads drops the design and its regions with it
+    for i in 0..model.region_count() {
+        let name = format!("region{}_density{:.0}.stl", i, model.region_density(i) * 100.0);
+        write_stl(&out_dir.join(name), &model.region_positions(i), &model.region_indices(i));
+    }
     if !opts["solid"].as_bool().unwrap_or(false) {
         let verify = if job.get("verifyCases").is_some() { load_cases(&job, "verifyCases") } else { cases };
         // Setting the loads of a case drops the design, so the other grid takes it over first
@@ -500,10 +505,6 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
         }
     }
     std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
-    for i in 0..model.region_count() {
-        let name = format!("region{}_density{:.0}.stl", i, model.region_density(i) * 100.0);
-        write_stl(&out_dir.join(name), &model.region_positions(i), &model.region_indices(i));
-    }
     if opts["solid"].as_bool().unwrap_or(false) {
         if let Ok(b) = model.export_solid_stl() {
             std::fs::write(out_dir.join("shape.stl"), b).unwrap();

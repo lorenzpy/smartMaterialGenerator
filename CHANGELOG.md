@@ -171,6 +171,7 @@ compatibility or simulation results; patch releases are fixes only.
     micro-timings and a nested-start probe. `mg.rs` records the negative results.
 
 ### Fixed
+- Infill zones (`region*.stl`) were never written when the design was verified under its load cases (`filasim-native`).
 - Self-weight of an infill design solved under further load cases used the mass of the solid part (`filasim-native`).
 - **A pressure load drew no glyph in the setup view** — it was the only load
   with nothing but a face tint to show for itself: no marker, no value label,

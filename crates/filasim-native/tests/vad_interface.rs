@@ -632,6 +632,9 @@ fn infill_design_is_judged_on_a_second_grid() {
     };
     // Taken over to equal cells nothing may change
     let same = run(1.25, json!([]));
+    // The zones are what gets printed, so they must come out beside the numbers
+    let zones = std::fs::read_dir(d.join("out")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("region")).count();
+    assert!(zones > 0 && Some(zones as u64) == same["regionCount"].as_u64(), "{zones} zone files: {same}");
     for k in ["/maxDisplacement", "/safety/sf", "/safety/sfLocal"] {
         let value = |v: &Value| v["cases"][0].pointer(k).and_then(Value::as_f64).unwrap();
         assert!((value(&same["secondGrid"]) / value(&same) - 1.0).abs() < 1e-5, "{k}: {same}");
