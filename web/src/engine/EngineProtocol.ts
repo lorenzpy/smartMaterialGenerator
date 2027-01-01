@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 //! Single source of truth for the main-thread ⇄ engine-worker protocol.
 //! `EngineRequests` maps each op name to the payload that accompanies

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `filasim-native` — runs a filaSim optimization job headless on all CPU cores.
+//! `filasim-native` — runs a smartMaterialGenerator optimization job headless on all CPU cores.
 //!
 //! ```text
 //! filasim-native info <model.stl|3mf>          # bbox, triangles, faces

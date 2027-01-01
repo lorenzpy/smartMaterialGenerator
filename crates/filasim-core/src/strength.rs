@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! Strength criterion for the SF-target optimization goal (DESIGN §17).
 //!

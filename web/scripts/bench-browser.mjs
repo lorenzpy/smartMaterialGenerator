@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 // Headless Chromium, with the production threaded WASM module in a dedicated
 // worker. Each sample has its own page, memory and Rayon pool.
@@ -43,7 +44,7 @@ const server = createServer(async (req, res) => {
   try {
     if (req.url === "/") {
       res.setHeader("Content-Type", "text/html");
-      return res.end("<!doctype html><title>filaSim benchmark</title>");
+      return res.end("<!doctype html><title>smartMaterialGenerator benchmark</title>");
     }
     if (values.voxel && req.url === "/fixture.stl") {
       res.setHeader("Content-Type", "application/octet-stream");

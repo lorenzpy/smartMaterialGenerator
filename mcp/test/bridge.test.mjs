@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // End-to-end test of the MCP server with a fake app: real MCP client over stdio,
 // real WebSocket to the bridge. Run: node test/bridge.test.mjs
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -19,7 +20,7 @@ const PORT = 20000 + Math.floor(Math.random() * 20000);
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [fileURLToPath(new URL("../server.mjs", import.meta.url))],
-  env: { ...process.env, FILASIM_PORT: String(PORT), FILASIM_TIMEOUT_MS: "2000", FILASIM_SILENCE_MS: "1500", FILASIM_EXPORT_DIR: exportDir },
+  env: { ...process.env, SMG_PORT: String(PORT), SMG_TIMEOUT_MS: "2000", SMG_SILENCE_MS: "1500", SMG_EXPORT_DIR: exportDir },
   stderr: "pipe",
 });
 transport.stderr?.on("data", (d) => process.stderr.write("[srv] " + d));
@@ -46,7 +47,7 @@ assert.match(text(r), /not connected/);
 const calls = [];
 const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
 await new Promise((res, rej) => { ws.on("open", res); ws.on("error", rej); });
-ws.send(JSON.stringify({ hello: "filasim" }));
+ws.send(JSON.stringify({ hello: "smartmaterialgenerator" }));
 ws.on("message", (raw) => {
   const m = JSON.parse(String(raw));
   calls.push(m);

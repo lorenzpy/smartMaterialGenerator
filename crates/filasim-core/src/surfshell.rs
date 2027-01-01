@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! SURFACE-SHELL stress (DESIGN §27.6) — read the stress on the exact CAD
 //! surface instead of on the voxel staircase.

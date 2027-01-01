@@ -1,6 +1,6 @@
 # filasim-native
 
-Headless, multi-core driver for the filaSim optimizer. Same engine as the browser
+Headless, multi-core driver for smartMaterialGenerator, a modified version of filaSim. Same engine as the browser
 build (it links `filasim-wasm` as a library), without the browser: all CPU cores
 (limit with `RAYON_NUM_THREADS`), no 4 GB WASM memory limit, JSON job in, files out.
 

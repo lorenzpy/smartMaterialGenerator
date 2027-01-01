@@ -164,6 +164,16 @@ export class Model {
         wasm.model_add_moment(this.__wbg_ptr, ptr0, len0, mx, my, mz);
     }
     /**
+     * Support that only pushes, like a wall; bedding modulus in N/mm³. Only [`Model::solve`] knows it.
+     * @param {Uint32Array} tris
+     * @param {number} k
+     */
+    add_press_only(tris, k) {
+        const ptr0 = passArray32ToWasm0(tris, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.model_add_press_only(this.__wbg_ptr, ptr0, len0, k);
+    }
+    /**
      * @param {Uint32Array} tris
      * @param {number} mpa
      */
@@ -289,6 +299,20 @@ export class Model {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Take out pieces that neither carry a load nor are held, if all of them together are at most `share` of the solid
+     * cells: a shred that hangs on a neck thinner than a cell says nothing about the part. Returns the cells taken out.
+     * For the command line; the editor shows such islands instead.
+     * @param {number} share
+     * @returns {number}
+     */
+    drop_idle_islands(share) {
+        const ret = wasm.model_drop_idle_islands(this.__wbg_ptr, share);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
     }
     /**
      * Project 3MF with part + modifiers for the chosen slicer flavor:
@@ -702,6 +726,18 @@ export class Model {
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
+    }
+    /**
+     * Largest displacement (mm) on the surface of the part, not at the corners of the grid around it: these lie partly
+     * outside the material, and one that holds on to next to nothing says nothing about the part.
+     * @returns {number}
+     */
+    max_surface_displacement() {
+        const ret = wasm.model_max_surface_displacement(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0];
     }
     /**
      * Number of mesh objects found in the imported file (UI warns when >1).
@@ -1388,6 +1424,15 @@ export class Model {
         wasm.model_set_composite_skin(this.__wbg_ptr, on);
     }
     /**
+     * Exact boundary cells for the plain solid solve on/off. Without it a cell cut by the surface counts as evenly
+     * filled with a share of the material, which puts it too far outside: thin walls that are no multiple of the
+     * cell come out too stiff in bending. Costs time per grid, so it is meant for displacements that must be right.
+     * @param {boolean} on
+     */
+    set_exact_boundary(on) {
+        wasm.model_set_exact_boundary(this.__wbg_ptr, on);
+    }
+    /**
      * Re-extract the EXPORTED geometry from the CONTINUOUS optimized field at a
      * new isosurface density `threshold` (0..1) — the post-run "fine-tune how
      * the part looks" knob. SOLID mode rebuilds the single body (with the
@@ -1482,6 +1527,32 @@ export class Model {
      */
     set_snap_wall(wall_mm) {
         wasm.model_set_snap_wall(this.__wbg_ptr, wall_mm);
+    }
+    /**
+     * Solid mode: the material inside this closed body (STL, coordinates of the part) stays, e.g. the eye of a hook that
+     * is added to the shape afterwards in any case. Without it the layout would not know that mass and stiffness.
+     * @param {Uint8Array} stl
+     */
+    set_solid_body(stl) {
+        const ptr0 = passArray8ToWasm0(stl, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_set_solid_body(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Cylinders the slicer fills completely (material clamped by screws), 8 numbers
+     * each: base point, axis, radius, height in mm. Infill modes only.
+     * @param {Float64Array} rods
+     */
+    set_solid_rods(rods) {
+        const ptr0 = passArrayF64ToWasm0(rods, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_set_solid_rods(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Surface recovery on/off (see the `surface_recovery` field). Pure
@@ -1714,6 +1785,21 @@ export class Model {
         var v2 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v2;
+    }
+    /**
+     * The live solution at every corner of the working mesh (order of [`Model::positions`]): displacement in mm and
+     * safety factor just below the surface, 4 floats per corner. Where the criterion does not score (beside rigid
+     * supports) the factor is NaN.
+     * @returns {Float32Array}
+     */
+    surface_result() {
+        const ret = wasm.model_surface_result(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * Rigid-transform the part in place: p' = R·p + t with `m` =

@@ -1,13 +1,13 @@
-# filaSim MCP server — an AI places the supports and loads
+# smartMaterialGenerator MCP server — an AI places the supports and loads
 
 Lets an AI assistant (Claude Desktop, Claude Code, any MCP client) drive the whole
-filaSim pipeline: **import a model (and a Fusion load case), set supports, forces,
+smartMaterialGenerator pipeline: **import a model (and a Fusion load case), set supports, forces,
 pressures and moments, verify with an analysis, optimize the infill, export** — and
 get the **stiffness values** back as plain numbers. It cannot change any other
 setting of the app.
 
 ```
-AI client <-- stdio (MCP) --> filasim-mcp <-- ws://127.0.0.1:8765 --> filaSim (browser)
+AI client <-- stdio (MCP) --> smartmaterialgenerator-mcp <-- ws://127.0.0.1:8765 --> smartMaterialGenerator (browser)
 ```
 
 The server listens **only on 127.0.0.1**. The app connects *out* to it, and only when
@@ -23,7 +23,7 @@ cd mcp && npm install
 Register it with your client, for example Claude Code:
 
 ```bash
-claude mcp add filasim -- node /ABSOLUTE/PATH/TO/smartMaterialGenerator/mcp/server.mjs
+claude mcp add smartmaterialgenerator -- node /ABSOLUTE/PATH/TO/smartMaterialGenerator/mcp/server.mjs
 ```
 
 or in a `.mcp.json` / Claude Desktop config:
@@ -31,10 +31,10 @@ or in a `.mcp.json` / Claude Desktop config:
 ```json
 {
   "mcpServers": {
-    "filasim": {
+    "smartmaterialgenerator": {
       "command": "node",
       "args": ["/ABSOLUTE/PATH/TO/smartMaterialGenerator/mcp/server.mjs"],
-      "env": { "FILASIM_PORT": "8765" }
+      "env": { "SMG_PORT": "8765" }
     }
   }
 }
@@ -67,7 +67,7 @@ The port is remembered in the browser.
 | `run_multi_material` | optimize where each material goes; returns share per material, compliance, max displacement, failure risk, single-material baselines |
 | `list_loads` / `remove_load` / `clear_loads` | inspect and edit |
 | `check_setup` | supports and loads present, net force, warnings (no support, implausible magnitude) |
-| `import_model` | load a `.stl`, `.3mf`, `.step`/`.stp` or `.filasim` file from this computer |
+| `import_model` | load a `.stl`, `.3mf`, `.step`/`.stp` or `.smg`/`.filasim` file from this computer |
 | `import_load_case` | apply a Fusion `.sdz` (supports, forces, moments, material) to the loaded STEP |
 | `run_analysis` | verify the setup with a static solve; returns the stiffness report (below) |
 | `run_optimization` | optimize infill/shape for the loads and verify it; returns mass, levels, stiffness vs. solid/uniform |
@@ -131,14 +131,14 @@ assistant calls `get_model`, `list_faces` (normalNear ±Z), `add_support`,
   including ones you set by hand.
 - One app tab is connected at a time (the newest wins).
 - Long steps (import, analysis, optimization, export) report progress about every 4 s
-  and only time out when the app goes silent for `FILASIM_SILENCE_MS` (2 min).
+  and only time out when the app goes silent for `SMG_SILENCE_MS` (2 min).
   Optimizing a large part can take hours; the MCP client must allow long calls.
-- Files: imports accept only .stl/.3mf/.step/.stp/.filasim/.sdz up to 300 MB (optionally
-  restricted to `FILASIM_IMPORT_DIRS`); exports are written only into the export folder
-  `FILASIM_EXPORT_DIR` (default `~/filasim-exports`), file names are sanitized.
+- Files: imports accept only .stl/.3mf/.step/.stp/.smg/.filasim/.sdz up to 300 MB (optionally
+  restricted to `SMG_IMPORT_DIRS`); exports are written only into the export folder
+  `SMG_EXPORT_DIR` (default `~/smartmaterialgenerator-exports`), file names are sanitized.
 - Multi-step load cases: the report covers the solution currently in the app.
-- Environment: `FILASIM_PORT` (default 8765), `FILASIM_TIMEOUT_MS` (30000),
-  `FILASIM_ALLOWED_ORIGINS` (extra comma-separated origins, e.g. a non-local host).
+- Environment: `SMG_PORT` (default 8765), `SMG_TIMEOUT_MS` (30000),
+  `SMG_ALLOWED_ORIGINS` (extra comma-separated origins, e.g. a non-local host).
 - Tests: `npm test` (server with a simulated app) and, with the app running,
   `node web/scripts/e2e-agent.mjs <app-url>` (loads) and
   `OPT=1 node web/scripts/e2e-pipeline.mjs <app-url> <model.step> <case.sdz>` (whole pipeline).
@@ -180,4 +180,4 @@ The support marker sits at the centroid of its faces and can lie outside the mat
 Runs the multi-core native engine (`crates/filasim-native`) from the MCP server, without the browser.
 Input: a `job` object (or `jobPath`) as described in `crates/filasim-native/README.md`, optional `name`,
 `outDir`, `threads`. Output: `shape_fine.stl`, `shape.step`, `summary.json` in the output folder; the tool
-returns the summary and the file list. Binary: `target/release/filasim-native` or env `FILASIM_NATIVE`.
+returns the summary and the file list. Binary: `target/release/filasim-native` or env `SMG_NATIVE`.

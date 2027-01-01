@@ -1,3 +1,7 @@
+> **Kept for reference.** This is the README of filaSim by CNC Kitchen, unchanged from here on. It
+> does not describe smartMaterialGenerator; links to other files may not work from this folder.
+> The commercial exceptions and the contributor agreement it mentions concern filaSim only.
+
 # filaSim
 
 *FEA-driven infill for FDM prints (formerly "Smart Infill Generator").*

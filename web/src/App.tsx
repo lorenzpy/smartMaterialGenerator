@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 import { useEffect, useRef, useState } from "react";
 import { TopBar } from "./ui/TopBar";
@@ -15,10 +16,8 @@ import { MaterialManagerModal } from "./ui/MaterialManager";
 import { UnitsModal } from "./ui/UnitsModal";
 import { ImportUnitsModal } from "./ui/ImportUnitsModal";
 import { LoadStepsModal } from "./ui/LoadSteps";
-import { ImprintModal } from "./ui/Imprint";
+import { AboutModal } from "./ui/About";
 import { Disclaimer } from "./ui/Disclaimer";
-import { SupportBanner } from "./ui/SupportBanner";
-import { SupportModal } from "./ui/SupportModal";
 import { NerdLog } from "./ui/NerdLog";
 import { TitleTipLayer } from "./ui/HelpTip";
 import { installMmbConfirm } from "./ui/mmb";
@@ -91,7 +90,6 @@ export function App() {
         <StepPanel />
         <div className="stage">
           <Viewer />
-          <SupportBanner />
           <ViewportChips />
           {!model && <DropZone />}
           <NerdLog />
@@ -179,8 +177,7 @@ export function App() {
       <UnitsModal />
       <ImportUnitsModal />
       <LoadStepsModal />
-      <ImprintModal />
-      <SupportModal />
+      <AboutModal />
       <Disclaimer />
       <TitleTipLayer />
     </div>

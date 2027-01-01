@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Local bridge between the app and the filaSim MCP server (/mcp): the server
+// Local bridge between the app and the smartMaterialGenerator MCP server (/mcp): the server
 // listens on ws://127.0.0.1:<port>, the app connects OUT to it — only when the
 // user switched "AI assistant" on, and only to the loopback address. The
 // assistant then calls a fixed set of load/support tools; nothing else in the
@@ -153,7 +153,7 @@ function connect() {
   }
   socket = ws;
   ws.onopen = () => {
-    ws.send(JSON.stringify({ hello: "filasim" }));
+    ws.send(JSON.stringify({ hello: "smartmaterialgenerator" }));
     setStatus("connected", "connected");
   };
   ws.onmessage = async (ev) => {

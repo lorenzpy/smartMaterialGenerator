@@ -1,27 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+# Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 #
-# Enforces the dependency license policy from CONTRIBUTING.md §2 on every PR
-# and push: the dual-licensing model (AGPL + commercial exceptions) requires
-# that no third-party copyleft code ever lands in the core.
-#  - Rust: cargo-deny against the allowlist in deny.toml (all features, so the
-#    optional step/parallel trees used by the wasm production build are covered)
-#  - npm: license-checker against the same allowlist (full tree, dev included;
-#    CC-BY-4.0 is data-only — caniuse-lite; BlueOak-1.0.0 is OSI-approved
-#    permissive — tar/chownr et al. inside the wasm-pack dev tooling; the
-#    private root package is excluded because license-checker reports
-#    `private: true` as UNLICENSED)
-#
-# meshstep is AGPL-3.0-only but is OUR OWN package (same copyright holder, same
-# CLA, dual-licensed on the same terms), so it does not break the commercial
-# exception — CONTRIBUTING.md §2 bans AGPL code *we don't own*. It is excluded
-# by exact version on purpose: a meshstep bump must fail here once and be
-# re-confirmed as first-party before the exclusion is updated.
+# Checks that every dependency has a license that fits the AGPL-3.0 (CONTRIBUTING.md,
+# section 2). Runs on pull requests and by hand.
+#  - Rust: cargo-deny against deny.toml
+#  - npm: license-checker. meshstep (AGPL-3.0-only, by CNC Kitchen) is excluded by exact
+#    version, so that a new version is looked at once. CC-BY-4.0 is data only (caniuse-lite).
 name: License check
 
 on:
-  push:
-    branches: [master]
   pull_request:
   workflow_dispatch:
 

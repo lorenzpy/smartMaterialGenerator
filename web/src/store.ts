@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
+import { PROJECT_APP, PROJECT_EXT, READABLE_PROJECT_APPS } from "./brand";
 import { create } from "zustand";
 import {
   engine,
@@ -1020,8 +1022,6 @@ interface AppState {
   loadStepsOpen: boolean;
   /** Imprint & privacy modal (German Impressumspflicht). */
   imprintOpen: boolean;
-  /** Support/donation popup — shown when a run starts (unless suppressed). */
-  supportOpen: boolean;
   /** Startup disclaimer (legal): shown every load unless skipped below. */
   disclaimerOpen: boolean;
   /** Dev/testing escape hatch (persisted in this browser). */
@@ -1335,9 +1335,7 @@ interface AppState {
   openLoadSteps(open: boolean): void;
   openImprint(open: boolean): void;
   /** Show the support popup unless the user suppressed it (7-day window). */
-  maybeShowSupport(): void;
   /** Close the support popup; when `dontShowAgain`, suppress it for 7 days. */
-  closeSupport(dontShowAgain: boolean): void;
   setResolution(r: ResolutionKey | "custom"): void;
   setCustomH(v: number): void;
   setBudget(v: number): void;
@@ -1621,21 +1619,6 @@ let meshCutTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSectionPlane: { normal: [number, number, number]; constant: number } | null = null;
 /** Dev/testing escape hatch for the startup disclaimer (this browser only). */
 const SKIP_DISCLAIMER_KEY = "sig-skip-disclaimer";
-
-/** Support popup (CTA shown when a run starts) — suppressed for 7 days when the
- *  user ticks "Don't show this again". We store an EXPIRY timestamp: once it
- *  passes, the decision is invalidated and the popup returns. */
-const SUPPORT_SUPPRESS_KEY = "filasim-support-suppress-until";
-const SUPPORT_SUPPRESS_MS = 7 * 24 * 60 * 60 * 1000;
-
-function supportSuppressed(): boolean {
-  try {
-    const until = Number(localStorage.getItem(SUPPORT_SUPPRESS_KEY));
-    return Number.isFinite(until) && until > 0 && Date.now() < until;
-  } catch {
-    return false;
-  }
-}
 
 function disclaimerSkippedInit(): boolean {
   try {
@@ -3694,8 +3677,8 @@ function failIfError(what: string) {
 export async function agentImportFiles(files: { name: string; dataBase64: string }[]) {
   if (!Array.isArray(files) || files.length === 0) throw new Error("No files given.");
   for (const f of files) {
-    if (!/\.(stl|3mf|step|stp|sdz|filasim)$/i.test(f.name ?? ""))
-      throw new Error(`Unsupported file type: ${f.name} (STL, 3MF, STEP, SDZ or filasim project).`);
+    if (!/\.(stl|3mf|step|stp|sdz|smg|filasim)$/i.test(f.name ?? ""))
+      throw new Error(`Unsupported file type: ${f.name} (STL, 3MF, STEP, SDZ or a .smg / .filasim project).`);
   }
   const objs = files.map((f) => new File([b64ToBytes(f.dataBase64).slice()], f.name));
   useStore.setState({ error: null });
@@ -4616,7 +4599,7 @@ async function applyActiveSet(set: SetState, get: () => AppState, mask: boolean[
               : "The active body has disconnected parts — they only fuse where gaps are smaller than the voxel size."
             : null,
           openActive
-            ? "An active body is an open (sheet) body — filaSim needs closed solids, check the part carefully."
+            ? "An active body is an open (sheet) body — the solver needs closed solids, check the part carefully."
             : null,
           paused > 0
             ? `${paused} condition${paused > 1 ? "s" : ""} sit on hidden bodies — paused until those bodies return.`
@@ -6269,7 +6252,6 @@ export const useStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   loadStepsOpen: false,
   imprintOpen: false,
-  supportOpen: false,
   disclaimerOpen: !disclaimerSkippedInit(),
   disclaimerSkipped: disclaimerSkippedInit(),
   sampleSkipped: sampleSkippedInit(),
@@ -6485,7 +6467,7 @@ export const useStore = create<AppState>((set, get) => ({
               ? "3MF contained multiple meshes — analyzing the largest body only."
               : null,
             model.bodyCount > 1
-              ? `Part contains ${model.bodyCount} separate bodies. filaSim cannot connect separate bodies — they only fuse where gaps are smaller than the voxel size. Merge them in CAD if they should act as one part.`
+              ? `Part contains ${model.bodyCount} separate bodies. The solver cannot connect separate bodies — they only fuse where gaps are smaller than the voxel size. Merge them in CAD if they should act as one part.`
               : null,
           ]
             .filter(Boolean)
@@ -6599,7 +6581,7 @@ export const useStore = create<AppState>((set, get) => ({
     if (!sdz) {
       const f = files[0];
       if (!f) return;
-      if (/\.filasim$/i.test(f.name)) await get().openProject(f);
+      if (/\.(smg|filasim)$/i.test(f.name)) await get().openProject(f);
       else await get().loadFile(f.name, await f.arrayBuffer());
       return;
     }
@@ -7633,21 +7615,6 @@ export const useStore = create<AppState>((set, get) => ({
     set({ imprintOpen: open });
   },
 
-  maybeShowSupport() {
-    if (!supportSuppressed()) set({ supportOpen: true });
-  },
-
-  closeSupport(dontShowAgain) {
-    set({ supportOpen: false });
-    if (dontShowAgain) {
-      try {
-        localStorage.setItem(SUPPORT_SUPPRESS_KEY, String(Date.now() + SUPPORT_SUPPRESS_MS));
-      } catch {
-        // storage blocked: the decision just won't persist
-      }
-    }
-  },
-
   setResolution(r) {
     set({ resolution: r });
     if (r === "custom" && get().customH <= 0) {
@@ -8455,7 +8422,6 @@ export const useStore = create<AppState>((set, get) => ({
 
   async runSolve() {
     if (!get().model || !session.beginRun()) return;
-    get().maybeShowSupport();
     // Build sim ignores structural BCs (its only "loads" are the per-layer
     // eigenstrain + the build plate), so it skips the multi-step path and the
     // under-constraint gate, and isn't retained as a switchable structural result.
@@ -8853,7 +8819,6 @@ export const useStore = create<AppState>((set, get) => ({
 
   async runModal() {
     if (!get().model || !session.beginRun()) return;
-    get().maybeShowSupport();
     set({ busy: "Building analysis mesh…", error: null });
     sceneEvents.onAnimateMode?.(null);
     let stopResidualPoll = () => {};
@@ -9334,7 +9299,6 @@ export const useStore = create<AppState>((set, get) => ({
   async runOptimize() {
     const st = get();
     if (!st.model || !session.beginRun()) return;
-    get().maybeShowSupport();
     // Base label for the live iteration ticker; the pipeline's phase pushes
     // (assembly, verification, baselines, regions…) overwrite `busy` between
     // and after the iterations so the chip never freezes on one message.
@@ -9884,7 +9848,7 @@ export const useStore = create<AppState>((set, get) => ({
           ? "step"
           : "stl";
       const manifest: ProjectManifest = {
-        app: "filaSim",
+        app: PROJECT_APP,
         schemaVersion: PROJECT_SCHEMA,
         appVersion: APP_VERSION,
         fileName: s.fileName,
@@ -9923,7 +9887,7 @@ export const useStore = create<AppState>((set, get) => ({
       };
       const bytes = await engine.exportProject(JSON.stringify(manifest), `model.${ext}`, includeResults);
       const base = s.fileName.replace(/\.(stl|3mf|step|stp)$/i, "");
-      download(bytes, `${base}.filasim`, "application/octet-stream");
+      download(bytes, `${base}${PROJECT_EXT}`, "application/octet-stream");
       set({
         busy: null,
         notice: includeResults
@@ -9941,11 +9905,11 @@ export const useStore = create<AppState>((set, get) => ({
       const bytes = await file.arrayBuffer();
       const opened = await engine.openProjectModel(bytes);
       const mf = JSON.parse(opened.manifest) as ProjectManifest;
-      if (mf.app !== "filaSim" || typeof mf.schemaVersion !== "number") {
-        throw new Error("Not a filaSim project file.");
+      if (!READABLE_PROJECT_APPS.includes(mf.app) || typeof mf.schemaVersion !== "number") {
+        throw new Error("Not a smartMaterialGenerator or filaSim project file.");
       }
       if (mf.schemaVersion > PROJECT_SCHEMA) {
-        throw new Error("This project was saved by a newer version of filaSim — please update to open it.");
+        throw new Error("This project was saved by a newer version — please update to open it.");
       }
       // STEP-model projects: the engine returned the embedded .step bytes;
       // re-tessellate through meshStep with the SAVED opts. Same meshStep

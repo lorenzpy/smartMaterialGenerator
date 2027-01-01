@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! Attach user boundary conditions (defined as triangle selections on the
 //! input mesh) to voxel-grid nodes, assemble the node-level problem, and run

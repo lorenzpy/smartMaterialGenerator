@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to filaSim are documented here.
+All notable changes to smartMaterialGenerator are documented here. Releases up to 0.2.0 and part of
+the entries under "Unreleased" are those of filaSim by CNC Kitchen, on which this project is based.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -8,6 +9,15 @@ While the version is below 1.0.0, minor releases (0.x → 0.y) may change saved-
 compatibility or simulation results; patch releases are fixes only.
 
 ## [Unreleased]
+
+### Changed
+- **Own name and notices**: the app, its exports and the MCP server call themselves smartMaterialGenerator. An about
+  page names origin, license, source and third-party parts; the imprint and donation links of CNC Kitchen are gone.
+  Changed files carry a note, NOTICE.md and THIRD-PARTY-LICENSES.txt are new.
+- **Project files** are saved as `.smg`. Files ending in `.filasim` still open; filaSim cannot open `.smg` files.
+- **MCP server**: settings are called `SMG_...`, the `FILASIM_...` names still work. Exports go to
+  `~/smartmaterialgenerator-exports` unless set otherwise.
+- Nothing is published automatically from this repository any more.
 
 ### Added
 - **Loose shreds in a check** (`filasim-native`, check mode): pieces without load or support, together at most 1 % of the
@@ -180,6 +190,7 @@ compatibility or simulation results; patch releases are fixes only.
     micro-timings and a nested-start probe. `mg.rs` records the negative results.
 
 ### Fixed
+- `npm run dev:st` and `build:st` showed an empty page (the version number was missing in their configuration).
 - Infill zones (`region*.stl`) were never written when the design was verified under its load cases (`filasim-native`).
 - **Light layouts fell apart** (solid mode below about 15 % of the mass). The coarse levels of the multigrid solver held
   the free faces of every part that ends between coarse nodes, lost supports that no coarse node lies in, and ran on a

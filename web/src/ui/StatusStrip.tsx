@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 // Machine status strip: ready-lamp, grid / solver / optimizer telemetry,
 // units, and the "Log for nerds" drawer toggle.
@@ -130,7 +131,7 @@ export function StatusStrip() {
         onClick={() => s.openImprint(true)}
         title="Impressum & Datenschutzerklärung"
       >
-        § IMPRINT
+        § ABOUT
       </button>
       <button
         className={s.logOpen ? "on" : ""}

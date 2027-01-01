@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 /// <reference lib="webworker" />
 // The wasm Model lives here; the main thread talks via EngineClient.
@@ -815,7 +816,7 @@ self.onmessage = async (ev: MessageEvent<EngineWorkerRequest>) => {
         let name = "project";
         try {
           const mf = JSON.parse(manifest);
-          if (mf.fileName) name = String(mf.fileName).replace(/\.(stl|3mf|step|stp|filasim)$/i, "");
+          if (mf.fileName) name = String(mf.fileName).replace(/\.(stl|3mf|step|stp|smg|filasim)$/i, "");
         } catch {
           // manifest name is cosmetic — fall back to "project"
         }

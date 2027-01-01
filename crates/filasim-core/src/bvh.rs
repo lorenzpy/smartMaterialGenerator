@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! Triangle BVH with aggregated dipole data for fast winding numbers
 //! (Barill et al. 2018, first-order approximation). Inside/outside queries are

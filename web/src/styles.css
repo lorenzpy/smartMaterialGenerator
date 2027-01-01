@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com> */
+/* Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md */
 
 /* "Werkbank" theme — software as a measuring instrument. Warm-gray chassis,
    recessed input wells, CNC-Kitchen-blue accent, DRO-style readouts.
@@ -26,7 +27,7 @@
   --ink: #26282a;
   --dim: #75787b;
   --faint: #9a9d9f;
-  --accent: #1877c0; /* CNC Kitchen brand blue */
+  --accent: #1877c0;
   --accent-d: #12629f;
   --accent-soft: #d9e8f5;
   --green: #2e7d46; /* status lamp */
@@ -1612,70 +1613,9 @@ button.linkbtn {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
 }
 
-/* The bottom-center is a stack, from the floor up: support banner (12px, ~36
-   tall) → deflection-playback button (~26 tall) → error/notice toast. Each
-   element only shifts for the ones actually rendered below it, matched via
-   sibling combinators (all three are siblings inside .stage, in that DOM
-   order). Keep these offsets in sync with the heights above. */
-.supportbanner ~ .playchip {
-  bottom: 54px;
-}
-
-/* Support banner — bottom-center pill, clear of the corner chips and the axis
-   gizmo. Same call-to-action as bumpmesh.com. */
-.supportbanner {
-  position: absolute;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 5;
-  max-width: min(560px, calc(100% - 260px));
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px 8px 16px;
-  background: linear-gradient(180deg, var(--accent), var(--accent-d));
-  color: #fff;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.35;
-  text-align: center;
-  border-radius: 999px;
-  box-shadow: 0 2px 10px rgba(18, 98, 159, 0.35);
-}
-
-.supportbanner a {
-  color: #fff;
-  font-weight: 700;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.supportbanner a:hover {
-  text-decoration: none;
-}
-
-.supportbanner .sb-x {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 15px;
-  line-height: 1;
-  color: #fff;
-  background: rgba(255, 255, 255, 0.18);
-  border: none;
-  border-radius: 50%;
-  cursor: pointer;
-}
-
-.supportbanner .sb-x:hover {
-  background: rgba(255, 255, 255, 0.32);
-}
-
+/* The bottom-center is a stack, from the floor up: deflection-playback button
+   (~26 tall) → error/notice toast. Each element only shifts for the ones
+   actually rendered below it, matched via sibling combinators. */
 .sectionchip,
 .wirechip {
   position: absolute;
@@ -2353,12 +2293,6 @@ button.linkbtn {
   cursor: pointer;
 }
 
-/* Banner + playback button both showing (a non-converged modal solve is the
-   usual case): clear the raised chip instead of landing on top of it. */
-.supportbanner ~ .playchip ~ .toast {
-  bottom: 92px;
-}
-
 .toast.notice {
   background: var(--panel);
   border-color: var(--line-strong);
@@ -2373,7 +2307,7 @@ button.linkbtn {
   left: 50%;
   transform: translateX(-50%);
   width: max-content;
-  /* Clear of the corner chips (same reserve as the support banner). */
+  /* Clear of the corner chips. */
   max-width: min(560px, calc(100% - 260px));
   display: flex;
   flex-direction: column;
@@ -2387,19 +2321,10 @@ button.linkbtn {
   max-width: 100%;
 }
 
-/* The support pill can wrap to two lines: keep the stack above it. */
-.supportbanner ~ .toaststack {
-  bottom: 66px;
-}
-
 /* Setup / Mesh views: the wireframe chip row sits bottom-left, above the
    section chip — clear it too. */
 .wirechip ~ .toaststack {
   bottom: 88px;
-}
-
-.supportbanner ~ .playchip ~ .toaststack {
-  bottom: 92px;
 }
 
 /* DESIGN §28.6: a gap the voxel grid cannot resolve. Amber so it reads as a
@@ -3195,7 +3120,7 @@ button.mmb-fired {
   opacity: 0.75;
 }
 
-/* ---------------- imprint & privacy ---------------- */
+/* ---------------- about ---------------- */
 
 .modal.imprint {
   width: 620px;
@@ -3223,81 +3148,6 @@ button.mmb-fired {
 
 .modal.imprint a {
   color: var(--accent);
-  font-weight: 600;
-}
-
-/* ---------------- support popup (CTA on run start) ---------------- */
-
-.modal.support {
-  width: 460px;
-  gap: 14px;
-}
-
-.modal.support h2 {
-  font-size: 18px;
-}
-
-.support .sm-lead {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--dim);
-}
-
-.support .sm-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.support .sm-btn {
-  display: block;
-  text-align: center;
-  padding: 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  font-weight: 700;
-  color: #fff;
-  text-decoration: none;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
-}
-
-.support .sm-btn:hover {
-  filter: brightness(1.06);
-}
-
-.support .sm-btn.store {
-  background: linear-gradient(180deg, #7c4dff, #6a3df0);
-}
-
-.support .sm-btn.paypal {
-  background: linear-gradient(180deg, #12a4e0, #0c8fce);
-}
-
-.support .sm-btn.kofi {
-  background: linear-gradient(180deg, #ff6b62, #f75950);
-}
-
-.support .sm-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 2px;
-}
-
-.support .sm-dontshow {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: var(--dim);
-  user-select: none;
-  cursor: pointer;
-}
-
-.support .sm-foot .primary {
-  padding: 9px 16px;
   font-weight: 600;
 }
 

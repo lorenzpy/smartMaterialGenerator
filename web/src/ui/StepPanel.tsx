@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-22 for smartMaterialGenerator, see NOTICE.md
 
 // One panel, one step: the active station's controls. Everything the old
 // all-at-once sidebar offered is still here, just shown one step at a time.
@@ -438,7 +439,7 @@ function BodyRow({ index, depth, mult }: { index: number; depth: number; mult: n
       {b.open && (
         <span
           className="bodyopen"
-          title="Open (sheet) body — filaSim needs closed solids, voxelization of this body is untrustworthy"
+          title="Open (sheet) body — the solver needs closed solids, voxelization of this body is untrustworthy"
         >
           ⚠
         </span>

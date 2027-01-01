@@ -1,7 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com> -->
 
-# filaSim — Technical Documentation
+# Technical documentation
+
+> These documents were written for filaSim by CNC Kitchen and describe the engine this project is
+> based on. They keep the name filaSim. What was changed here is in the
+> [changelog](../CHANGELOG.md) and in [NOTICE.md](../NOTICE.md).
 
 Engineering documentation for the filaSim structural-analysis engine, written for
 **structural/mechanical engineers** who need to know what the tool computes, how,

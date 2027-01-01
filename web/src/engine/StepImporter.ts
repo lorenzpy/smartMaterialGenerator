@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! Main-thread wrapper around the meshStep import worker (DESIGN §18).
 //! One import at a time (the app loads one model at a time); `cancel()`
@@ -232,7 +233,7 @@ export function stepImportNotices(p: StepMeshPayload): string[] {
   }
   if (p.openSolids.length > 0) {
     out.push(
-      "The file contains open (sheet) bodies. filaSim needs closed solids — open geometry can voxelize wrong. Check the part carefully, or export closed solids from CAD."
+      "The file contains open (sheet) bodies. The solver needs closed solids — open geometry can voxelize wrong. Check the part carefully, or export closed solids from CAD."
     );
   } else if (d.openEdges > 0) {
     out.push(

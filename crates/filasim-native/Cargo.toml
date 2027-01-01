@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
-description = "Native (multi-core) driver for the filaSim optimizer: runs a JSON job headless."
+description = "Native (multi-core) driver for the smartMaterialGenerator optimizer: runs a JSON job headless."
 
 [dependencies]
 # Same engine as the browser build (the wasm crate also builds as an rlib).

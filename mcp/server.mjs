@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
-// filaSim MCP server: lets an AI assistant place supports and loads in the
-// running filaSim app.
+// smartMaterialGenerator MCP server: lets an AI assistant place supports and loads in the
+// running smartMaterialGenerator app.
 //
-//   AI client  <--stdio (MCP)-->  this process  <--ws://127.0.0.1:PORT-->  filaSim in the browser
+//   AI client  <--stdio (MCP)-->  this process  <--ws://127.0.0.1:PORT-->  smartMaterialGenerator in the browser
 //
 // The app connects OUT to this process (switch "KI-Assistent (MCP)" on in the
 // Loads step). Only loopback is listened on. stdout belongs to the MCP
@@ -17,15 +17,17 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
-const PORT = Number(process.env.FILASIM_PORT ?? 8765);
-const TIMEOUT_MS = Number(process.env.FILASIM_TIMEOUT_MS ?? 30000);
+/** Setting SMG_<name>; FILASIM_<name> from earlier versions still works. */
+const env = (name) => process.env[`SMG_${name}`] ?? process.env[`FILASIM_${name}`];
+const PORT = Number(env("PORT") ?? 8765);
+const TIMEOUT_MS = Number(env("TIMEOUT_MS") ?? 30000);
 // Long steps report progress every few seconds; they only time out when the app goes silent.
-const SILENCE_MS = Number(process.env.FILASIM_SILENCE_MS ?? 120000);
-const EXPORT_DIR = path.resolve(process.env.FILASIM_EXPORT_DIR ?? path.join(os.homedir(), "filasim-exports"));
-const IMPORT_DIRS = (process.env.FILASIM_IMPORT_DIRS ?? "").split(path.delimiter).map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
+const SILENCE_MS = Number(env("SILENCE_MS") ?? 120000);
+const EXPORT_DIR = path.resolve(env("EXPORT_DIR") ?? path.join(os.homedir(), "smartmaterialgenerator-exports"));
+const IMPORT_DIRS = (env("IMPORT_DIRS") ?? "").split(path.delimiter).map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
 const MAX_IMPORT_BYTES = 300 * 1024 * 1024;
-const EXTRA_ORIGINS = (process.env.FILASIM_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-const log = (...a) => console.error("[filasim-mcp]", ...a);
+const EXTRA_ORIGINS = (env("ALLOWED_ORIGINS") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const log = (...a) => console.error("[smartmaterialgenerator-mcp]", ...a);
 
 // ---- bridge to the app ------------------------------------------------------
 let app = null; // the one connected browser tab
@@ -58,7 +60,7 @@ export function startBridge(port = PORT) {
       } catch {
         return;
       }
-      if (msg.hello === "filasim") {
+      if (msg.hello === "smartmaterialgenerator" || msg.hello === "filasim") {
         if (app && app !== ws) app.close(); // newest tab wins
         app = ws;
         log("app connected");
@@ -82,7 +84,7 @@ export function startBridge(port = PORT) {
         log("app disconnected");
         for (const [id, p] of pending) {
           clearTimeout(p.timer);
-          p.reject(new Error("The filaSim app disconnected."));
+          p.reject(new Error("The smartMaterialGenerator app disconnected."));
           pending.delete(id);
         }
       }
@@ -96,7 +98,7 @@ export function callApp(method, params = {}, { silenceMs = TIMEOUT_MS, onProgres
   if (!app || app.readyState !== 1) {
     return Promise.reject(
       new Error(
-        `filaSim is not connected. Open the app, go to the Loads step and switch on "KI-Assistent (MCP)" (port ${PORT}), then retry.`
+        `smartMaterialGenerator is not connected. Open the app, go to the Loads step and switch on "KI-Assistent (MCP)" (port ${PORT}), then retry.`
       )
     );
   }
@@ -142,14 +144,14 @@ const tool = (method, build = (a) => a, opts = {}) => async (args, extra) => {
 };
 
 // ---- files ------------------------------------------------------------------
-const IMPORT_EXT = { model: /\.(stl|3mf|step|stp|filasim)$/i, loadCase: /\.sdz$/i };
+const IMPORT_EXT = { model: /\.(stl|3mf|step|stp|smg|filasim)$/i, loadCase: /\.sdz$/i };
 
 async function readImport(file, kind) {
   const abs = path.resolve(String(file));
   if (!IMPORT_EXT[kind].test(abs))
-    throw new Error(kind === "model" ? "Model must be .stl, .3mf, .step, .stp or a .filasim project." : "Load case must be a Fusion .sdz file.");
+    throw new Error(kind === "model" ? "Model must be .stl, .3mf, .step, .stp or a .smg / .filasim project." : "Load case must be a Fusion .sdz file.");
   if (IMPORT_DIRS.length && !IMPORT_DIRS.some((d) => abs === d || abs.startsWith(d + path.sep)))
-    throw new Error(`Import is restricted to: ${IMPORT_DIRS.join(", ")} (FILASIM_IMPORT_DIRS).`);
+    throw new Error(`Import is restricted to: ${IMPORT_DIRS.join(", ")} (SMG_IMPORT_DIRS).`);
   const st = await fs.stat(abs).catch(() => null);
   if (!st || !st.isFile()) throw new Error(`File not found: ${abs}`);
   if (st.size > MAX_IMPORT_BYTES) throw new Error(`File is larger than ${MAX_IMPORT_BYTES / 1048576} MB.`);
@@ -268,13 +270,13 @@ async function resolveFaces(spec) {
 }
 
 export function buildServer() {
-  const server = new McpServer({ name: "filasim", version: "0.1.0" });
+  const server = new McpServer({ name: "smartmaterialgenerator", version: "0.1.0" });
 
   server.registerTool(
     "get_model",
     {
       description:
-        "Describe the model loaded in filaSim: bounding box, size, units (mm, N, MPa, N·mm), triangle count, number of loads already set. Z is the build direction. Call this first.",
+        "Describe the model loaded in smartMaterialGenerator: bounding box, size, units (mm, N, MPa, N·mm), triangle count, number of loads already set. Z is the build direction. Call this first.",
       inputSchema: {},
     },
     tool("get_model")
@@ -557,7 +559,7 @@ export function buildServer() {
     "import_model",
     {
       description:
-        "Load a model into filaSim from a file on this computer (.stl, .3mf, .step/.stp, or a saved .filasim project). Replaces the current model and its loads. STEP is needed for Fusion load cases. Returns the model summary.",
+        "Load a model into smartMaterialGenerator from a file on this computer (.stl, .3mf, .step/.stp, or a saved .smg / .filasim project). Replaces the current model and its loads. STEP is needed for Fusion load cases. Returns the model summary.",
       inputSchema: { path: z.string().describe("Absolute path of the file") },
     },
     async ({ path: file }, extra) => {
@@ -626,7 +628,7 @@ export function buildServer() {
     "export",
     {
       description:
-        'Export a file into the export folder and return its path. "project" = filaSim project with model, ALL loads/supports, load steps and settings; "project_with_results" adds the FEA results; "slicer_3mf" = optimized infill regions for OrcaSlicer/Bambu/Prusa (needs an optimization); "shape_stl" = optimized shape (Part Topo); "modifiers_zip" = region STLs.',
+        'Export a file into the export folder and return its path. "project" = smartMaterialGenerator project with model, ALL loads/supports, load steps and settings; "project_with_results" adds the FEA results; "slicer_3mf" = optimized infill regions for OrcaSlicer/Bambu/Prusa (needs an optimization); "shape_stl" = optimized shape (Part Topo); "modifiers_zip" = region STLs.',
       inputSchema: {
         kind: z.enum(["project", "project_with_results", "slicer_3mf", "shape_stl", "modifiers_zip"]),
         filename: z.string().max(100).optional().describe("File name without folders; default: the app's name"),
@@ -731,7 +733,7 @@ export function buildServer() {
         out.loads = await callApp("list_loads");
         out.materials = await callApp("list_materials");
         out.printSettings = await callApp("print_settings", {});
-        const base = safeName(a.name ?? path.parse(a.modelPath ?? "filasim").name);
+        const base = safeName(a.name ?? path.parse(a.modelPath ?? "part").name);
         for (const kind of a.exports ?? ["project"]) {
           const r = await step(`export ${kind}`, () => callApp("export", { kind }, { ...LONG, onProgress }));
           const saved = await saveExport(r, `${base}_${kind}${path.extname(r.name)}`);
@@ -745,7 +747,7 @@ export function buildServer() {
       // Report next to the exports: every load plus the stiffness values.
       try {
         await fs.mkdir(EXPORT_DIR, { recursive: true });
-        const reportPath = path.join(EXPORT_DIR, `${safeName(a.name ?? path.parse(a.modelPath ?? "filasim").name)}_report.json`);
+        const reportPath = path.join(EXPORT_DIR, `${safeName(a.name ?? path.parse(a.modelPath ?? "part").name)}_report.json`);
         await fs.writeFile(reportPath, JSON.stringify(out, null, 2));
         out.reportPath = reportPath;
       } catch {
@@ -759,7 +761,7 @@ export function buildServer() {
     "optimize_shape_native",
     {
       description:
-        "Smooth shape optimization on the native multi-core engine (no browser, no 4 GB limit; use for 100k-1M voxels). Give a job (model, material, bcs with face `select`, optimize, export) as an object or a job file path. Writes shape_fine.stl and shape.step (closed solid, tolerance-decimated) plus summary.json into the output folder and returns the summary and file list. Runs minutes to hours; progress lines are reported. Job format: see crates/filasim-native/README.md. Needs the binary (env FILASIM_NATIVE or target/release/filasim-native).",
+        "Smooth shape optimization on the native multi-core engine (no browser, no 4 GB limit; use for 100k-1M voxels). Give a job (model, material, bcs with face `select`, optimize, export) as an object or a job file path. Writes shape_fine.stl and shape.step (closed solid, tolerance-decimated) plus summary.json into the output folder and returns the summary and file list. Runs minutes to hours; progress lines are reported. Job format: see crates/filasim-native/README.md. Needs the binary (env SMG_NATIVE or target/release/filasim-native).",
       inputSchema: {
         job: z.record(z.string(), z.any()).optional().describe("Job object (as in the README); `model` must be a path"),
         jobPath: z.string().optional().describe("Existing job.json instead of `job`"),
@@ -771,9 +773,9 @@ export function buildServer() {
     async (a, extra) => {
       const onProgress = progressSink(extra);
       try {
-        const bin = process.env.FILASIM_NATIVE ?? path.resolve(path.dirname(new URL(import.meta.url).pathname), "../target/release/filasim-native");
+        const bin = env("NATIVE") ?? path.resolve(path.dirname(new URL(import.meta.url).pathname), "../target/release/filasim-native");
         await fs.access(bin).catch(() => {
-          throw new Error(`filasim-native not found at ${bin}. Build: cargo build --release -p filasim-native, or set FILASIM_NATIVE.`);
+          throw new Error(`filasim-native not found at ${bin}. Build: cargo build --release -p filasim-native, or set SMG_NATIVE.`);
         });
         if (!a.job && !a.jobPath) throw new Error("Give `job` or `jobPath`.");
         const name = safeName(a.name ?? "shape");

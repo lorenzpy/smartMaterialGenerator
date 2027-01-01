@@ -58,6 +58,10 @@ export class Model {
      * Moment (N·mm): deformable distributed couple over the selection.
      */
     add_moment(tris: Uint32Array, mx: number, my: number, mz: number): void;
+    /**
+     * Support that only pushes, like a wall; bedding modulus in N/mm³. Only [`Model::solve`] knows it.
+     */
+    add_press_only(tris: Uint32Array, k: number): void;
     add_pressure(tris: Uint32Array, mpa: number): void;
     /**
      * [lox, loy, loz, hix, hiy, hiz] in mm.
@@ -110,6 +114,12 @@ export class Model {
      * cutaway view (colored with the density legend ramp).
      */
     density_isosurface(threshold: number): Array<any>;
+    /**
+     * Take out pieces that neither carry a load nor are held, if all of them together are at most `share` of the solid
+     * cells: a shred that hangs on a neck thinner than a cell says nothing about the part. Returns the cells taken out.
+     * For the command line; the editor shows such islands instead.
+     */
+    drop_idle_islands(share: number): number;
     /**
      * Project 3MF with part + modifiers for the chosen slicer flavor:
      * "orca" (default), "bambu", or "prusa". The part mesh is the ORIGINAL
@@ -270,6 +280,11 @@ export class Model {
      * invalidates it; it is a READING, never a stashed result.
      */
     local_refine(opts_json: string): string;
+    /**
+     * Largest displacement (mm) on the surface of the part, not at the corners of the grid around it: these lie partly
+     * outside the material, and one that holds on to next to nothing says nothing about the part.
+     */
+    max_surface_displacement(): number;
     /**
      * Number of mesh objects found in the imported file (UI warns when >1).
      */
@@ -528,6 +543,12 @@ export class Model {
      */
     set_composite_skin(on: boolean): void;
     /**
+     * Exact boundary cells for the plain solid solve on/off. Without it a cell cut by the surface counts as evenly
+     * filled with a share of the material, which puts it too far outside: thin walls that are no multiple of the
+     * cell come out too stiff in bending. Costs time per grid, so it is meant for displacements that must be right.
+     */
+    set_exact_boundary(on: boolean): void;
+    /**
      * Re-extract the EXPORTED geometry from the CONTINUOUS optimized field at a
      * new isosurface density `threshold` (0..1) — the post-run "fine-tune how
      * the part looks" knob. SOLID mode rebuilds the single body (with the
@@ -577,6 +598,16 @@ export class Model {
      * faces. 0 disables. Changing the value invalidates grid and results.
      */
     set_snap_wall(wall_mm: number): void;
+    /**
+     * Solid mode: the material inside this closed body (STL, coordinates of the part) stays, e.g. the eye of a hook that
+     * is added to the shape afterwards in any case. Without it the layout would not know that mass and stiffness.
+     */
+    set_solid_body(stl: Uint8Array): void;
+    /**
+     * Cylinders the slicer fills completely (material clamped by screws), 8 numbers
+     * each: base point, axis, radius, height in mm. Infill modes only.
+     */
+    set_solid_rods(rods: Float64Array): void;
     /**
      * Surface recovery on/off (see the `surface_recovery` field). Pure
      * post-processing: the solution stays valid, fields are recomputed on the
@@ -682,6 +713,12 @@ export class Model {
      * element TENSOR is what costs, so all three quantities come from one pass.
      */
     surface_field(kind: string): Float32Array;
+    /**
+     * The live solution at every corner of the working mesh (order of [`Model::positions`]): displacement in mm and
+     * safety factor just below the surface, 4 floats per corner. Where the criterion does not score (beside rigid
+     * supports) the factor is NaN.
+     */
+    surface_result(): Float32Array;
     /**
      * Rigid-transform the part in place: p' = R·p + t with `m` =
      * [r00,r01,r02, r10,r11,r12, r20,r21,r22, tx,ty,tz] (row-major R, mm t).
@@ -816,6 +853,7 @@ export interface InitOutput {
     readonly model_add_load_case: (a: number, b: number) => void;
     readonly model_add_mass: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly model_add_moment: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly model_add_press_only: (a: number, b: number, c: number, d: number) => void;
     readonly model_add_pressure: (a: number, b: number, c: number, d: number) => void;
     readonly model_bbox: (a: number) => [number, number];
     readonly model_body_count: (a: number) => number;
@@ -827,6 +865,7 @@ export interface InitOutput {
     readonly model_clear_results: (a: number) => void;
     readonly model_criterion_sf: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_density_isosurface: (a: number, b: number) => [number, number, number];
+    readonly model_drop_idle_islands: (a: number, b: number) => [number, number, number];
     readonly model_export_3mf: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly model_export_color_3mf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly model_export_positioned_3mf: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
@@ -844,6 +883,7 @@ export interface InitOutput {
     readonly model_layer_sf_voxel_field: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly model_load_stiffness: (a: number) => [number, number, number, number];
     readonly model_local_refine: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_max_surface_displacement: (a: number) => [number, number, number];
     readonly model_mesh_object_count: (a: number) => number;
     readonly model_mm_region_count: (a: number) => number;
     readonly model_mm_region_indices: (a: number, b: number) => [number, number];
@@ -883,6 +923,7 @@ export interface InitOutput {
     readonly model_set_accel: (a: number, b: number, c: number, d: number) => void;
     readonly model_set_build_state: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_set_composite_skin: (a: number, b: number) => void;
+    readonly model_set_exact_boundary: (a: number, b: number) => void;
     readonly model_set_iso_threshold: (a: number, b: number, c: number) => [number, number];
     readonly model_set_layer_shear: (a: number, b: number) => void;
     readonly model_set_material: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
@@ -891,6 +932,8 @@ export interface InitOutput {
     readonly model_set_resolution: (a: number, b: number) => void;
     readonly model_set_smooth_stress: (a: number, b: number) => void;
     readonly model_set_snap_wall: (a: number, b: number) => void;
+    readonly model_set_solid_body: (a: number, b: number, c: number) => [number, number];
+    readonly model_set_solid_rods: (a: number, b: number, c: number) => [number, number];
     readonly model_set_surface_recovery: (a: number, b: number) => void;
     readonly model_set_voxel_size: (a: number, b: number) => void;
     readonly model_settings_sweep: (a: number, b: number, c: number, d: any) => [number, number, number, number];
@@ -900,6 +943,7 @@ export interface InitOutput {
     readonly model_solve_printed: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_stash_result: (a: number, b: number, c: number) => [number, number];
     readonly model_surface_field: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_surface_result: (a: number) => [number, number, number, number];
     readonly model_transform: (a: number, b: number, c: number) => [number, number];
     readonly model_transform_matrix: (a: number) => [number, number];
     readonly model_triangle_count: (a: number) => number;

@@ -13,7 +13,7 @@ const client = new Client({ name: "e2e", version: "0" });
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [fileURLToPath(new URL("../../mcp/server.mjs", import.meta.url))],
-  env: { ...process.env, FILASIM_PORT: String(PORT), FILASIM_EXPORT_DIR: `${out}/exports` },
+  env: { ...process.env, SMG_PORT: String(PORT), SMG_EXPORT_DIR: `${out}/exports` },
   stderr: "pipe",
 });
 await client.connect(transport);

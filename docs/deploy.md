@@ -1,40 +1,19 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com> -->
+<!-- Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md -->
 
-# Deployment
+# Hosting the app
 
-The app is a fully static SPA (all compute runs client-side in WASM), so hosting
-is just serving `web/dist`. Two targets deploy from `master` on every push:
+The app is a static website: `npm run build` in `web/` writes it to `web/dist`, all calculations
+run in the visitor's browser. Nothing is published automatically from this repository.
 
-| Target            | Workflow                                   | URL                                            | Base path             |
-| ----------------- | ------------------------------------------ | ---------------------------------------------- | --------------------- |
-| Cloudflare Worker | `.github/workflows/deploy-cloudflare.yml`  | https://infeall.com                            | `/`                   |
-| GitHub Pages      | `.github/workflows/deploy.yml`             | https://cnckitchen.github.io/filaSim           | `/filaSim/`           |
+Before you put it on a public website:
 
-The two builds differ only by Vite `base` (root domain vs. project sub-path), so
-they cannot share one artifact. Drop `deploy.yml` if GitHub Pages is no longer
-needed (halves CI time).
+1. **Operator:** enter your name and address in `SITE_OPERATOR` in `web/src/brand.ts`. In Germany
+   a public website needs an imprint. Check whether the privacy text in `web/src/ui/About.tsx`
+   fits your host.
+2. **Source:** if you changed the code, publish your version and set `SOURCE_URL` in the same file
+   to it. The AGPL (section 13) gives every visitor a right to the source of the running version.
+3. **License texts:** keep `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt`; the build copies them along.
 
-## Cloudflare (infeall.com)
-
-The build runs in GitHub Actions (the Rust nightly + `build-std` MT-WASM build is
-too heavy/slow for Cloudflare's build container). The workflow then ships
-`web/dist` to the `smartinfillgenerator` Worker via `wrangler deploy`, configured
-by `wrangler.jsonc` at the repo root. `web/public/_headers` sets the COOP/COEP
-cross-origin-isolation headers natively (the bundled `coi-serviceworker.js` is the
-fallback for hosts that can't set headers).
-
-### One-time setup
-
-1. **API token** — Cloudflare dashboard → My Profile → API Tokens → Create Token →
-   use the **"Edit Cloudflare Workers"** template (Account → Workers Scripts: Edit).
-2. **Account ID** — Workers & Pages dashboard, right sidebar.
-3. **GitHub secrets** — repo → Settings → Secrets and variables → Actions → add
-   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
-4. **Disconnect the Cloudflare ↔ Git build integration** (Worker → Settings →
-   Build → Disconnect). Deploys come from GitHub Actions now, not Cloudflare's
-   own build, so leaving it connected just produces failing builds.
-5. **Custom domain** — attach `infeall.com` to the `smartinfillgenerator` Worker
-   (Worker → Settings → Domains & Routes), and remove it from whatever project
-   currently serves the design-draft placeholder.
-6. Push to `master` (or run the workflow manually) to deploy.
+For GitHub Pages, start the workflow "Deploy to GitHub Pages" by hand. Other hosts should send the
+two headers in `web/public/_headers`, otherwise `coi-serviceworker.js` stands in for them.

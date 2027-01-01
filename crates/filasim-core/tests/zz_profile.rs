@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Fork-local timing probe (ignored by default): cost of one eval of the multi-material context.
 use filasim_core::materials::{MaterialMap, MaterialProps};
 use filasim_core::mmgen::MgContext;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-05 for smartMaterialGenerator, see NOTICE.md
 
 // Results dock: DRO-style readout windows for the SELECTED result — outcomes
 // only (deflection first, then how the design compares). The settings a result

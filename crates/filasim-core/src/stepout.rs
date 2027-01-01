@@ -29,8 +29,8 @@ pub fn write_faceted_step(positions: &[f32], indices: &[u32], name: &str) -> Str
     let mut s = String::with_capacity(ntri * 1500 + positions.len() * 60 + 2048);
     let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || " _-.".contains(*c)).collect();
     let safe = if safe.is_empty() { "part".to_string() } else { safe };
-    s.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('filaSim optimized shape'),'2;1');\n");
-    let _ = writeln!(s, "FILE_NAME('{safe}.step','',(''),(''),'filaSim','filaSim','');");
+    s.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('smartMaterialGenerator optimized shape'),'2;1');\n");
+    let _ = writeln!(s, "FILE_NAME('{safe}.step','',(''),(''),'smartMaterialGenerator','smartMaterialGenerator','');");
     s.push_str("FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\nENDSEC;\nDATA;\n");
     s.push_str("#1=APPLICATION_CONTEXT('configuration controlled 3D designs of mechanical parts and assemblies');\n");
     s.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','config_control_design',1994,#1);\n");

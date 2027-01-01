@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-14 for smartMaterialGenerator, see NOTICE.md
 
 //! Density bins and modifier-region extraction (DESIGN.md decisions #10/#3):
 //! - level placement: bottom level pinned at the printability floor, upper

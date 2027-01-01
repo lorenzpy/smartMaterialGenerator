@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 //! WASM API for the filaSim web app.
 //!
@@ -1122,7 +1123,7 @@ impl<'a> Reader<'a> {
     fn tag(&mut self, expect: &[u8; 4]) -> Result<(), JsValue> {
         self.need(4)?;
         if &self.b[self.p..self.p + 4] != expect {
-            return Err(err("not a valid filaSim project (bad design magic)"));
+            return Err(err("not a valid project file (bad design magic)"));
         }
         self.p += 4;
         Ok(())
@@ -1164,7 +1165,7 @@ pub fn project_manifest(bytes: &[u8]) -> Result<String, JsValue> {
             return String::from_utf8(data).map_err(err);
         }
     }
-    Err(err("not a filaSim project (no project.json)"))
+    Err(err("not a project file (no project.json)"))
 }
 
 /// Extract the embedded original model bytes from a project file.

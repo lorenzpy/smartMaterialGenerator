@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Fork-local probe (ignored): compliance error + iterations vs solve tolerance on a jagged part.
 use filasim_core::{pad_for_levels, solve::solve_cached, NodeProblem, SolveSettings, VoxelGrid};
 use filasim_core::simp::build_eps;
