@@ -76,6 +76,8 @@ pub struct StrengthGoal {
     pub target: f64,
     /// Which SF measure + solid allowables (§17 dec. 2).
     pub spec: StrengthSpec,
+    /// Aim at [`strength::sf_local`] instead of the peak, so that the material does not follow the mesh at sharp edges.
+    pub local: bool,
 }
 
 /// Fundamental frequency (Hz) of an explicit density field — the §26 goal's
@@ -388,11 +390,12 @@ fn strength_eval(
     eval_exp: f64,
     eval_coeff: f64,
     solid_mode: bool,
-    spec: &StrengthSpec,
+    goal: &StrengthGoal,
     bc_excl: &[bool],
     surface: Option<&[[f32; 9]]>,
     u_primary: &[f64],
 ) -> Result<(f64, Vec<f64>, Vec<f32>, Vec<bool>), OptimizeError> {
+    let spec = &goal.spec;
     let eps = build_eps(grid, skin, design_cells, skin_frac, x, eval_exp, eval_coeff);
     let mask = strength::criterion_mask(grid, design_cells, x, solid_mode, bc_excl);
     let vfrac = if loads.has_self_weight() {
@@ -408,7 +411,9 @@ fn strength_eval(
         if let Some(t) = surface {
             crate::surfshell::lower_to_surface(grid, &u, settings.e0, settings.nu, t, &mask, spec, &mut sm);
         }
-        let crit = strength::sf_min(grid, &sm, &mask);
+        let peak = strength::sf_min(grid, &sm, &mask);
+        let local = goal.local.then(|| strength::sf_local(grid, &sm, &mask, strength::LOCAL_RADIUS)).flatten();
+        let crit = local.map_or(peak, |(_, v)| v);
         if folded.is_empty() {
             *folded = sm;
         } else {
@@ -484,7 +489,8 @@ pub fn run_optimization(
             params.top_mm,
             params.bottom_mm,
             params.composite_skin,
-        );
+        )
+        .with_solid(grid, &params.solid_rods);
         if split.design.is_empty() {
             return Err(OptimizeError::NoInterior);
         }
@@ -520,7 +526,7 @@ pub fn run_optimization(
         status(PipelinePhase::SfEval);
         let (crit, steps, folded, mask) = strength_eval(
             grid, levels, settings, loads, &split.skin, &split.design, &split.skin_frac, &x_cap,
-            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, cfg.surface, &u_cap,
+            eval_exp, eval_coeff, solid, sg, cfg.bc_excl, cfg.surface, &u_cap,
         )?;
         sf_cap_crit = crit;
         sf_feasible = crit >= sg.target;
@@ -592,7 +598,7 @@ pub fn run_optimization(
             break 'deliver best_feasible.take().unwrap();
         }
         loop {
-        let params_k = OptimizeParams { budget: budget_k, ..*params };
+        let params_k = OptimizeParams { budget: budget_k, ..params.clone() };
         let pass = pass_no;
         let budget = budget_k;
         status(PipelinePhase::OptimizePass { pass, passes: max_passes });
@@ -695,7 +701,7 @@ pub fn run_optimization(
             status(PipelinePhase::SfEval);
             let (crit, steps, folded, mask) = strength_eval(
                 grid, levels, settings, loads, &result.skin_cells, &result.design_cells,
-                &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl,
+                &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, sg, cfg.bc_excl,
                 cfg.surface, &u_b,
             )?;
             sf_trace.push((budget_k, crit));
@@ -1252,7 +1258,7 @@ mod tests {
             let cfg = PipelineCfg {
                 eval: EvalLaw { exp: 1.5, coeff: 1.0 },
                 goal_match: false,
-                strength: Some(StrengthGoal { target, spec }),
+                strength: Some(StrengthGoal { target, spec, local: false }),
                 freq: None,
                 ref_frac: 0.35,
                 n_bins: 3,

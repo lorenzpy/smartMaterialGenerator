@@ -32,6 +32,8 @@
 //!   can name them (e.g. the persistent face names of the CAD model).
 //! - `"compositeSkin": true` — walls and top/bottom shells thinner than a cell
 //!   count with their true share instead of whole cells (infill modes only).
+//! - `"solidRods": [{ "base": [x,y,z], "axis": [x,y,z], "radius": r, "height": h }]` — cylinders
+//!   printed solid whatever the infill, e.g. the material clamped by a screw (infill modes only).
 //! - `"mode": "check"` — no optimization: solve the model as given and report
 //!   displacement, compliance, per-load stiffness and support reactions
 //!   (re-checking a finished, trimmed part against the job's loads).
@@ -51,8 +53,13 @@
 //!   optimization the printable (binned) design is solved under each of them and
 //!   reported under `cases` with its safety factor. Default: the load cases.
 //!
+//! - `"secondVoxelSizeMm": h` — solves the same printable design once more with
+//!   cells of this size and reports it under `secondGrid`: what differs between
+//!   the two is not a property of the part (infill modes only).
+//!
 //! Every reported case carries `safety`: the lowest safety factor of the part
-//! (`sf`, capped at 10), where it is, and how much of it is mesh noise.
+//! (`sf`, capped at 10), where it is, the lowest one with the stress averaged
+//! over a fixed length (`sfLocal`, does not follow the cell size at sharp edges), and how much of it is mesh noise.
 
 use filasim_wasm::{take_last_error, Model, OptSink};
 use serde_json::{json, Value};
@@ -414,6 +421,16 @@ fn prepare(model: &mut Model, job: &Value, cases: &[Case], face_names: &[String]
         model.set_resolution(c as u32);
     }
     model.set_composite_skin(job["compositeSkin"].as_bool().unwrap_or(false));
+    let rods: Vec<f64> = job["solidRods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|r| {
+            let numbers = |k: &str| r[k].as_array().into_iter().flatten().map(|x| x.as_f64().unwrap_or(0.0)).collect::<Vec<_>>();
+            [numbers("base"), numbers("axis"), vec![r["radius"].as_f64().unwrap_or(0.0), r["height"].as_f64().unwrap_or(0.0)]].concat()
+        })
+        .collect();
+    ok(model.set_solid_rods(&rods), "solidRods");
     model.set_exact_boundary(job["exactBoundary"].as_bool().unwrap_or(false));
     model.clear_load_cases();
     for c in cases {
@@ -466,7 +483,21 @@ fn run(job_path: &Path, out_dir: &Path, quiet: bool) {
     sm["driver"] = driver_info();
     if !opts["solid"].as_bool().unwrap_or(false) {
         let verify = if job.get("verifyCases").is_some() { load_cases(&job, "verifyCases") } else { cases };
+        // Setting the loads of a case drops the design, so the other grid takes it over first
+        model.keep_design_mass();
+        let second = job["secondVoxelSizeMm"].as_f64().filter(|h| *h > 0.0).map(|h| {
+            let (mut second, _) = load_model(&model_path, face_map.as_deref());
+            let mut again = job.clone();
+            again["voxelSizeMm"] = json!(h);
+            prepare(&mut second, &again, &verify[..1], &face_names, None);
+            ok(second.take_design(&model), "second grid");
+            (h, second)
+        });
         sm["cases"] = verify.iter().map(|c| verify_case(&mut model, c, &face_names)).collect();
+        if let Some((h, mut second)) = second {
+            let cases: Value = verify.iter().map(|c| verify_case(&mut second, c, &face_names)).collect();
+            sm["secondGrid"] = json!({ "voxelSizeMm": h, "cases": cases });
+        }
     }
     std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&sm).unwrap()).unwrap();
     for i in 0..model.region_count() {

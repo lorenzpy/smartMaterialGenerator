@@ -278,6 +278,8 @@ struct OptimizeOpts {
     /// Strength goal SF measure (§17 dec. 2): "material" (von Mises vs
     /// in-plane strength) | "layer" (§15 adhesion interaction) | "both".
     sf_measure: String,
+    /// Strength goal: aim at the stress averaged over a fixed length (`sfLocal`) instead of the peak.
+    sf_local: bool,
     /// Planar symmetry constraint: [nx, ny, nz, c] of the plane n·p = c
     /// (world mm). None = unconstrained.
     symmetry: Option<Vec<f64>>,
@@ -319,6 +321,7 @@ impl Default for OptimizeOpts {
             goal: "budget".into(),
             sf_target: 2.0,
             sf_measure: "both".into(),
+            sf_local: false,
             symmetry: None,
             top_bottom_layers: 5,
             layer_height: 0.2,
@@ -672,6 +675,8 @@ pub struct Model {
     /// blended (skin-fraction) stiffness instead of rounding the band to
     /// whole cell layers — thin walls stay representable on coarse grids.
     composite_skin: bool,
+    /// Cylinders printed solid whatever the infill, see `set_solid_rods`.
+    solid_rods: Vec<filasim_core::simp::SolidRod>,
     /// Solid solves integrate the cells at the surface over the material really inside them (`cutcell`), see
     /// `set_exact_boundary`.
     exact_boundary: bool,
@@ -738,6 +743,8 @@ pub struct Model {
     /// on the geometry, so it stays valid until the GRID rebuilds (cleared in
     /// `ensure_grid`) or the skin classification changes (`set_composite_skin`).
     opt_eps: Option<Vec<f32>>,
+    /// Mass per cell of a design taken over from another grid ([`Model::take_design`]).
+    taken_mass: Option<Vec<f32>>,
     /// Finished solutions kept for the Results view's instant result switcher,
     /// keyed by a stable id (e.g. "optimized", "uniform", "solid", "asprinted").
     /// `activate_result` swaps one back into `solution`/`solution_eps`; all
@@ -1230,6 +1237,7 @@ impl Model {
             fixed_h: None,
             snap_wall: 0.0,
             composite_skin: false,
+            solid_rods: Vec::new(),
             exact_boundary: false,
             cut_geometry: None,
             smooth_stress: false,
@@ -1243,6 +1251,7 @@ impl Model {
             solution_eps: None,
             solution_ti: None,
             opt_eps: None,
+            taken_mass: None,
             results: std::collections::HashMap::new(),
             opt: None,
             build_bonded: None,
@@ -1565,6 +1574,32 @@ impl Model {
             self.solution = None;
             self.opt = None;
         }
+    }
+
+    /// Cylinders the slicer fills completely (material clamped by screws), 8 numbers
+    /// each: base point, axis, radius, height in mm. Infill modes only.
+    pub fn set_solid_rods(&mut self, rods: &[f64]) -> Result<(), JsValue> {
+        let mut list = Vec::new();
+        for r in rods.chunks(8) {
+            let &[x, y, z, a, b, c, radius, height] = r else {
+                return Err(err("solid rods: 8 numbers each"));
+            };
+            let size = (a * a + b * b + c * c).sqrt();
+            if !(size > 1e-9 && radius > 0.0 && height > 0.0) {
+                return Err(err("solid rods: axis, radius and height must not be zero"));
+            }
+            let axis = [a / size, b / size, c / size];
+            list.push(filasim_core::simp::SolidRod { base: [x, y, z], axis, radius, height });
+        }
+        if list != self.solid_rods {
+            self.solid_rods = list;
+            self.solution = None;
+            self.solution_eps = None;
+            self.solution_ti = None;
+            self.opt = None;
+            self.opt_eps = None;
+        }
+        Ok(())
     }
 
     /// Composite skin on/off (see the `composite_skin` field). The grid
@@ -2370,7 +2405,8 @@ impl Model {
         // A part thinner than the wall everywhere simply prints solid —
         // design is empty and the solve degenerates to the solid case.
         let split =
-            filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin);
+            filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods);
         let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
         let x = vec![infill; design.len()];
         // Self-weight (DESIGN §16 dec. 3) needs the MATERIAL volume fraction of
@@ -2545,7 +2581,8 @@ impl Model {
                 .min(5.0);
                 let infill = (opts.infill_pct / 100.0).clamp(0.01, 1.0);
                 let split =
-                    filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin);
+                    filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods);
                 let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
                 let x = vec![infill; design.len()];
                 let eps = filasim_core::simp::build_eps(
@@ -2698,18 +2735,11 @@ impl Model {
         // the stored design and current grid ever disagree.
         let vfrac: Vec<f32> = if self.accel != [0.0; 3] {
             match &self.opt {
-                Some(opt) => {
-                    let split = filasim_core::simp::classify_cells(
-                        grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin,
-                    );
-                    let x: Vec<f64> = opt.x_binned.iter().map(|&v| v as f64).collect();
-                    if split.design.len() == x.len() {
-                        filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x)
-                    } else {
-                        grid.scale.clone()
-                    }
-                }
-                None => grid.scale.clone(),
+                Some(opt) => self.design_mass(grid, opt),
+                None => match &self.taken_mass {
+                    Some(mass) if mass.len() == grid.cell_count() => mass.clone(),
+                    _ => grid.scale.clone(),
+                },
             }
         } else {
             Vec::new()
@@ -2909,6 +2939,7 @@ impl Model {
         let split = {
             let (grid, _) = self.grid.as_ref().unwrap();
             filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods)
         };
         let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
         if design.len() != x_binned.len()
@@ -5483,6 +5514,8 @@ impl Model {
             );
             filasim_core::strength::sf_min(grid, &rec, &mask)
         };
+        // The number a verdict can rest on: a sharp edge lowers it by what breaks there, not by the mesh
+        let local = filasim_core::strength::sf_local(grid, &sm, &mask, filasim_core::strength::LOCAL_RADIUS);
         let sf_band = if sf_stable > 0.0 { ((sf_stable - crit) / sf_stable).max(0.0) } else { 0.0 };
         // Where the surface cannot be read the part is thinner than about 1.5
         // cells, and the cell value alone is far too favourable in bending
@@ -5504,6 +5537,13 @@ impl Model {
             // The mesh-stable companion to `sf` and how far apart they are;
             // `sf` stays the number a verdict is taken from.
             "sfStable": sf_stable,
+            // Stress averaged over a fixed length in mm, and the cell in the middle of it
+            "sfLocal": local.map_or(crit, |(_, v)| v),
+            "localAt": local.map(|(ci, _)| {
+                let at = [ci % grid.nx, ci / grid.nx % grid.ny, ci / (grid.nx * grid.ny)];
+                let [x, y, z]: [f64; 3] = std::array::from_fn(|a| grid.origin[a] + (at[a] as f64 + 0.5) * grid.h);
+                serde_json::json!({ "x": x, "y": y, "z": z })
+            }),
             "sfBand": sf_band,
             "meshQuality": quality.as_str(),
             "surfaceUnread": unread,
@@ -6328,7 +6368,8 @@ impl Model {
             tb,
             tb,
             self.composite_skin,
-        );
+        )
+        .with_solid(grid, &self.solid_rods);
         let uniform = (infill_pct / 100.0).clamp(0.0, 1.0);
         let opt_density = self.opt.as_ref().map(|o| &o.cell_density);
         // Element density = occupancy × (wall fraction + infill share): a
@@ -7551,6 +7592,66 @@ impl Model {
         n
     }
 
+    /// Mass per cell of an infill design on `grid`; the plain occupancy if the two do not belong together.
+    fn design_mass(&self, grid: &VoxelGrid, opt: &OptOutput) -> Vec<f32> {
+        let split = filasim_core::simp::classify_cells(grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin)
+            .with_solid(grid, &self.solid_rods);
+        let x: Vec<f64> = opt.x_binned.iter().map(|&v| v as f64).collect();
+        if split.design.len() == x.len() {
+            filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x)
+        } else {
+            grid.scale.clone()
+        }
+    }
+
+    /// Keep the mass of the infill design for self-weight: new loads drop the design itself, and without this
+    /// [`Model::solve_optimized`] would weigh the part as if it were solid.
+    pub fn keep_design_mass(&mut self) {
+        if let (Some((grid, _)), Some(opt)) = (self.grid.as_ref(), self.opt.as_ref()) {
+            self.taken_mass = Some(self.design_mass(grid, opt));
+        }
+    }
+
+    /// Take over the printable infill design of `other`, computed on another grid, so that [`Model::solve_optimized`] can
+    /// judge the SAME zones with other cells. Walls and solid layers come from this grid's own geometry; every infill
+    /// cell gets the density printed at its place.
+    pub fn take_design(&mut self, other: &Model) -> Result<(), JsValue> {
+        self.ensure_grid()?;
+        let (Some(opt), Some((from, _))) = (other.opt.as_ref().filter(|o| !o.solid), other.grid.as_ref()) else {
+            return Err(err("no infill design to take over"));
+        };
+        let (grid, _) = self.grid.as_ref().unwrap();
+        let split = filasim_core::simp::classify_cells(grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin)
+            .with_solid(grid, &self.solid_rods);
+        let n = [from.nx as i64, from.ny as i64, from.nz as i64];
+        let infill = |c: [i64; 3]| {
+            let inside = (0..3).all(|a| (0..n[a]).contains(&c[a]));
+            inside.then(|| opt.cell_density.get(&(((c[2] * n[1] + c[1]) * n[0] + c[0]) as u32)).copied()).flatten()
+        };
+        // Where the other grid has wall, the nearest infill counts; two cells away there is none that belongs here
+        let mut near: Vec<[i64; 3]> =
+            (-2..=2).flat_map(|z| (-2..=2).flat_map(move |y| (-2..=2).map(move |x| [x, y, z]))).collect();
+        near.sort_by_key(|d| d.iter().map(|x| x * x).sum::<i64>());
+        let x: Vec<f64> = split
+            .design
+            .iter()
+            .map(|&ci| {
+                let ci = ci as usize;
+                let cell = [ci % grid.nx, ci / grid.nx % grid.ny, ci / (grid.nx * grid.ny)];
+                let home: [i64; 3] = std::array::from_fn(|a| {
+                    ((grid.origin[a] + (cell[a] as f64 + 0.5) * grid.h - from.origin[a]) / from.h).floor() as i64
+                });
+                let found = near.iter().find_map(|d| infill(std::array::from_fn(|a| home[a] + d[a])));
+                found.unwrap_or(opt.base_density)
+            })
+            .collect();
+        self.taken_mass = Some(filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x));
+        self.opt_eps = Some(filasim_core::simp::build_eps(
+            grid, &split.skin, &split.design, &split.skin_frac, &x, opt.eval_exp, opt.eval_coeff,
+        ));
+        Ok(())
+    }
+
     /// The optimized density field on its grid: (cells per axis, cell size,
     /// corner, density per cell). Load and support cells count as 1, void as 0.
     #[allow(clippy::type_complexity)]
@@ -7751,6 +7852,7 @@ impl Model {
                 * opts.layer_height.clamp(0.04, 0.6))
             .min(5.0),
             composite_skin: self.composite_skin,
+            solid_rods: self.solid_rods.clone(),
             symmetry: opts.symmetry.as_ref().and_then(|v| {
                 if v.len() == 4 && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) > 1e-12 {
                     Some([v[0], v[1], v[2], v[3]])
@@ -7799,6 +7901,7 @@ impl Model {
                 strength_z: self.strength_z,
                 shear_z: self.shear_strength_z_eff(),
             },
+            local: opts.sf_local,
         });
         // Frequency goal (§26): maximize f1 at the user's budget. Force-free —
         // only the PRIMARY case's supports enter (the modal design note §3 rule,

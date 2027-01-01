@@ -10,6 +10,13 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Safety factor that does not follow the mesh at sharp edges**: `sfLocal` beside `sf`, with the stress averaged over
+  2.3 mm among surface cells (theory of critical distances; 4.6 mm measured on printed PLA by Ahmed & Susmel). `sf` is
+  unchanged.
+- **Second grid for infill designs** (`filasim-native`, `"secondVoxelSizeMm"`): the same zones are solved once more with
+  other cells and reported under `secondGrid`.
+- **Solid zones in infill designs** (`filasim-native`, `"solidRods"`): cylinders that are printed solid, e.g. the material
+  clamped by a screw, count as solid in stiffness, strength and mass.
 - **Sharp shape layouts** (`filasim-native`, `"optimize": {"projection": true}`): the filtered field is projected step by
   step, so the solve sees members that are solid to their edge. `coarseCells` lets the layout form on a coarse grid
   first; `"export": {"field": "density.bin", "formats": []}` writes the density field instead of a mesh.
@@ -164,6 +171,7 @@ compatibility or simulation results; patch releases are fixes only.
     micro-timings and a nested-start probe. `mg.rs` records the negative results.
 
 ### Fixed
+- Self-weight of an infill design solved under further load cases used the mass of the solid part (`filasim-native`).
 - **A pressure load drew no glyph in the setup view** — it was the only load
   with nothing but a face tint to show for itself: no marker, no value label,
   so a pressure was invisible next to the arrows of a force. It now gets a

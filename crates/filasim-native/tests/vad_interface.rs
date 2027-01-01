@@ -528,6 +528,9 @@ fn safety_factor_next_to_a_point_load_keeps_the_bending() {
         );
         let ratio = 200.0 / s["safety"]["sf"].as_f64().unwrap() / 57.3;
         eprintln!("cell {voxel}: {ratio:.2} of the fine calculation");
+        // Averaging over a fixed length must not lose the bending either
+        let local = 200.0 / s["safety"]["sfLocal"].as_f64().unwrap() / 57.3;
+        assert!((0.9 * ratio..=ratio).contains(&local), "cell {voxel}: {local:.2} averaged, {ratio:.2} at the peak");
         assert!((least..=1.1).contains(&ratio), "cell {voxel}: {ratio:.2} of the fine calculation");
     }
 }
@@ -574,6 +577,73 @@ fn infill_design_is_recalculated_under_every_state() {
     assert!(s["cases"][1]["safety"]["sf"].as_f64().unwrap() > 1.0);
     // Walls count with their true share: the mass does not depend on the grid
     assert_close("mass on a finer grid", run(1.0)["massGrams"].as_f64().unwrap(), s["massGrams"].as_f64().unwrap());
+}
+
+#[test]
+fn safety_factor_at_a_sharp_edge_does_not_follow_the_cells() {
+    // L of 10 mm thick legs, 40 mm long, clamped at the top and pressed down at the end. The stress in the inner edge has
+    // no limit: the finer the cells, the higher the peak. Averaged over a fixed length it settles.
+    let (l, t, w) = (40.0, 10.0, 20.0);
+    let outline = [[0.0, 0.0], [l, 0.0], [l, t], [t, t], [t, l], [0.0, l]];
+    let mut tris = Vec::new();
+    for (i, p) in outline.iter().enumerate() {
+        let q = outline[(i + 1) % outline.len()];
+        let face = match i { 1 => 1, 4 => 0, _ => 2 };
+        quad(&mut tris, [p[0], 0., p[1]], [p[0], w, p[1]], [q[0], w, q[1]], [q[0], 0., q[1]], face);
+    }
+    for (a, b) in [([0., 0.], [t, t]), ([t, 0.], [l, t]), ([0., t], [t, l])] {
+        quad(&mut tris, [a[0], 0., a[1]], [b[0], 0., a[1]], [b[0], 0., b[1]], [a[0], 0., b[1]], 2);
+        quad(&mut tris, [a[0], w, a[1]], [a[0], w, b[1]], [b[0], w, b[1]], [b[0], w, a[1]], 2);
+    }
+    let d = workdir("sharp_edge");
+    write_model(&d, &tris, &["top", "end", "rest"]);
+    let found: Vec<(f64, f64)> = [1.0, 0.5]
+        .iter()
+        .map(|voxel| {
+            let s = run_check(
+                &d,
+                json!({ "exactBoundary": true, "material": { "e0": E, "nu": NU, "density": 1.2, "strength": 200, "strengthZ": 200 },
+                        "bcs": [{ "kind": "fixed", "select": { "faces": ["top"] } },
+                                { "kind": "force", "select": { "faces": ["end"] }, "force": [0, 0, -500] }] }),
+                *voxel,
+                1.2,
+            );
+            let value = |k: &str| s["safety"][k].as_f64().unwrap();
+            (value("sf"), value("sfLocal"))
+        })
+        .collect();
+    eprintln!("peak and average with 1 and 0.5 mm cells: {found:?}");
+    assert!(found[1].0 < 0.85 * found[0].0, "the peak keeps rising: {found:?}");
+    assert!((found[1].1 / found[0].1 - 1.0).abs() < 0.08, "the average settles: {found:?}");
+}
+
+#[test]
+fn infill_design_is_judged_on_a_second_grid() {
+    let d = beam_dir("second_grid");
+    let run = |second: f64, rods: Value| {
+        run_check(
+            &d,
+            json!({ "mode": "optimize", "compositeSkin": true, "secondVoxelSizeMm": second, "solidRods": rods,
+                    "bcs": [{ "kind": "fixed", "select": { "faces": ["x0"] } }, { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -10] }],
+                    "optimize": { "budgetPct": 20, "exponent": 1.34, "coeff": 0.69, "perimeters": 2, "lineWidth": 0.45, "topBottomLayers": 5, "layerHeight": 0.2, "baselines": false } }),
+            1.25,
+            1.2,
+        )
+    };
+    // Taken over to equal cells nothing may change
+    let same = run(1.25, json!([]));
+    for k in ["/maxDisplacement", "/safety/sf", "/safety/sfLocal"] {
+        let value = |v: &Value| v["cases"][0].pointer(k).and_then(Value::as_f64).unwrap();
+        assert!((value(&same["secondGrid"]) / value(&same) - 1.0).abs() < 1e-5, "{k}: {same}");
+    }
+    let finer = run(0.8, json!([]));
+    let bend = |v: &Value| v["cases"][0]["maxDisplacement"].as_f64().unwrap();
+    let ratio = bend(&finer["secondGrid"]) / bend(&finer);
+    assert!((0.9..=1.15).contains(&ratio), "{ratio}");
+    // A solid rod through the infill weighs what it is filled with
+    let rod = run(1.25, json!([{ "base": [20.0, 5.0, 0.0], "axis": [0, 0, 1], "radius": 4.0, "height": 10.0 }]));
+    let mass = |v: &Value| v["massGrams"].as_f64().unwrap();
+    assert!(mass(&rod) > mass(&same), "{} {}", mass(&rod), mass(&same));
 }
 
 /// Block 40 high on a wall face of 60 × 20 mm at x = 0, pressed with 100 N acting `off` mm beside its middle.

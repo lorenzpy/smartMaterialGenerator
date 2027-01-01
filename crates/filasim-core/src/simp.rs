@@ -70,7 +70,7 @@ impl FreqSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct OptimizeParams {
     /// What to optimize. See [`Objective`].
     pub objective: Objective,
@@ -93,6 +93,8 @@ pub struct OptimizeParams {
     /// stay design cells with a blended stiffness, instead of rounding the
     /// band to whole cell layers (legacy).
     pub composite_skin: bool,
+    /// Cylinders printed solid (infill modes only).
+    pub solid_rods: Vec<SolidRod>,
     /// Planar symmetry constraint: [nx, ny, nz, c] of the plane n·p = c
     /// (world mm, n need not be unit). Mirror-paired design cells are
     /// averaged each iteration (field and sensitivities), so the optimized
@@ -145,6 +147,7 @@ impl Default for OptimizeParams {
             top_mm: 1.0, // 5 layers x 0.2 mm
             bottom_mm: 1.0,
             composite_skin: false,
+            solid_rods: Vec::new(),
             symmetry: None,
             min_member_mm: 0.0,
             solid_mode: false,
@@ -356,6 +359,62 @@ pub struct SkinSplit {
     /// Per-design-cell fraction of the cell inside the wall band, in [0, 1).
     /// All zeros in legacy (non-composite) mode.
     pub skin_frac: Vec<f32>,
+}
+
+/// A cylinder the slicer fills completely, e.g. the material clamped under a
+/// tightened screw (world mm, `axis` of length 1, `height` along it from `base`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolidRod {
+    pub base: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius: f64,
+    pub height: f64,
+}
+
+impl SolidRod {
+    fn holds(&self, p: [f64; 3]) -> bool {
+        let v: [f64; 3] = std::array::from_fn(|a| p[a] - self.base[a]);
+        let s: f64 = (0..3).map(|a| v[a] * self.axis[a]).sum();
+        let d2: f64 = (0..3).map(|a| (v[a] - s * self.axis[a]).powi(2)).sum();
+        (0.0..=self.height).contains(&s) && d2 <= self.radius * self.radius
+    }
+
+    /// Share of a cell inside one of `rods`, from 4×4×4 points.
+    fn share(rods: &[SolidRod], grid: &VoxelGrid, ci: usize) -> f64 {
+        const N: usize = 4;
+        let c = [ci % grid.nx, (ci / grid.nx) % grid.ny, ci / (grid.nx * grid.ny)];
+        let inside = (0..N * N * N).filter(|i| {
+            let k = [i % N, (i / N) % N, i / (N * N)];
+            let p = std::array::from_fn(|a| {
+                grid.origin[a] + grid.h * (c[a] as f64 + (k[a] as f64 + 0.5) / N as f64)
+            });
+            rods.iter().any(|r| r.holds(p))
+        });
+        inside.count() as f64 / (N * N * N) as f64
+    }
+}
+
+impl SkinSplit {
+    /// Counts the material of `rods` as solid like the walls: whole cells become
+    /// skin, partly covered ones keep their share whatever the skin mode, so the
+    /// stiffness there does not jump with the position of the grid.
+    pub fn with_solid(mut self, grid: &VoxelGrid, rods: &[SolidRod]) -> Self {
+        if rods.is_empty() {
+            return self;
+        }
+        let (mut design, mut skin_frac) = (Vec::new(), Vec::new());
+        for (&ci, &f) in self.design.iter().zip(&self.skin_frac) {
+            let all = 1.0 - (1.0 - f as f64) * (1.0 - SolidRod::share(rods, grid, ci as usize));
+            if all >= 1.0 - 1e-6 {
+                self.skin.push(ci);
+            } else {
+                design.push(ci);
+                skin_frac.push(all as f32);
+            }
+        }
+        self.skin.sort_unstable();
+        Self { skin: self.skin, design, skin_frac }
+    }
 }
 
 /// Split solid cells into skin and design cells, with per-design-cell skin
@@ -961,6 +1020,7 @@ pub fn design_split(
             params.bottom_mm,
             params.composite_skin,
         )
+        .with_solid(grid, &params.solid_rods)
     }
 }
 
