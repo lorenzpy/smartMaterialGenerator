@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
+import { PROJECT_APP, PROJECT_EXT, READABLE_PROJECT_APPS } from "./brand";
 import { create } from "zustand";
 import {
   engine,
@@ -8,12 +10,21 @@ import {
   type OptPhase,
   type OptRegion,
   type OptSummary,
+  type PrintedOptions,
   type SlicerFlavor,
 } from "./engine/EngineClient";
 import { EngineSession } from "./engine/EngineSession";
 import type {
   CriterionWorst,
+  GapReport,
   LoadedModelData,
+  RefineMode,
+  RefineOverlay,
+  RefineDeep,
+  RefinePlan,
+  RefineResult,
+  RefineSurface,
+  ResultSurface,
   SectionVolume,
   SettingsCandidate,
   SettingsSweepResult,
@@ -21,9 +32,11 @@ import type {
 import {
   isStepName,
   looksLikeStep,
+  meshstepSupportsFaceOverrides,
   stepImporter,
   stepImportNotices,
   type AssemblyTreeNode,
+  type StepFaceOverride,
   type StepMeshPayload,
   type StepTessOpts,
 } from "./engine/StepImporter";
@@ -43,6 +56,8 @@ import {
 } from "./engine/stepSelection";
 import { buildBinaryStl, connectedBodies, isIdentityTransform } from "./engine/assembly";
 import { SAMPLE_BCS, SAMPLE_FILE, SAMPLE_MESH, SAMPLE_NOTICE, sampleUrl } from "./sampleModel";
+import { matchFaces, parseSdz, type SdzSetup } from "./engine/sdz/sdz";
+import { defaultMmSettings, mmColor, sanitizeMm, type MmOptions, type MmProgress, type MmSettings, type MmSummary } from "./mm/types";
 import { ENVELOPE_STEP, FieldServer, isEnvelope, resultIsSolidBody } from "./engine/FieldServer";
 import type {
   Bc,
@@ -84,6 +99,7 @@ import {
 } from "./infillProps";
 import { shrinkFromPhysics, ROOM_TEMP_C } from "./materials";
 import { fitCylinderFromSelection } from "./cylinderFit";
+import type { AgentCapture, AgentCaptureOpts, CameraView } from "./viewer/SceneManager";
 import { CONTOUR_BANDS, CONTOUR_BANDS_MIN, CONTOUR_BANDS_MAX, jet, bandHexColors } from "./viewer/colormaps";
 import {
   type QuantityKind,
@@ -139,6 +155,8 @@ interface PersistedSettings {
    *  built-ins once. Present ⇒ the user's list is theirs (deleting every
    *  isotropic material sticks). */
   seededIsotropic?: boolean;
+  /** Same idea for the TPU test material of the multi-material fork. */
+  seededTpu?: boolean;
 }
 
 function loadSettings(): PersistedSettings {
@@ -214,6 +232,11 @@ function loadSettings(): PersistedSettings {
           ...DEFAULT_MATERIALS.filter((m) => isIsotropic(m)).map((m) => ({ ...m }))
         );
       }
+      // Multi-material fork: append the TPU test material once to older saves.
+      if (p.seededTpu !== true && !fallback.materials.some((m) => /^TPU/i.test(m.name))) {
+        const tpu = DEFAULT_MATERIALS.find((m) => /^TPU/i.test(m.name));
+        if (tpu) fallback.materials.push({ ...tpu });
+      }
     }
     // Retired patterns in a stored settings blob are ignored (DESIGN §22).
     for (const k of ["cubic"] as PatternKey[]) {
@@ -266,6 +289,58 @@ export function budgetBounds(s: {
 
 /** The TYPE of a retained result. A result's full identity is (kind, load
  *  step) — see `ResultEntry.id` / `resultStashId`. */
+/** Refinement tiers (DESIGN §27 dec. 4): h/2, h/4 (default), h/8. */
+export const REFINE_TIERS = [2, 4, 8] as const;
+export type RefineTier = (typeof REFINE_TIERS)[number];
+
+/** Default box half-width in GLOBAL cells (§27 dec. 3) — the conservative end
+ *  of the ±1.5×/±3× feature-size rule for a driver of unknown quality. */
+export const REFINE_HALF_CELLS = 8;
+export const REFINE_HALF_MIN = 3;
+export const REFINE_HALF_MAX = 32;
+
+/** Hard ceiling on sub cells per run. Measured, not guessed: the sub grid plus
+ *  its multigrid hierarchy runs about 210 bytes per cell in the wasm heap
+ *  (`eps` + two TI weight fields + the padded node vectors + every coarse
+ *  level), so 8 M cells is ~1.7 GB — the most a 32-bit wasm heap can carry
+ *  alongside the global model without an allocation failure that would take the
+ *  session's result with it. Two runs go sequentially, so this bounds the peak. */
+export const REFINE_CELL_CAP = 8_000_000;
+
+/** The live refinement's UI state. */
+export interface RefineUi {
+  /** The clicked point, in analysis (undeformed) world mm. */
+  at: [number, number, number];
+  /** Where the click landed, in client pixels — the box marker, not the card. */
+  screen: { x: number; y: number };
+  /** Card position in client pixels. It docks out of the way rather than over
+   *  the point: the box IS the thing being looked at, and anchoring the panel
+   *  to it puts the panel on top of it. Dragged by the header from there. */
+  card: { x: number; y: number } | null;
+  halfCells: number;
+  tier: RefineTier;
+  /** How the stress is read (§27.6). Only offered on a STEP import. */
+  mode: RefineMode;
+  /** Which surface the box is drawn on (§27 dec. 15). */
+  surface: RefineSurface;
+  /** The box, priced without voxelizing anything — updates live with the slider. */
+  plan: RefinePlan | null;
+  /** Null until it has been run. */
+  result: RefineResult | null;
+  /** Value range of what is actually DRAWN in the box, so "fit to visible" can
+   *  fit to the refinement rather than to the whole part it sits in. */
+  range: [number, number] | null;
+  /** The result id + field the refinement was read off, so the card can be
+   *  dropped the moment either changes. */
+  resultId: string | null;
+  field: string;
+  busy: boolean;
+  /** What the running refinement is doing right now (§28: re-tessellating the
+   *  faces in the box, then solving), for the card's run button. */
+  stage: string | null;
+  error: string | null;
+}
+
 export type ResultKind =
   | "optimized"
   | "uniform"
@@ -453,7 +528,7 @@ function saveSettings(
   try {
     localStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ materials, curves, levels, seededIsotropic: true })
+      JSON.stringify({ materials, curves, levels, seededIsotropic: true, seededTpu: true })
     );
   } catch {
     // storage full/blocked: settings just won't persist
@@ -461,6 +536,51 @@ function saveSettings(
 }
 
 const initialSettings = loadSettings();
+
+// ---- multi-material settings (per browser; also saved in the project) ----
+const MM_KEY = "sig.mm.v1";
+function loadMm(): MmSettings {
+  try {
+    const raw = localStorage.getItem(MM_KEY);
+    return raw ? sanitizeMm(JSON.parse(raw)) : defaultMmSettings();
+  } catch {
+    return defaultMmSettings();
+  }
+}
+function saveMm(mm: MmSettings) {
+  try {
+    localStorage.setItem(MM_KEY, JSON.stringify(mm));
+  } catch {
+    // storage blocked: the settings just won't persist
+  }
+}
+
+/** The materials of a multi-material part: the part's material first, then the
+ *  additional ones (library names, duplicates and unknown names dropped). */
+export function mmMix(primary: Material, library: Material[], extra: string[]): Material[] {
+  const out: Material[] = [primary];
+  for (const n of extra) {
+    const m = library.find((x) => x.name === n);
+    if (m && !out.some((o) => o.name === m.name)) out.push(m);
+  }
+  return out;
+}
+
+/** State of the last multi-material run. */
+export interface MmRunState {
+  running: boolean;
+  progress: MmProgress | null;
+  history: MmProgress[];
+  summary: MmSummary | null;
+  /** Viewport color per material of the result, by name. */
+  colors: Record<string, string>;
+  /** True once loads, supports or materials changed after the run. */
+  stale: boolean;
+  error: string | null;
+}
+const emptyMmRun = (): MmRunState => ({ running: false, progress: null, history: [], summary: null, colors: {}, stale: false, error: null });
+/** Last result's surfaces, kept outside the reactive state (typed arrays). */
+let mmParts: { color: string; positions: Float32Array; indices: Uint32Array }[] | null = null;
 
 // ---- infill property library (DESIGN §24) ----
 // Loaded after the legacy settings so a pre-§24 user-calibrated curve can be
@@ -700,8 +820,19 @@ interface AppState {
   /** Material (occupancy-decoupled) stress display: report the true material
    *  stress at finite-cell cut cells (eps ÷ occupancy) instead of the
    *  occupancy-scaled value — removes the curved-skin staircase stripes.
-   *  Display-side only; the safety factor is unchanged. */
+   *  Display-side only; the safety factor is unchanged. ALWAYS ON since
+   *  2026-10-06: the occupancy-scaled alternative under-reads every cut cell,
+   *  and the switch confused experts. The engine setter stays for tests. */
   materialStress: boolean;
+  /** Paint the SURFACE-RECOVERED field instead of the raw read-back: every
+   *  boundary cell shows a patch fit of the clean interior around it rather
+   *  than its own staircase-polluted reading. Off by default — the fit is
+   *  degree-1, so it reads a stress CONCENTRATION low (see the wasm
+   *  `surface_recovery` note); the recovered value is still what the
+   *  mesh-stability band is measured from. Display-side only. ALWAYS OFF
+   *  since 2026-10-06 (no switch): painting a field that reads peaks low is
+   *  the unsafe picture; the recovered value still feeds the band. */
+  surfaceRecovery: boolean;
   /** Include the interlayer SHEAR term in the layer-adhesion criterion
    *  (DESIGN §15 dec. 1). Off = pure tension across the layers. Affects the
    *  sfz/sf fields, the orientation sweep and its preview — display-side
@@ -738,6 +869,12 @@ interface AppState {
   /** Part Topo: keep the cells under loads/supports solid (default on). Off =
    *  pure topology optimization that may carve those regions too. */
   retainBc: boolean;
+  /** Check solves after the optimization: re-solve the binned design. */
+  verifyDesign: boolean;
+  /** Solve the uniform + solid baselines for the comparison card. */
+  baselines: boolean;
+  /** Looser tolerances for the check solves (faster, compliance unchanged to ~1e-7). */
+  fastCheck: boolean;
   /** Solid-mode self-supporting overhang filter (prints without supports). */
   selfSupport: boolean;
   /** Overhang angle from horizontal (degrees) for the self-supporting filter. */
@@ -758,6 +895,11 @@ interface AppState {
   importingStep: boolean;
   error: string | null;
   notice: string | null;
+  /** DESIGN §28.6: the analysis grid does not resolve a gap inside the part
+   *  (set after a solve; its own banner, clickable). */
+  gapAlert: GapReport | null;
+  /** How many critical voxels the Mesh view is painting red (null = none). */
+  gapShown: number | null;
   check: CheckReport | null;
   stats: SolveStats | null;
   hasResult: boolean;
@@ -828,6 +970,27 @@ interface AppState {
     legendMax: number | null;
     showExtremes: boolean;
   } | null;
+  /** DESIGN §27 — the live LOCAL REFINEMENT. One at a time, session-only, and
+   *  dropped on any input change: it is a reading, not a result, so it has no
+   *  staleness badge, no roster entry and nothing in the project file. */
+  refine: RefineUi | null;
+  /** A right-click that landed on a refinable surface, awaiting the "Refine
+   *  here" confirmation. The menu step exists so the exaggeration can be
+   *  dropped to 0 BEFORE the box is drawn: the pick is re-projected onto the
+   *  undeformed geometry (that is where the analysis grid lives), so on an
+   *  exaggerated part the box would otherwise appear detached from the surface
+   *  that was clicked. */
+  refineOffer: { at: [number, number, number]; screen: { x: number; y: number } } | null;
+  /** Deformation exaggeration from before a refinement zeroed it — restored on
+   *  close. Same handshake the reaction view uses (`reactionPrevDeform`). */
+  refinePrevDeform: number | null;
+  /** The legend from before a refinement reading pinned its critical end to
+   *  the box's extreme (`prev`), and what it pinned (`applied`). Handed back
+   *  when the reading goes away — unless the legend was changed meanwhile. */
+  refineLegend: {
+    prev: [number | null, number | null];
+    applied: [number | null, number | null];
+  } | null;
   /** Retained, selectable results for the Results view's switcher. */
   results: ResultEntry[];
   /** Which retained result the Results (deformed) view is showing — a
@@ -859,8 +1022,6 @@ interface AppState {
   loadStepsOpen: boolean;
   /** Imprint & privacy modal (German Impressumspflicht). */
   imprintOpen: boolean;
-  /** Support/donation popup — shown when a run starts (unless suppressed). */
-  supportOpen: boolean;
   /** Startup disclaimer (legal): shown every load unless skipped below. */
   disclaimerOpen: boolean;
   /** Dev/testing escape hatch (persisted in this browser). */
@@ -937,7 +1098,7 @@ interface AppState {
   /** Result field shown in the Deformed view ("u" or a stress/strain kind). */
   resultField: string;
   /** Surface the results are mapped on: smooth STL or the analysis voxels. */
-  resultSurface: "stl" | "voxel";
+  resultSurface: ResultSurface;
   /** Min/max of the active stress/strain field, for the legend. */
   fieldRange: { min: number; max: number } | null;
   /** Per-support reactions of the "reaction" result view (legend table +
@@ -974,6 +1135,28 @@ interface AppState {
    *  (startup default). Silently a no-op when the assets are missing or a
    *  user model beat it to the viewport. */
   loadSampleModel(): Promise<void>;
+  /** Multi-material fork: Fusion simulation setup (.sdz) waiting for its
+   *  geometry. Applied automatically as soon as a STEP model is loaded. */
+  sdzPending: SdzSetup | null;
+  /** Status of the Fusion load case for the import hints in the UI. */
+  sdzState: SdzState;
+  /** Apply the waiting load case although not every referenced face was found. */
+  applySdzAnyway(): Promise<void>;
+  /** Drop the waiting load case. */
+  discardSdz(): void;
+  /** Multi-material settings (Properties: which library materials take part;
+   *  Optimize: objectives, budgets, run). */
+  mm: MmSettings;
+  mmRun: MmRunState;
+  setMm(patch: Partial<MmSettings>): void;
+  /** Run the multi-material optimization on the current setup. */
+  runMultiMaterial(): Promise<void>;
+  clearMultiMaterial(): void;
+  /** Open one or several dropped/selected files. A `.sdz` (Fusion simulation
+   *  export) together with a STEP file loads the model and applies the
+   *  study's material, loads and supports automatically; a `.sdz` alone is
+   *  held until the STEP arrives. Everything else behaves like `loadFile`. */
+  loadFiles(files: File[]): Promise<void>;
   /** Picker confirmed: bake the pending STL at `unitId`; `remember` = stop
    *  asking on future imports. */
   confirmImport(unitId: string, remember: boolean): void;
@@ -1152,9 +1335,7 @@ interface AppState {
   openLoadSteps(open: boolean): void;
   openImprint(open: boolean): void;
   /** Show the support popup unless the user suppressed it (7-day window). */
-  maybeShowSupport(): void;
   /** Close the support popup; when `dontShowAgain`, suppress it for 7 days. */
-  closeSupport(dontShowAgain: boolean): void;
   setResolution(r: ResolutionKey | "custom"): void;
   setCustomH(v: number): void;
   setBudget(v: number): void;
@@ -1180,7 +1361,6 @@ interface AppState {
   setStrainLayer(layer: number): Promise<void>;
   setSmoothStress(on: boolean): void;
   setLayerShear(on: boolean): void;
-  setMaterialStress(on: boolean): void;
   /** Flip between smooth and discrete (banded) result contours. */
   toggleBandedContour(): void;
   /** Set the discrete band count (turns banding on); clamped to MIN..MAX. */
@@ -1197,6 +1377,7 @@ interface AppState {
   setSfMeasure(m: "material" | "layer" | "both"): void;
   setOptMode(m: "graded" | "binary" | "solid"): void;
   setRetainBc(on: boolean): void;
+  setCheckOpts(p: Partial<Pick<AppState, "verifyDesign" | "baselines" | "fastCheck">>): void;
   setSelfSupport(on: boolean): void;
   setOverhangDeg(deg: number): void;
   setSolidPattern(p: "rectilinear" | "concentric"): void;
@@ -1206,7 +1387,7 @@ interface AppState {
    *  the export level — re-extracts the geometry and what later exports use. */
   setDensityThreshold(v: number): void;
   setExportSlicer(s: SlicerFlavor): void;
-  setResultSurface(surface: "stl" | "voxel"): Promise<void>;
+  setResultSurface(surface: ResultSurface): Promise<void>;
   consentDisclaimer(): void;
   setDisclaimerSkipped(on: boolean): void;
   setSampleSkipped(on: boolean): void;
@@ -1228,6 +1409,31 @@ interface AppState {
   logNote(msg: string): void;
   /** Switch the Results view to a retained result (instant — engine-stashed). */
   selectResult(id: string): Promise<void>;
+  // ---- DESIGN §27: local refinement ----
+  /** Right-click landed on the result surface: offer "Refine here" at the
+   *  cursor. Nothing is drawn and nothing moves until it is taken. */
+  offerRefine(point: [number, number, number], screen: { x: number; y: number }): void;
+  dismissRefineOffer(): void;
+  /** Take the offer: drop the exaggeration to 0, open the card on that point
+   *  and price its default box. Does NOT solve — the user sets the box first. */
+  beginRefine(point: [number, number, number], screen: { x: number; y: number }): Promise<void>;
+  /** Resize the box (slider / mouse wheel) or change the tier, and re-price. */
+  setRefineBox(halfCells: number): Promise<void>;
+  setRefineTier(tier: RefineTier): Promise<void>;
+  /** Redraw the box on the part surface or on the sub grid's voxel hull. Free
+   *  — the refinement is already solved, only the overlay is refetched. */
+  setRefineSurface(surface: RefineSurface): Promise<void>;
+  /** Pick how the stress is read (§27.6). Drops the current reading — the two
+   *  modes are different conventions, not two views of one number. Ignored
+   *  unless `surfaceRefinable`. */
+  setRefineMode(mode: RefineMode): Promise<void>;
+  /** Move the card (header drag). */
+  setRefineCardPos(pos: { x: number; y: number }): void;
+  /** Voxelize, drive and solve — the expensive part, behind its own button so
+   *  the cost is always consented to. */
+  runRefine(): Promise<void>;
+  /** Drop the refinement, in the engine and in the viewport. */
+  closeRefine(): void;
   /** Pin the legend's color range to the CURRENT step's data (the "fit"
    *  button) so stepping through load cases stays comparable. */
   fitLegend(): void;
@@ -1279,6 +1485,11 @@ interface AppState {
   /** Open a `.filasim` project: restore model, settings, design, and results. */
   openProject(file: File): Promise<void>;
   setViewMode(mode: ViewMode): Promise<void>;
+  /** §28.6: switch to the Mesh (voxel) view and paint the voxels that leave
+   *  the flagged gaps unresolved red, framed in the view. */
+  showGapVoxels(): Promise<void>;
+  /** Close the thin-gap banner and drop its red voxels. */
+  dismissGapAlert(): void;
   setWireframe(on: boolean): void;
   setSmoothShading(on: boolean): void;
   setFeatureEdges(on: boolean): void;
@@ -1326,6 +1537,10 @@ export interface OptIterSample {
   it: number;
   compliance: number;
   massFrac: number;
+  /** MGCG iterations of the verify / uniform / solid re-solves (diagnostics). */
+  verifyIters?: number;
+  uniformIters?: number;
+  solidIters?: number;
   meanInfill: number;
   change: number;
   meanChange: number;
@@ -1405,21 +1620,6 @@ let lastSectionPlane: { normal: [number, number, number]; constant: number } | n
 /** Dev/testing escape hatch for the startup disclaimer (this browser only). */
 const SKIP_DISCLAIMER_KEY = "sig-skip-disclaimer";
 
-/** Support popup (CTA shown when a run starts) — suppressed for 7 days when the
- *  user ticks "Don't show this again". We store an EXPIRY timestamp: once it
- *  passes, the decision is invalidated and the popup returns. */
-const SUPPORT_SUPPRESS_KEY = "filasim-support-suppress-until";
-const SUPPORT_SUPPRESS_MS = 7 * 24 * 60 * 60 * 1000;
-
-function supportSuppressed(): boolean {
-  try {
-    const until = Number(localStorage.getItem(SUPPORT_SUPPRESS_KEY));
-    return Number.isFinite(until) && until > 0 && Date.now() < until;
-  } catch {
-    return false;
-  }
-}
-
 function disclaimerSkippedInit(): boolean {
   try {
     return localStorage.getItem(SKIP_DISCLAIMER_KEY) === "1";
@@ -1478,6 +1678,18 @@ function pushScalarField(set: SetState, get: () => AppState): Promise<void> {
       const prev = s.reactionPrevDeform;
       set({ reactionPrevDeform: null });
       s.setDeformScale(prev);
+    }
+  }
+  // §27.6: the surface reading is only defined under `surfaceResultBlockedReason`'s
+  // three conditions, and two of them (the displayed field, the section plane)
+  // can be changed from elsewhere while it is active. Fall back to the STL
+  // surface rather than asking the engine for a field it cannot produce —
+  // every route that changes either one funnels through here.
+  {
+    const s = get();
+    if (s.resultSurface === "surface" && surfaceResultBlockedReason(s) !== null) {
+      set({ resultSurface: "stl" });
+      sceneEvents.onResultSurface?.("stl");
     }
   }
   return fieldServer.pushActiveField(
@@ -1553,8 +1765,8 @@ async function computeMinSf(
         engine.resultField("sfm"),
         engine.resultField("sfz"),
       ]);
-      session.setField("sfm", false, sfm);
-      session.setField("sfz", false, sfz);
+      session.setField("sfm", "stl", sfm);
+      session.setField("sfz", "stl", sfz);
     }
     const [m, z] = await Promise.all([
       engine.criterionSf("material"),
@@ -1761,10 +1973,50 @@ function logTime(): string {
 
 type SetState = (p: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void;
 
+/** Wall-clock of the last log line — the heartbeat below stays quiet while
+ *  the log is already moving (iteration lines, phase changes). */
+let lastLogAt = Date.now();
+
 function appendLog(set: SetState, msg: string) {
+  lastLogAt = Date.now();
   set((s) => ({
     logLines: [...s.logLines.slice(-(MAX_LOG_LINES - 1)), { t: logTime(), msg }],
   }));
+}
+
+/** DESIGN §28.6 dec. 19: after a solve, say where the analysis grid has fewer
+ *  than three voxels across a gap INSIDE a body: the global model does not
+ *  resolve it, so stresses near it read low. Gaps BETWEEN bodies only go to
+ *  the log: that is how an assembly fuses into one part, which is wanted.
+ *  Display-only — a scan that fails never blocks a result. */
+async function reportThinGaps(set: SetState, get: () => AppState): Promise<void> {
+  // A new grid or solution: whatever was flagged or painted before is stale.
+  sceneEvents.onGapCells?.(null, 0);
+  set({ gapAlert: null, gapShown: null });
+  let g: GapReport;
+  try {
+    g = await engine.gapReport();
+  } catch {
+    return;
+  }
+  if (g.flagged && g.widthMm !== null && g.at && g.resolvingH !== null) {
+    set({ gapAlert: g });
+    appendLog(
+      set,
+      `  thin gap: ${g.inBodyArea.toFixed(1)} mm² of wall under 3 voxels across inside a body ` +
+        `(narrowest ${g.widthMm.toFixed(2)} mm = ${(g.cellsAcross ?? 0).toFixed(1)} voxels, ` +
+        `${Math.round((100 * g.inBodyBridgedArea) / Math.max(g.inBodyArea, 1e-12))} % bridged) — ` +
+        `voxel ≤ ${g.resolvingH.toFixed(2)} mm resolves it`
+    );
+  }
+  if (g.betweenArea > 0) {
+    appendLog(
+      set,
+      `  bodies: bonded across ${g.betweenBridgedArea.toFixed(0)} mm² of narrow gaps; ` +
+        `${(g.betweenArea - g.betweenBridgedArea).toFixed(0)} mm² of narrow gaps stay open at this voxel size`
+    );
+  }
+  if (g.ms > 0) appendLog(set, `  thin-gap scan: ${g.sites.toLocaleString()} sites in ${(g.ms / 1000).toFixed(2)} s`);
 }
 
 /** Run the meshStep import worker on STEP bytes, narrating progress through
@@ -1902,17 +2154,24 @@ export interface SceneEvents {
   onDisplacements?: (disp: Float32Array | null, stats: { maxDisplacement: number } | null) => void;
   onVertexDensity?: (density: Float32Array | null) => void;
   onRegions?: (regions: OptRegion[] | null) => void;
+  /** Multi-material fork: per-material surface meshes (null clears). */
+  onMultiMaterial?: (parts: { color: string; positions: Float32Array; indices: Uint32Array }[] | null) => void;
   /** Result is a Part Topo body (solid): hide the original envelope hull in the
    *  result views and render the body opaque. */
   onResultSolid?: (solid: boolean) => void;
   /** Snapshot the current view to a square PNG for the 3MF plate thumbnail. */
   captureThumbnail?: () => Uint8Array | null;
+  /** AI-oriented annotated viewport capture (MCP bridge). */
+  captureForAgent?: (o: AgentCaptureOpts) => AgentCapture | null;
   onViewState?: (mode: ViewMode, deformScale: number) => void;
   onVoxelMesh?: (
     hull: Float32Array | null,
     edges: Float32Array | null,
     density?: Float32Array | null
   ) => void;
+  /** §28.6: the critical voxels (centres, cell size) painted red in the Mesh
+   *  view and framed; null clears them. */
+  onGapCells?: (centers: Float32Array | null, h: number) => void;
   /** Build-sim live preview: faint full-hull ghost (deactivated voxels). */
   onBuildGhost?: (positions: Float32Array | null) => void;
   /** Build-sim live preview: growing deformed active hull (printed voxels),
@@ -1933,6 +2192,8 @@ export interface SceneEvents {
   onMeshDensity?: (on: boolean) => void;
   /** Force the density ramp on mesh cells (inherent-strain layer view). */
   onMeshFieldColor?: (on: boolean) => void;
+  /** Multi-material fork: colour Mesh-view cells by material (palette; null = off). */
+  onMeshMaterials?: (palette: string[] | null) => void;
   /** Toggle the triangle-mesh wireframe overlay on the model. */
   onWireframe?: (on: boolean) => void;
   /** Toggle crease-aware smooth shading. */
@@ -2003,7 +2264,7 @@ export interface SceneEvents {
     edgeDisplacements: Float32Array | null
   ) => void;
   /** Which surface the deformed view shows: smooth STL or analysis voxels. */
-  onResultSurface?: (surface: "stl" | "voxel") => void;
+  onResultSurface?: (surface: ResultSurface) => void;
   /** User override of the color-scale range (nulls = auto). */
   onLegendRange?: (min: number | null, max: number | null) => void;
   /** Min/max location markers; unit drives the label formatting. */
@@ -2019,9 +2280,318 @@ export interface SceneEvents {
   /** Display-only orientation preview (DESIGN §15): rotate the part so the
    *  given layer normal (part frame) points up; null restores the true pose. */
   onOrientationPreview?: (dir: [number, number, number] | null) => void;
+  /** DESIGN §27 — the local-refinement box outline (nulls clear). `nested`:
+   *  the §28 nested box the overlay is read on; the outer box then draws
+   *  dashed, as the box that was solved only to drive it. */
+  onRefineBox?: (
+    lo: [number, number, number] | null,
+    hi?: [number, number, number],
+    nested?: { lo: [number, number, number]; hi: [number, number, number] }
+  ) => void;
+  /** DESIGN §27 — the refined box drawn in place (null clears). */
+  onRefineHull?: (data: RefineOverlay | null) => void;
+  /** DESIGN §27 — install/remove the right-click "Refine here" pick handler.
+   *  Installed only while a refinable result is live, so brush/erase modes,
+   *  setup views and non-stress fields never see it. */
+  onRefinePickHandler?: (
+    fn:
+      | ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void)
+      | null
+  ) => void;
 }
 
 export const sceneEvents: SceneEvents = {};
+
+// ---- DESIGN §27: local refinement helpers ----
+
+/** Which quantity a refinement headlines for a given display field. Mirrors
+ *  `normalize_refine_kind` in the engine — the two must agree or the card would
+ *  label the wrong number. */
+export function refineHeadlineKind(field: string): "s1" | "vm" | "sf" {
+  if (/^sf/.test(field)) return "sf";
+  if (field === "vm" || field === "svm") return "vm";
+  return "s1";
+}
+
+/** May the live result be refined (§27 dec. 1)? As-printed and Solid only,
+ *  and only while a stress or safety-factor field is displayed — an optimized
+ *  or uniform result carries a density field that is a solve OUTPUT, and Part
+ *  Topo masks its shape; modal and build-sim are out of scope entirely.
+ *  The envelope pseudo-step has no single driver, so it is excluded too
+ *  (§27 dec. 10 — the UI offers a one-click switch to the governing step). */
+export function refinableResult(s: AppState): boolean {
+  const e = s.results.find((r) => r.id === s.activeResultId);
+  if (!e || isEnvelope(e)) return false;
+  if (e.kind !== "asprinted" && e.kind !== "solid") return false;
+  if (resultStale(e, s.resultEpochs)) return false;
+  return /^(s1|s2|s3|vm|svm|sxx|syy|szz|sxy|syz|szx|sf)/.test(s.resultField);
+}
+
+/** Fields that HAVE a surface-shell analogue (§27.6). A displacement or a
+ *  density is not a traction-free surface stress state, and the greyed criterion
+ *  fields (`sfx`/`sfmx`/`sfzx`) are a cell-SCORED quantity by construction. */
+const SURFACE_FIELD_RE = /^(s1|s2|s3|vm|svm|sxx|syy|szz|sxy|syz|szx|sf|sfm|sfz)$/;
+
+/** May the whole-model SURFACE reading be shown right now (§27.6)? Returns the
+ *  reason it may not, or `null` when it may — one predicate so the chip, the
+ *  setter and the auto-drop below cannot drift apart.
+ *
+ *  Three conditions, each from the physics rather than from taste:
+ *  1. a STEP import — the tessellation IS the element mesh;
+ *  2. a stress or safety-factor field — see `SURFACE_FIELD_RE`;
+ *  3. no section plane — the closure is `σ·n = 0`, which holds on an outer
+ *     surface and is false on a cut face, where it reads ~0.35× the truth. */
+export function surfaceResultBlockedReason(s: AppState): string | null {
+  if (s.stepInfo === null) {
+    return "Needs a STEP import. On a mesh file this reading depends on how the file was triangulated, and no check of the triangles can tell when it is right. For stress analysis, import the part as STEP.";
+  }
+  if (!SURFACE_FIELD_RE.test(s.resultField)) {
+    return "Only stress and safety-factor fields have a surface reading.";
+  }
+  if (s.sectionOn) {
+    return "Not available while a section is cutting — the reading assumes a traction-free outer surface, which a cut face is not.";
+  }
+  if (resultIsSolidBody(s)) {
+    return "The optimized Part Topo body has no CAD surface to read.";
+  }
+  return null;
+}
+
+/** May the SURFACE-SHELL modes be offered (§27.6)?
+ *
+ *  Only on a STEP import. The reading is a constant-strain triangle on the
+ *  part's own tessellation, so the tessellation IS the element mesh: a coarse or
+ *  sliver-ridden STL would be differentiated as faithfully as a good one and
+ *  would report the mesher's noise as stress. meshStep tessellates from the
+ *  exact CAD surface with a controlled sag, which is the precondition the mode
+ *  needs and the reason it is gated rather than merely warned about.
+ *
+ *  (`surfshell` still drops slivers and reports the edge-length distribution —
+ *  the gate is the first line of defence, not the only one.)
+ *
+ *  DESIGN §29 tested opening it to STL (conditioned elements + a quality gate
+ *  on Q1–Q5): no gate exists. The peak depends on the element mesh itself, so
+ *  well-shaped STL meshes still read 5–65 points apart. The gate stays, and
+ *  the UI recommends STEP for stress analysis instead. */
+export function surfaceRefinable(s: AppState): boolean {
+  return s.stepInfo !== null;
+}
+
+/** Why the surface modes are unavailable — shown in place of the picker rather
+ *  than leaving a dead control with no explanation. */
+export function surfaceRefineBlockedReason(s: AppState): string | null {
+  if (surfaceRefinable(s)) return null;
+  return "Surface reading needs a STEP import. On a mesh file it depends on how the file was triangulated, and no check of the triangles can tell when it is right. For stress analysis, import the part as STEP.";
+}
+
+/** The print structure the walls-resolved run rebuilds — null for a Solid
+ *  result, where both material modes coincide and one solve runs. */
+function refinePrintedOpts(s: AppState): PrintedOptions | null {
+  const e = s.results.find((r) => r.id === s.activeResultId);
+  if (!e || e.kind !== "asprinted") return null;
+  const curve = s.curves[s.pattern];
+  return {
+    infillPct: s.printInfill,
+    exponent: curve.exponent,
+    coeff: curve.coeff,
+    perimeters: s.perimeters,
+    lineWidth: s.lineWidth,
+    topBottomLayers: s.topBottomLayers,
+    layerHeight: s.layerHeight,
+    anisotropic: s.anisotropicInfill,
+    tiRatios: activeTiRatios(s),
+  };
+}
+
+/** Fetch the box's overlay, falling back to the voxel hull when the part
+ *  surface has nothing inside the box — a refinement around an INTERIOR
+ *  concentration is a perfectly good refinement, it just has no skin to paint.
+ *  Returns the surface actually drawn. */
+async function fetchRefineOverlay(
+  field: string,
+  surface: RefineSurface
+): Promise<{ data: RefineOverlay; surface: RefineSurface; range: [number, number] | null }> {
+  let data: RefineOverlay;
+  let drawn: RefineSurface = surface;
+  if (surface === "stl") {
+    try {
+      data = await engine.refineOverlay(field, "stl");
+    } catch {
+      data = await engine.refineOverlay(field, "voxel");
+      drawn = "voxel";
+    }
+  } else {
+    data = await engine.refineOverlay(field, "voxel");
+  }
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of data.values) {
+    if (!Number.isFinite(v)) continue; // NaN = a cell the reading excludes
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return { data, surface: drawn, range: lo <= hi ? [lo, hi] : null };
+}
+
+/** The one number a refinement headlines, whichever mode produced it.
+ *
+ *  A SURFACE reading supersedes the cell reading when both are present: it is
+ *  the one the user asked for by picking the mode, and putting two different
+ *  conventions on screen with equal weight is how a reader ends up quoting
+ *  whichever is larger. The cell reading stays available underneath, labelled. */
+export function refineHeadline(
+  result: RefineResult | null,
+  field: string
+): { value: number; global: number; deltaPct: number; fromShell: boolean } | null {
+  const kind = refineHeadlineKind(field);
+  const sh = result?.shell?.fields.find((x) => x.kind === kind);
+  if (sh) return { value: sh.value, global: sh.global, deltaPct: sh.deltaPct, fromShell: true };
+  // §28: a Solid voxel box is headlined by A1eq.
+  const d = result?.deep?.fields.find((x) => x.kind === kind);
+  if (d) return { value: d.value, global: d.global, deltaPct: d.deltaPct, fromShell: false };
+  const f = result?.fields.find((x) => x.kind === kind);
+  if (f) return { value: f.value, global: f.global, deltaPct: f.deltaPct, fromShell: false };
+  return null;
+}
+
+/** Stretch the drawn range to contain the number the card reports, so "fit to
+ *  the box" produces a scale the headline actually sits on. They differ by the
+ *  nodal averaging: the card reports a CELL extreme over the scored set, the
+ *  picture shows that field averaged to the nodes and interpolated at the
+ *  surface, which always shaves the peak. Without this the legend tops out
+ *  BELOW the reported number and nothing on screen is saturated — which reads
+ *  as the two disagreeing when they are the same field. */
+function widenToReported(
+  range: [number, number] | null,
+  result: RefineResult | null,
+  field: string
+): [number, number] | null {
+  const f = refineHeadline(result, field);
+  if (!f || !Number.isFinite(f.value)) return range;
+  // §28 dec. 6: an under-resolved deep reading is an interval; the scale must
+  // hold both ends of what the card says to quote.
+  const iv = result?.deep?.fields.find((x) => x.kind === refineHeadlineKind(field))?.interval ?? null;
+  const lo = Math.min(f.value, iv ? iv[0] : f.value);
+  const hi = Math.max(f.value, iv ? iv[1] : f.value);
+  if (!range) return [lo, hi];
+  return [Math.min(range[0], lo), Math.max(range[1], hi)];
+}
+
+/** Pin the legend's CRITICAL end to the box: the top to its max on a stress
+ *  field, the bottom to its min on a safety factor (the red end there). The
+ *  other end stays as the user had it. Still one scale for both surfaces
+ *  (§27 dec. 15) — only its end moves, so the box's peak saturates instead of
+ *  sitting somewhere mid-scale under a hotter spot elsewhere on the part. */
+function pinRefineLegend(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState,
+  range: [number, number] | null,
+  field: string
+): void {
+  restoreRefineLegend(set, get);
+  if (!range) return;
+  const s = get();
+  const sf = refineHeadlineKind(field) === "sf";
+  let min = sf ? range[0] : s.legendMin;
+  let max = sf ? s.legendMax : range[1];
+  // A user bound on the other end that would invert the scale goes back to auto.
+  if (min !== null && max !== null && !(max > min)) {
+    if (sf) max = null;
+    else min = null;
+  }
+  set({ refineLegend: { prev: [s.legendMin, s.legendMax], applied: [min, max] }, legendMin: min, legendMax: max });
+  sceneEvents.onLegendRange?.(min, max);
+}
+
+/** Hand the legend back as it was before `pinRefineLegend` — only if it is
+ *  still what was pinned. A manual edit or the fit button is the user's own
+ *  choice, and a result/field switch has already reset it for the new plot. */
+function restoreRefineLegend(set: (p: Partial<AppState>) => void, get: () => AppState): void {
+  const s = get();
+  const rl = s.refineLegend;
+  if (!rl) return;
+  set({ refineLegend: null });
+  if (s.legendMin === rl.applied[0] && s.legendMax === rl.applied[1]) {
+    set({ legendMin: rl.prev[0], legendMax: rl.prev[1] });
+    sceneEvents.onLegendRange?.(rl.prev[0], rl.prev[1]);
+  }
+}
+
+/** DESIGN §28 dec. 8–9: before a Solid voxel probe on a STEP import, have
+ *  meshStep re-tessellate the curved CAD faces the box touches so their facets
+ *  are no longer than the box cell, and hand that surface to the engine for
+ *  the box. Returns the card's facet note. Never throws: any failure leaves the
+ *  engine on the imported facets and says why. */
+async function prepareRefineSurface(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState,
+  r: RefineUi
+): Promise<NonNullable<RefineDeep["facets"]>> {
+  const si = get().stepInfo;
+  if (!si) return { skipped: "mesh import: there is no CAD surface to re-tessellate" };
+  if (!meshstepSupportsFaceOverrides(si.meshstepVersion)) {
+    return { skipped: `meshStep ${si.meshstepVersion} cannot re-tessellate single faces (needs 0.1.2)` };
+  }
+  if (assemblyCache) return { skipped: "multi-body STEP: per-face re-tessellation is not supported yet" };
+  try {
+    const t0 = performance.now();
+    const req = await engine.refineRetess(r.at, r.halfCells, r.tier, si.opts.normalDeviation, si.opts.maxEdge);
+    if (req.length === 0) return { faces: 0, triangles: 0, ms: 0 };
+    const bytes = await engine.stepSource();
+    if (!bytes) return { skipped: "the STEP source is not available in this session" };
+    const overrides: Record<number, StepFaceOverride> = {};
+    for (const o of req) {
+      const entity = si.faceEntityIds[o.face];
+      if (entity === undefined) continue;
+      overrides[entity] = { normalDeviation: o.normalDev, maxEdge: Math.min(o.maxEdge, si.opts.maxEdge) };
+    }
+    const now = get().refine;
+    if (now) set({ refine: { ...now, stage: `Re-tessellating ${req.length} CAD face${req.length === 1 ? "" : "s"}…` } });
+    const p = await stepImporter.import(bytes.buffer as ArrayBuffer, undefined, si.opts, undefined, overrides);
+    // The import's dense face ids follow first appearance, which a different
+    // tessellation can reorder: map through the entity ids to the ORIGINAL
+    // import's dense numbering, the one the engine's faces carry.
+    const denseOf = new Map<number, number>();
+    si.faceEntityIds.forEach((entity, dense) => denseOf.set(entity, dense));
+    const face = new Uint32Array(p.faceOfTri.length);
+    for (let t = 0; t < face.length; t++) {
+      const d = denseOf.get(p.faceEntityIds[p.faceOfTri[t]]);
+      if (d === undefined) return { skipped: "the re-tessellation produced a face the import does not have" };
+      face[t] = d;
+    }
+    const positions = isIdentityTransform(si.toWorld) ? p.positions : transformPoints(si.toWorld, p.positions);
+    const ntri = face.length;
+    await engine.setRefineSurface(positions, p.indices, face);
+    return { faces: req.length, triangles: ntri, ms: performance.now() - t0 };
+  } catch (err) {
+    return { skipped: `re-tessellation failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** Re-price the box and redraw its outline. Free — no voxelization, no solve —
+ *  so it can run on every slider tick. */
+async function priceRefineBox(
+  set: (p: Partial<AppState>) => void,
+  get: () => AppState
+): Promise<void> {
+  const r = get().refine;
+  if (!r) return;
+  try {
+    const plan = await engine.refinePlan(r.at, r.halfCells, r.tier, REFINE_CELL_CAP);
+    const now = get().refine;
+    if (!now || now.at !== r.at || now.halfCells !== r.halfCells || now.tier !== r.tier) return;
+    set({ refine: { ...now, plan, error: null } });
+    sceneEvents.onRefineBox?.(plan.lo, plan.hi);
+  } catch (err) {
+    const now = get().refine;
+    if (now) {
+      set({
+        refine: { ...now, plan: null, error: err instanceof Error ? err.message : String(err) },
+      });
+    }
+    sceneEvents.onRefineBox?.(null);
+  }
+}
 
 /** Resolve the BCs the solver should see for one load step (DESIGN §13):
  *  drop BCs deactivated in the step and apply its per-step force / pressure
@@ -2100,7 +2670,189 @@ function inactiveBcIds(step: LoadStep | undefined): Set<string> {
   return set;
 }
 
+/** Where the Fusion load case stands (drives the hints on the import page). */
+export interface SdzState {
+  status: "none" | "waiting" | "needs-step" | "mismatch" | "applied" | "error";
+  study: string;
+  detail: string;
+}
+
 /** Push the active step's BC glyphs to the viewport. */
+/** Multi-material fork: apply a Fusion simulation setup (.sdz) to the loaded
+ *  STEP model — material, supports, forces and moments — by finding the CAD
+ *  faces the study refers to on the STEP mesh. */
+async function applySdzSetup(set: SetState, get: () => AppState, strict = false, force = false) {
+  const setup = get().sdzPending;
+  if (!setup) return;
+  const st = get();
+  const waiting =
+    "Setup aus der .sdz gelesen. Zum Anwenden wird die zugehörige STEP-Datei desselben Körpers gebraucht (aus Fusion exportieren und hier laden, oder beide Dateien zusammen hineinziehen).";
+  if (!st.model || !st.stepInfo?.faces || st.isSample) {
+    const detail = !st.model || st.isSample
+      ? "Zuerst das eigene Modell laden (STEP aus Fusion exportieren). Der Lastfall wird dann automatisch angewendet."
+      : "Das geladene Modell ist keine STEP-Datei. Lastfälle aus Fusion brauchen die STEP-Flächen desselben Körpers: STEP aus Fusion exportieren und laden.";
+    set({ notice: waiting, sdzState: { status: "needs-step", study: setup.studyName, detail } });
+    return;
+  }
+  const { matches, problems } = matchFaces(setup.faces, setup.faceCount, st.stepInfo.faces);
+  // `strict`: the model was already there before the .sdz came — only apply
+  // when it is evidently the same body (every referenced face found).
+  // Otherwise keep the setup waiting for the right geometry.
+  const wanted = new Set<number>();
+  for (const c of setup.constraints) c.faces.forEach((f) => wanted.add(f));
+  for (const l of setup.loads) l.faces.forEach((f) => wanted.add(f));
+  if (matches.size === 0 || (strict && !force && matches.size < wanted.size)) {
+    set({
+      sdzState: {
+        status: "mismatch",
+        study: setup.studyName,
+        detail:
+          matches.size === 0
+            ? "Keine der Flächen des Lastfalls wurde im geladenen Modell gefunden. Vermutlich stammt das Modell nicht vom selben Körper (oder wurde skaliert/verschoben). STEP desselben Körpers aus Fusion laden."
+            : `Nur ${matches.size} von ${wanted.size} Flächen des Lastfalls wurden im Modell gefunden. Passt das Modell zum Lastfall? Mit „Trotzdem anwenden“ werden nur die gefundenen Flächen belegt.`,
+      },
+      notice:
+        "Setup aus der .sdz gelesen, passt aber nicht zum geladenen Modell (die Flächen werden nicht gefunden). Bitte die STEP-Datei desselben Körpers aus Fusion laden.",
+    });
+    return;
+  }
+  const cadPatchIds = st.stepInfo.cadPatchIds;
+  const trisOf = (satFaces: number[]): Uint32Array => {
+    const dense = new Set<number>();
+    for (const f of satFaces) {
+      const m = matches.get(f);
+      if (m) dense.add(m.dense);
+    }
+    const out: number[] = [];
+    if (dense.size > 0) for (let t = 0; t < cadPatchIds.length; t++) if (dense.has(cadPatchIds[t])) out.push(t);
+    return Uint32Array.from(out);
+  };
+  const report: string[] = [];
+  const bcs: Bc[] = [];
+  const skip = (what: string) => report.push(`${what}: keine Fläche zugeordnet, übersprungen`);
+
+  for (const c of setup.constraints) {
+    const tris = trisOf(c.faces);
+    if (tris.length === 0) {
+      skip(`Lager "${c.name}"`);
+      continue;
+    }
+    const [ux, uy, uz] = c.fixed;
+    if (ux && uy && uz) {
+      bcs.push({ id: `bc${++bcCounter}`, kind: "fixed", name: c.name, tris });
+    } else if (ux || uy || uz) {
+      bcs.push({
+        id: `bc${++bcCounter}`,
+        kind: "displacement",
+        name: c.name,
+        tris,
+        axes: [ux, uy, uz],
+        disp: [0, 0, 0],
+      });
+      report.push(`Lager "${c.name}": nur die gesperrten Verschiebungsrichtungen übernommen`);
+    } else {
+      skip(`Lager "${c.name}" (keine Verschiebung gesperrt)`);
+    }
+  }
+  for (const l of setup.loads) {
+    const groups = l.perEntity && l.faces.length > 1 ? l.faces.map((f) => [f]) : [l.faces];
+    for (const g of groups) {
+      const tris = trisOf(g);
+      if (tris.length === 0) {
+        skip(`Last "${l.name}"`);
+        continue;
+      }
+      if (l.kind === "force") {
+        const F: [number, number, number] = [l.dir[0] * l.magnitude, l.dir[1] * l.magnitude, l.dir[2] * l.magnitude];
+        bcs.push({
+          id: `bc${++bcCounter}`,
+          kind: "force",
+          name: l.name,
+          tris,
+          force: F,
+          forceMode: "direction",
+          forceDir: l.dir,
+          forceMag: l.magnitude,
+          forceDirAuto: false,
+        });
+      } else {
+        const mag = l.magnitude * 1000; // N·m -> N·mm
+        bcs.push({
+          id: `bc${++bcCounter}`,
+          kind: "moment",
+          name: l.name,
+          tris,
+          moment: [l.dir[0] * mag, l.dir[1] * mag, l.dir[2] * mag],
+          momentMode: "direction",
+          momentDir: l.dir,
+          momentMag: mag,
+        });
+      }
+    }
+  }
+  if (setup.gravity && setup.gravity.magnitude > 0) {
+    report.push("Schwerkraft aus der Studie nicht übernommen (Eigengewicht ist bei Kunststoffbauteilen dieser Größe vernachlässigbar)");
+  }
+  report.push(...setup.ignored);
+  report.push(...problems);
+
+  // Material: Fusion materials are isotropic bulk plastics -> isotropic entry.
+  let materialNote = "";
+  if (setup.material) {
+    const mm = setup.material;
+    const m = isotropicMaterial({
+      name: `${mm.name} (Fusion)`,
+      e0: mm.e0,
+      nu: mm.nu,
+      density: mm.density,
+      yieldStrength: mm.yieldStrength || mm.tensileStrength,
+      ultimateStrength: mm.tensileStrength || mm.yieldStrength,
+      tangentModulus: mm.e0 / 100, // chart only; not in the Fusion export
+      strainAtRupture: 0.05, // chart only; not in the Fusion export
+      cte: mm.cte ?? 0,
+    });
+    const have = get().materials.findIndex((x) => x.name === m.name);
+    set({ materials: have >= 0 ? get().materials.map((x, i) => (i === have ? m : x)) : [...get().materials, m] });
+    // An isotropic material switches the app to shape optimization (Part Topo)
+    // and removes the infill modes. So an import never takes the selection
+    // away from a printable (FDM) material: the Fusion material is only added
+    // to the library and the user picks it in Properties if they want it.
+    if (isIsotropic(get().material)) {
+      get().setMaterial(m);
+      materialNote = ` Material "${m.name}" (E ${mm.e0.toFixed(0)} MPa, ν ${mm.nu}) gewählt.`;
+    } else {
+      materialNote =
+        ` Fusion-Material "${m.name}" (E ${mm.e0.toFixed(0)} MPa, ν ${mm.nu}) in die Materialliste aufgenommen, ` +
+        `aber nicht gewählt: Das aktuelle Material "${get().material.name}" bleibt, damit die Infill-Optimierung verfügbar ist.`;
+    }
+  }
+
+  const replaced = get().bcs.filter((b) => b.tris.length > 0).length;
+  set({
+    bcs,
+    activeBcId: null,
+    activeStep: 2,
+    sdzPending: null,
+    sdzState: {
+      status: "applied",
+      study: setup.studyName,
+      detail:
+        `${bcs.length} Randbedingung${bcs.length === 1 ? "" : "en"} gesetzt (${matches.size} von ${wanted.size} Flächen gefunden).` +
+        (replaced > 0 && !st.isSample ? ` ${replaced} vorhandene Randbedingung${replaced === 1 ? "" : "en"} wurde${replaced === 1 ? "" : "n"} ersetzt.` : "") +
+        (report.length ? ` Nicht übernommen: ${report.join("; ")}.` : ""),
+    },
+    notice:
+      `Setup aus "${setup.studyName}" übernommen: ${bcs.length} Randbedingung${bcs.length === 1 ? "" : "en"}.` +
+      materialNote +
+      (report.length ? ` Hinweise: ${report.join("; ")}.` : ""),
+  });
+  markResultsStale(set, get, "loads");
+  await pushBcs(get);
+  pushBcGlyphs(get, null);
+  appendLog(set, `Fusion-Setup "${setup.studyName}" angewendet: ${bcs.map((b) => b.name).join(", ")}`);
+  for (const [k, v] of matches) appendLog(set, `  SAT-Fläche ${k} -> STEP-Fläche ${v.dense} (${v.how})`);
+}
+
 function pushBcGlyphs(get: () => AppState, activeBcId?: string | null) {
   const id = activeBcId === undefined ? get().activeBcId : activeBcId;
   const step = activeStep(get());
@@ -2111,6 +2863,1234 @@ async function pushBcs(get: () => AppState) {
   // BCs paused on a hidden assembly body carry no triangles — the engine
   // treats an empty selection as an error at solve, so they never push.
   await engine.setBcs(effectiveBcs(get().bcs, activeStep(get())).filter((b) => !b.bodyOff));
+}
+
+// ---- Agent API (MCP bridge) -------------------------------------------------
+// A small, validated surface an AI assistant can drive through the local MCP
+// server (see /mcp and web/src/bridge/agentBridge.ts): list the model's faces,
+// place supports / forces / pressures / moments on them, inspect and check the
+// setup. Units: mm, N, MPa, N·mm. Coordinates: the model's CURRENT world frame
+// (Z is the build direction). Every function validates and throws a plain
+// Error whose message is returned to the assistant.
+
+export interface AgentFace {
+  id: number;
+  type: string;
+  areaMm2: number;
+  centroid: [number, number, number];
+  /** Unit, area-weighted outward normal (meaningless for closed/curved faces — see `type`). */
+  normal: [number, number, number];
+  bboxMin: [number, number, number];
+  bboxMax: [number, number, number];
+  triCount: number;
+  radiusMm?: number;
+}
+
+export type AgentBcKind =
+  | "fixed"
+  | "frictionless"
+  | "displacement"
+  | "cylindrical"
+  | "elastic"
+  | "force"
+  | "pressure"
+  | "bearing"
+  | "moment"
+  | "accel"
+  | "mass";
+
+export interface AgentBcSpec {
+  kind: AgentBcKind;
+  faces: number[];
+  name?: string;
+  /** displacement support: which global axes are held, and the prescribed values (mm). */
+  axes?: [boolean, boolean, boolean];
+  disp?: [number, number, number];
+  /** force: vector in N, OR `direction` + `magnitudeN`. */
+  force?: [number, number, number];
+  direction?: [number, number, number] | "into_surface" | "out_of_surface";
+  magnitudeN?: number;
+  /** pressure in MPa, positive pushes onto the surface. */
+  pressureMpa?: number;
+  /** moment vector in N·mm. */
+  momentNmm?: [number, number, number];
+  /** elastic support: bedding modulus k in N/mm³ (σ = k·u). */
+  stiffnessNPerMm3?: number;
+  /** cylindrical support: which local directions are held [radial, tangential, axial]. */
+  cylHeld?: [boolean, boolean, boolean];
+  /** accel: acceleration in g (1 g = 9810 mm/s²), as a vector, OR `direction` + `magnitudeG`. */
+  accelG?: [number, number, number];
+  magnitudeG?: number;
+  /** mass: component mass in grams, its centre of gravity in mm (default: centroid of the faces). */
+  massGrams?: number;
+  pointMm?: [number, number, number];
+  behavior?: "deformable" | "rigid";
+}
+
+function agentPatches(st: AppState): { ids: Uint32Array; source: "cad" | "patch" } {
+  if (!st.model) throw new Error("No model loaded in the app.");
+  const tri = st.model.positions.length / 9;
+  const cad = st.stepInfo?.cadPatchIds;
+  if (cad && cad.length === tri) return { ids: cad, source: "cad" };
+  if (st.model.patchIds.length === tri) return { ids: st.model.patchIds, source: "patch" };
+  throw new Error("The model has no face segmentation to select from.");
+}
+
+export function agentFaces(): AgentFace[] {
+  const st = useStore.getState();
+  const { ids, source } = agentPatches(st);
+  const pos = st.model!.positions;
+  type Acc = { a: number; c: [number, number, number]; n: [number, number, number]; lo: number[]; hi: number[]; k: number };
+  const acc = new Map<number, Acc>();
+  for (let t = 0; t < ids.length; t++) {
+    const o = 9 * t;
+    const ax = pos[o], ay = pos[o + 1], az = pos[o + 2];
+    const ux = pos[o + 3] - ax, uy = pos[o + 4] - ay, uz = pos[o + 5] - az;
+    const vx = pos[o + 6] - ax, vy = pos[o + 7] - ay, vz = pos[o + 8] - az;
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    const area = Math.hypot(nx, ny, nz);
+    let r = acc.get(ids[t]);
+    if (!r) {
+      r = { a: 0, c: [0, 0, 0], n: [0, 0, 0], lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity], k: 0 };
+      acc.set(ids[t], r);
+    }
+    r.a += area;
+    r.k++;
+    r.n[0] += nx; r.n[1] += ny; r.n[2] += nz;
+    for (let d = 0; d < 3; d++) {
+      r.c[d] += area * (pos[o + d] + pos[o + 3 + d] + pos[o + 6 + d]) / 3;
+      for (let v = 0; v < 3; v++) {
+        const q = pos[o + 3 * v + d];
+        if (q < r.lo[d]) r.lo[d] = q;
+        if (q > r.hi[d]) r.hi[d] = q;
+      }
+    }
+  }
+  const meta = source === "cad" ? st.stepInfo?.faces ?? null : null;
+  const rd = (x: number) => Math.round(x * 1000) / 1000;
+  const out: AgentFace[] = [];
+  for (const [id, r] of [...acc.entries()].sort((a, b) => a[0] - b[0])) {
+    const nl = Math.hypot(r.n[0], r.n[1], r.n[2]);
+    const m = meta?.[id];
+    out.push({
+      id,
+      type: m?.type ?? "patch",
+      areaMm2: rd(r.a),
+      centroid: [rd(r.c[0] / r.a), rd(r.c[1] / r.a), rd(r.c[2] / r.a)],
+      normal: nl > 1e-9 * Math.max(r.a, 1e-12) ? [rd(r.n[0] / nl), rd(r.n[1] / nl), rd(r.n[2] / nl)] : [0, 0, 0],
+      bboxMin: [rd(r.lo[0]), rd(r.lo[1]), rd(r.lo[2])],
+      bboxMax: [rd(r.hi[0]), rd(r.hi[1]), rd(r.hi[2])],
+      triCount: r.k,
+      ...(m?.radius != null ? { radiusMm: rd(m.radius) } : {}),
+    });
+  }
+  return out;
+}
+
+export function agentModelInfo() {
+  const st = useStore.getState();
+  if (!st.model) return { loaded: false as const };
+  const [x0, y0, z0, x1, y1, z1] = st.model.bbox;
+  return {
+    loaded: true as const,
+    isSample: st.isSample,
+    units: { length: "mm", force: "N", pressure: "MPa", moment: "N·mm" },
+    zIsBuildDirection: true,
+    bboxMin: [x0, y0, z0].map((v) => Math.round(v * 1000) / 1000),
+    bboxMax: [x1, y1, z1].map((v) => Math.round(v * 1000) / 1000),
+    sizeMm: [x1 - x0, y1 - y0, z1 - z0].map((v) => Math.round(v * 1000) / 1000),
+    triangles: st.model.triCount,
+    faceSource: st.stepInfo?.cadPatchIds?.length ? "STEP faces" : "surface patches",
+    material: st.material.name,
+    loadCount: st.bcs.filter((b) => b.tris.length > 0 || b.kind === "accel").length,
+  };
+}
+
+function unit3(v: [number, number, number], what: string): [number, number, number] {
+  const l = Math.hypot(v[0], v[1], v[2]);
+  if (!(l > 1e-12) || !v.every(Number.isFinite)) throw new Error(`${what}: vector must be finite and non-zero.`);
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+const fin3 = (v: unknown, what: string): [number, number, number] => {
+  if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => typeof x === "number" && Number.isFinite(x)))
+    throw new Error(`${what} must be an array of 3 finite numbers.`);
+  return v as [number, number, number];
+};
+
+export async function agentAddBc(spec: AgentBcSpec) {
+  const st = useStore.getState();
+  if (spec.kind === "accel") return agentAddAccel(spec);
+  const { ids } = agentPatches(st);
+  if (!Array.isArray(spec.faces) || spec.faces.length === 0) throw new Error("`faces` must list at least one face id (see list_faces).");
+  const want = new Set<number>(spec.faces);
+  const known = new Set<number>();
+  for (let t = 0; t < ids.length; t++) if (want.has(ids[t])) known.add(ids[t]);
+  const missing = [...want].filter((f) => !known.has(f));
+  if (missing.length) throw new Error(`Unknown face id(s): ${missing.join(", ")} (see list_faces).`);
+  const triList: number[] = [];
+  for (let t = 0; t < ids.length; t++) if (want.has(ids[t])) triList.push(t);
+  const tris = Uint32Array.from(triList);
+
+  // Area-weighted outward normal of the selection (for into/out-of-surface).
+  const pos = st.model!.positions;
+  const nrm: [number, number, number] = [0, 0, 0];
+  let area = 0;
+  for (const t of triList) {
+    const o = 9 * t;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    nrm[0] += nx; nrm[1] += ny; nrm[2] += nz;
+    area += Math.hypot(nx, ny, nz);
+  }
+
+  const kindName: Record<AgentBcKind, string> = {
+    fixed: "Fixed support",
+    frictionless: "Frictionless support",
+    displacement: "Displacement support",
+    force: "Force",
+    pressure: "Pressure",
+    moment: "Moment",
+    cylindrical: "Cylindrical support",
+    elastic: "Elastic support",
+    bearing: "Bearing load",
+    accel: "Acceleration",
+    mass: "Point mass",
+  };
+  const base: Bc = {
+    id: `bc${++bcCounter}`,
+    kind: spec.kind,
+    name: spec.name?.trim() || `${kindName[spec.kind]} (AI)`,
+    tris,
+  };
+  let bc: Bc;
+  switch (spec.kind) {
+    case "fixed":
+    case "frictionless":
+      bc = base;
+      break;
+    case "displacement": {
+      const axes = spec.axes ? (spec.axes.map(Boolean) as [boolean, boolean, boolean]) : ([false, false, true] as [boolean, boolean, boolean]);
+      if (axes.length !== 3) throw new Error("`axes` must be [x,y,z] booleans.");
+      if (!axes.some(Boolean)) throw new Error("`axes`: at least one axis must be held.");
+      bc = { ...base, axes, disp: spec.disp ? fin3(spec.disp, "disp") : [0, 0, 0] };
+      break;
+    }
+    case "force": {
+      let dir: [number, number, number];
+      let mag: number;
+      if (spec.force) {
+        const f = fin3(spec.force, "force");
+        mag = Math.hypot(f[0], f[1], f[2]);
+        dir = unit3(f, "force");
+      } else {
+        if (typeof spec.magnitudeN !== "number" || !Number.isFinite(spec.magnitudeN) || spec.magnitudeN <= 0)
+          throw new Error("Give `force` [Fx,Fy,Fz] in N, or `direction` plus a positive `magnitudeN`.");
+        mag = spec.magnitudeN;
+        if (spec.direction === "into_surface" || spec.direction === "out_of_surface") {
+          const n = unit3(nrm, "Selected faces have no defined normal; give an explicit direction.");
+          dir = spec.direction === "into_surface" ? [-n[0], -n[1], -n[2]] : n;
+        } else {
+          dir = unit3(fin3(spec.direction, "direction"), "direction");
+        }
+      }
+      if (mag > 1e6) throw new Error("Force above 1 MN rejected — check units (N).");
+      bc = {
+        ...base,
+        force: [dir[0] * mag, dir[1] * mag, dir[2] * mag],
+        forceMode: "direction",
+        forceDir: dir,
+        forceMag: mag,
+        forceDirAuto: false,
+      };
+      break;
+    }
+    case "pressure": {
+      const p = spec.pressureMpa;
+      if (typeof p !== "number" || !Number.isFinite(p) || p === 0) throw new Error("`pressureMpa` must be a non-zero number (MPa).");
+      if (Math.abs(p) > 1000) throw new Error("Pressure above 1000 MPa rejected — check units (MPa).");
+      bc = { ...base, pressure: p };
+      break;
+    }
+    case "moment": {
+      const m = fin3(spec.momentNmm, "momentNmm");
+      const mag = Math.hypot(m[0], m[1], m[2]);
+      if (!(mag > 0)) throw new Error("`momentNmm` must be non-zero (N·mm).");
+      bc = { ...base, moment: m, momentMode: "components", momentDir: unit3(m, "momentNmm"), momentMag: mag };
+      break;
+    }
+    case "elastic": {
+      const k = spec.stiffnessNPerMm3;
+      if (typeof k !== "number" || !Number.isFinite(k) || k <= 0) throw new Error("`stiffnessNPerMm3` must be a positive number (bedding modulus, N/mm³; ~100 = printed-plastic mount, >= 5000 ~ fixed).");
+      bc = { ...base, stiffness: k };
+      break;
+    }
+    case "cylindrical":
+    case "bearing":
+    case "mass":
+      return agentAddStoreKind(spec, tris, nrm, known, area);
+    default:
+      throw new Error(`Unsupported kind "${String((spec as { kind: unknown }).kind)}".`);
+  }
+
+  const set = useStore.setState as unknown as SetState;
+  const get = useStore.getState as () => AppState;
+  dropUnassignedBc(set, get, null);
+  pristineBcId = null;
+  useStore.setState({ bcs: [...useStore.getState().bcs, bc], activeBcId: bc.id });
+  markResultsStale(set, get, "loads");
+  await pushBcs(get);
+  pushBcGlyphs(get, bc.id);
+  appendLog(set, `AI assistant: ${bc.name} on face${known.size === 1 ? "" : "s"} ${[...known].join(", ")}`);
+  return { id: bc.id, name: bc.name, kind: bc.kind, faces: [...known], areaMm2: Math.round(area * 1000) / 1000 };
+}
+
+/** Kinds whose setup lives in store actions (cylinder fit, centroid CG): create
+ *  through those so the assistant gets exactly what the UI would produce. */
+async function agentAddStoreKind(
+  spec: AgentBcSpec,
+  tris: Uint32Array,
+  nrm: [number, number, number],
+  known: Set<number>,
+  area: number
+) {
+  const get = useStore.getState;
+  const kind = spec.kind as "cylindrical" | "bearing" | "mass";
+  get().addBc(kind);
+  const id = get().activeBcId!;
+  const rollback = (msg: string): never => {
+    get().removeBc(id);
+    throw new Error(msg);
+  };
+  const nm = spec.name?.trim();
+  if (nm) get().setBcName(id, nm);
+  get().updateBcTris(id, tris);
+  const cur = () => get().bcs.find((b) => b.id === id)!;
+  if (cur().tris.length === 0) {
+    rollback(cur().cylError ?? "The faces were rejected." + (kind === "mass" ? "" : " A cylindrical support / bearing load needs the face(s) of a bore or pin (cylindrical surface)."));
+  }
+  if (kind === "cylindrical") {
+    if (spec.cylHeld) {
+      if (spec.cylHeld.length !== 3) rollback("`cylHeld` must be [radial, tangential, axial] booleans.");
+      get().updateBcParams(id, { cylDof: spec.cylHeld.map(Boolean) as [boolean, boolean, boolean] });
+    }
+  } else if (kind === "bearing") {
+    let dir: [number, number, number];
+    let mag: number;
+    if (spec.force) {
+      const f = fin3(spec.force, "force");
+      mag = Math.hypot(f[0], f[1], f[2]);
+      dir = unit3(f, "force");
+    } else {
+      if (typeof spec.magnitudeN !== "number" || !Number.isFinite(spec.magnitudeN) || spec.magnitudeN <= 0)
+        rollback("Give `force` [Fx,Fy,Fz] in N, or `direction` (vector) plus a positive `magnitudeN`: the way the pin presses into the bore.");
+      mag = spec.magnitudeN!;
+      if (spec.direction === "into_surface" || spec.direction === "out_of_surface" || spec.direction == null)
+        rollback("A bearing load needs an explicit `direction` vector (which way the pin presses).");
+      dir = unit3(fin3(spec.direction, "direction"), "direction");
+    }
+    if (mag > 1e6) rollback("Force above 1 MN rejected — check units (N).");
+    get().updateBcParams(id, {
+      force: [dir[0] * mag, dir[1] * mag, dir[2] * mag],
+      forceMode: "direction",
+      forceDir: dir,
+      forceMag: mag,
+      forceDirAuto: false,
+    });
+  } else {
+    const g = spec.massGrams;
+    if (typeof g !== "number" || !Number.isFinite(g) || g < 0) rollback("`massGrams` must be a non-negative number (grams).");
+    get().updateBcParams(id, {
+      massGrams: g,
+      ...(spec.pointMm ? { point: fin3(spec.pointMm, "pointMm") } : {}),
+      ...(spec.behavior ? { behavior: spec.behavior } : {}),
+    });
+    if (!get().bcs.some((b) => b.kind === "accel"))
+      appendLog(useStore.setState as unknown as SetState, "AI assistant: a point mass only loads the part together with an acceleration — add one (add_acceleration).");
+  }
+  await pushBcs(get as unknown as () => AppState);
+  const bc = cur();
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: ${bc.name} on face${known.size === 1 ? "" : "s"} ${[...known].join(", ")}`);
+  void nrm;
+  return {
+    id: bc.id,
+    name: bc.name,
+    kind: bc.kind,
+    faces: [...known],
+    areaMm2: Math.round(area * 1000) / 1000,
+    ...(bc.cyl?.ok ? { cylinder: { radiusMm: r4(bc.cyl.radius), axis: bc.cyl.axis.map((v) => r4(v)), exact: !!bc.cyl.exact } } : {}),
+    ...(kind === "mass" ? { massGrams: bc.massGrams, pointMm: bc.point?.map((v) => r4(v)), behavior: bc.behavior } : {}),
+  };
+}
+
+/** Selection-less world acceleration (inertial load on self-weight and point masses). */
+async function agentAddAccel(spec: AgentBcSpec) {
+  const get = useStore.getState;
+  const G = ONE_G_MMS2;
+  let v: [number, number, number];
+  if (spec.accelG) {
+    const a = fin3(spec.accelG, "accelG");
+    v = [a[0] * G, a[1] * G, a[2] * G];
+  } else {
+    if (typeof spec.magnitudeG !== "number" || !Number.isFinite(spec.magnitudeG) || spec.magnitudeG <= 0)
+      throw new Error("Give `accelG` [ax,ay,az] in g, or `direction` plus a positive `magnitudeG` (1 g = 9810 mm/s²; gravity is [0,0,-1]).");
+    const d = unit3(fin3(spec.direction, "direction"), "direction");
+    v = [d[0] * spec.magnitudeG * G, d[1] * spec.magnitudeG * G, d[2] * spec.magnitudeG * G];
+  }
+  const mag = Math.hypot(v[0], v[1], v[2]);
+  if (mag > 1000 * G) throw new Error("Acceleration above 1000 g rejected — check units (g).");
+  get().addBc("accel");
+  const id = get().activeBcId!;
+  if (spec.name?.trim()) get().setBcName(id, spec.name.trim());
+  get().updateBcParams(id, { accelMode: "direction", accelDir: [v[0] / mag, v[1] / mag, v[2] / mag], accelMag: mag, accel: v });
+  await pushBcs(get as unknown as () => AppState);
+  const bc = get().bcs.find((b) => b.id === id)!;
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: ${bc.name} ${(mag / G).toFixed(3)} g`);
+  return { id: bc.id, name: bc.name, kind: bc.kind, faces: [], accelG: v.map((x) => r4(x / G)), accelMmS2: v.map((x) => r4(x)) };
+}
+
+export async function agentRemoveBc(id: string) {
+  const st = useStore.getState();
+  if (!st.bcs.some((b) => b.id === id)) throw new Error(`No load/support with id "${id}" (see list_loads).`);
+  st.removeBc(id);
+  return { removed: id };
+}
+
+export async function agentClearBcs() {
+  const set = useStore.setState as unknown as SetState;
+  const get = useStore.getState as () => AppState;
+  const n = useStore.getState().bcs.length;
+  pristineBcId = null;
+  useStore.setState({ bcs: [], activeBcId: null });
+  markResultsStale(set, get, "loads");
+  await pushBcs(get);
+  pushBcGlyphs(get, null);
+  appendLog(set, `AI assistant: cleared ${n} load/support entr${n === 1 ? "y" : "ies"}`);
+  return { cleared: n };
+}
+
+function agentFacesOfTris(st: AppState, tris: Uint32Array): number[] {
+  const { ids } = agentPatches(st);
+  const out = new Set<number>();
+  for (const t of tris) if (t < ids.length) out.add(ids[t]);
+  return [...out].sort((a, b) => a - b);
+}
+
+export function agentListBcs() {
+  const st = useStore.getState();
+  return st.bcs
+    .filter((b) => b.tris.length > 0 || b.kind === "accel")
+    .map((b) => ({
+      id: b.id,
+      name: b.name,
+      kind: b.kind,
+      faces: b.tris.length ? agentFacesOfTris(st, b.tris) : [],
+      ...(b.force ? { forceN: b.force } : {}),
+      ...(b.pressure != null && b.kind === "pressure" ? { pressureMpa: b.pressure } : {}),
+      ...(b.moment ? { momentNmm: b.moment } : {}),
+      ...(b.axes ? { axes: b.axes, dispMm: b.disp } : {}),
+      ...(b.accel ? { accelMmS2: b.accel, accelG: b.accel.map((v) => Math.round((v / ONE_G_MMS2) * 1e4) / 1e4) } : {}),
+      ...(b.kind === "elastic" ? { stiffnessNPerMm3: b.stiffness } : {}),
+      ...(b.kind === "cylindrical" ? { cylHeld: b.cylDof, cylinder: b.cyl?.ok ? { radiusMm: Math.round(b.cyl.radius * 1e4) / 1e4, axis: b.cyl.axis } : null } : {}),
+      ...(b.kind === "bearing" ? { cylinder: b.cyl?.ok ? { radiusMm: Math.round(b.cyl.radius * 1e4) / 1e4, axis: b.cyl.axis } : null } : {}),
+      ...(b.kind === "mass" ? { massGrams: b.massGrams, pointMm: b.point, behavior: b.behavior } : {}),
+    }));
+}
+
+/** Sanity check an assistant can run before the user optimizes: supports
+ *  present, loads present, net applied force / moment, and warnings. */
+export function agentCheckSetup() {
+  const st = useStore.getState();
+  const warnings: string[] = [];
+  const bcs = st.bcs.filter((b) => b.tris.length > 0);
+  const supports = bcs.filter((b) => ["fixed", "frictionless", "displacement", "cylindrical", "elastic"].includes(b.kind));
+  const hasAccel = st.bcs.some((b) => b.kind === "accel");
+  const loads = bcs.filter((b) => ["force", "pressure", "moment", "bearing"].includes(b.kind));
+  if (!st.model) return { ok: false, warnings: ["No model loaded."], supports: 0, loads: 0 };
+  const masses = bcs.filter((b) => b.kind === "mass");
+  if (masses.length && !hasAccel) warnings.push("A point mass only loads the part together with an acceleration (add_acceleration).");
+  if (hasAccel) loads.push(...st.bcs.filter((b) => b.kind === "accel"));
+  if (supports.length === 0) warnings.push("No support: the part is free-floating — add a fixed support.");
+  if (loads.length === 0) warnings.push("No load: add a force, pressure or moment.");
+  const pos = st.model.positions;
+  const net: [number, number, number] = [0, 0, 0];
+  for (const b of loads) {
+    if (b.kind === "force" || b.kind === "bearing") {
+      if (b.force) for (let d = 0; d < 3; d++) net[d] += b.force[d];
+    } else if (b.kind === "pressure" && b.pressure != null) {
+      for (const t of b.tris) {
+        const o = 9 * t;
+        const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+        const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+        // positive pressure pushes onto the surface: force = -p · (area · outward normal)
+        net[0] -= b.pressure * ((uy * vz - uz * vy) / 2);
+        net[1] -= b.pressure * ((uz * vx - ux * vz) / 2);
+        net[2] -= b.pressure * ((ux * vy - uy * vx) / 2);
+      }
+    }
+  }
+  const r = (x: number) => Math.round(x * 1000) / 1000;
+  const mag = Math.hypot(...net);
+  const [x0, y0, z0, x1, y1, z1] = st.model.bbox;
+  const diag = Math.hypot(x1 - x0, y1 - y0, z1 - z0);
+  const heavy = bcs.some((b) => b.force && Math.hypot(...b.force) > 5e5);
+  if (heavy) warnings.push("A force above 500 kN — check that the value is in N.");
+  return {
+    ok: warnings.length === 0,
+    supports: supports.length,
+    loads: loads.length,
+    netForceN: [r(net[0]), r(net[1]), r(net[2])],
+    netForceMagnitudeN: r(mag),
+    modelDiagonalMm: r(diag),
+    warnings,
+  };
+}
+
+// ---- Agent API: materials, print settings (layer height ...), multi-material ----
+
+const MATERIAL_FIELDS = [
+  "e0", "nu", "density", "strength", "strengthZ", "shearStrengthZ", "yieldStrength", "ultimateStrength",
+  "tangentModulus", "strainAtRupture", "cte", "shrink", "shrinkZ",
+] as const;
+
+function agentMaterialView(m: Material) {
+  const iso = isIsotropic(m);
+  return {
+    name: m.name,
+    process: iso ? "isotropic" : "fdm",
+    youngsModulusMpa: m.e0,
+    poisson: m.nu,
+    densityGPerCm3: m.density,
+    ...(iso
+      ? { yieldStrengthMpa: m.yieldStrength }
+      : { tensileStrengthMpa: m.strength, layerAdhesionStrengthMpa: m.strengthZ, yieldStrengthMpa: m.yieldStrength }),
+  };
+}
+
+function agentMmView() {
+  const st = useStore.getState();
+  const mix = mmMix(st.material, st.materials, st.mm.names);
+  return {
+    enabled: st.mm.enabled,
+    partMaterial: st.material.name,
+    mix: mix.map((m) => m.name),
+    keepMaterial: st.mm.keepName || mix[0]?.name,
+    maxPercent: st.mm.maxPercent,
+    weightCompliance: st.mm.wCompliance,
+    weightRisk: st.mm.wRisk,
+    riskExponent: st.mm.riskExponent,
+    cells: st.mm.cells,
+    maxIterations: st.mm.maxIter,
+    filterRadiusMm: st.mm.filterRadius,
+    multiStart: st.mm.multiStart,
+    printedSkin: st.mm.skin,
+    layerAdhesion: st.mm.layerAdhesion,
+    bondPercent: st.mm.bondPercent,
+  };
+}
+
+export function agentListMaterials() {
+  const st = useStore.getState();
+  return {
+    note: "Library values are placeholders / test values unless the user entered measured data.",
+    partMaterial: st.material.name,
+    materials: st.materials.map(agentMaterialView),
+    multiMaterial: agentMmView(),
+  };
+}
+
+export function agentSetPartMaterial(name: string) {
+  const st = useStore.getState();
+  const m = st.materials.find((x) => x.name === name);
+  if (!m) throw new Error(`Unknown material "${name}". Known: ${st.materials.map((x) => x.name).join(", ")}.`);
+  st.setMaterial(m);
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: part material ${m.name}`);
+  return agentListMaterials();
+}
+
+export interface AgentMaterialSpec {
+  name: string;
+  process?: "fdm" | "isotropic";
+  e0?: number;
+  nu?: number;
+  density?: number;
+  strength?: number;
+  strengthZ?: number;
+  shearStrengthZ?: number;
+  yieldStrength?: number;
+  ultimateStrength?: number;
+  tangentModulus?: number;
+  strainAtRupture?: number;
+  cte?: number;
+}
+
+/** Add a library material, or change the one with this name (omitted fields keep their value). */
+export function agentUpsertMaterial(spec: AgentMaterialSpec) {
+  const name = spec.name?.trim();
+  if (!name) throw new Error("`name` is required.");
+  const st = useStore.getState();
+  const idx = st.materials.findIndex((m) => m.name === name);
+  const old = idx >= 0 ? st.materials[idx] : null;
+  const num = (k: keyof AgentMaterialSpec, lo: number, hi: number) => {
+    const v = spec[k];
+    if (v === undefined) return undefined;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${k}\` must be a number in [${lo}, ${hi}].`);
+    return v;
+  };
+  const patch: Partial<Material> = {};
+  const lim: Record<string, [number, number]> = {
+    e0: [1, 1e6], nu: [0, 0.499], density: [0.01, 25], strength: [0.1, 5000], strengthZ: [0.1, 5000], shearStrengthZ: [0.1, 5000],
+    yieldStrength: [0.1, 5000], ultimateStrength: [0.1, 5000], tangentModulus: [0, 1e6], strainAtRupture: [0, 5], cte: [0, 1e-3],
+  };
+  for (const k of Object.keys(lim)) {
+    const v = num(k as keyof AgentMaterialSpec, lim[k][0], lim[k][1]);
+    if (v !== undefined) (patch as Record<string, number>)[k] = v;
+  }
+  const process = spec.process ?? (old ? (isIsotropic(old) ? "isotropic" : "fdm") : "fdm");
+  let m: Material;
+  if (process === "isotropic") {
+    const b = (old && isIsotropic(old) ? old : null) ?? ({ e0: 70000, nu: 0.33, density: 2.7, yieldStrength: 100, ultimateStrength: 120, tangentModulus: 700, strainAtRupture: 0.1, cte: 23e-6 } as Material);
+    const g = (k: (typeof MATERIAL_FIELDS)[number]) => (patch[k] ?? b[k]) as number;
+    m = isotropicMaterial({ name, e0: g("e0"), nu: g("nu"), density: g("density"), yieldStrength: g("yieldStrength"), ultimateStrength: g("ultimateStrength") ?? g("yieldStrength"), tangentModulus: g("tangentModulus") ?? 0, strainAtRupture: g("strainAtRupture") ?? 0.1, cte: g("cte") ?? 20e-6 });
+  } else {
+    const b: Material = old && !isIsotropic(old) ? old : { name, e0: 2000, nu: 0.35, density: 1.2, strength: 40, strengthZ: 28, shrink: 0.005, shrinkZ: 0.0025, yieldStrength: 36 };
+    m = { ...b, ...patch, name };
+    delete (m as { process?: unknown }).process;
+    if (patch.strength !== undefined && patch.yieldStrength === undefined && !old) m.yieldStrength = patch.strength * 0.9;
+    if (patch.strengthZ === undefined && patch.strength !== undefined && !old) m.strengthZ = patch.strength * 0.7;
+    if (m.strengthZ > m.strength) throw new Error("`strengthZ` (layer adhesion) above `strength` is implausible — check the values (MPa).");
+  }
+  if (idx >= 0) st.updateMaterial(idx, m);
+  else {
+    st.addMaterial(process);
+    const n = useStore.getState().materials.length - 1;
+    st.updateMaterial(n, m);
+  }
+  appendLog(useStore.setState as unknown as SetState, `AI assistant: material "${name}" ${idx >= 0 ? "changed" : "added"}`);
+  return agentMaterialView(useStore.getState().materials.find((x) => x.name === name)!);
+}
+
+export function agentRemoveMaterial(name: string) {
+  const st = useStore.getState();
+  const i = st.materials.findIndex((m) => m.name === name);
+  if (i < 0) throw new Error(`Unknown material "${name}".`);
+  if (st.materials.length <= 1) throw new Error("The library needs at least one material.");
+  if (st.material.name === name) throw new Error("This is the part material — choose another one first (set_part_material).");
+  st.removeMaterial(i);
+  st.setMm({ names: st.mm.names.filter((n) => n !== name) });
+  return { removed: name };
+}
+
+export interface AgentPrintSettings {
+  layerHeightMm?: number;
+  perimeters?: number;
+  lineWidthMm?: number;
+  topBottomLayers?: number;
+  printInfillPct?: number;
+  resolution?: "preview" | "normal" | "fine" | "custom";
+  cellSizeMm?: number;
+  snapVoxel?: boolean;
+  compositeSkin?: boolean;
+  anisotropicInfill?: boolean;
+}
+
+export function agentPrintSettings(patch?: AgentPrintSettings) {
+  const st = useStore.getState();
+  if (patch) {
+    const chk = (k: keyof AgentPrintSettings, lo: number, hi: number) => {
+      const v = patch[k];
+      if (v === undefined) return undefined;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${k}\` must be a number in [${lo}, ${hi}].`);
+      return v;
+    };
+    const lh = chk("layerHeightMm", 0.04, 0.6);
+    const per = chk("perimeters", 1, 8);
+    const lw = chk("lineWidthMm", 0.1, 1.5);
+    const tb = chk("topBottomLayers", 0, 20);
+    const inf = chk("printInfillPct", 5, 100);
+    const cell = chk("cellSizeMm", 0.05, 20);
+    if (patch.resolution !== undefined && !["preview", "normal", "fine", "custom"].includes(patch.resolution))
+      throw new Error("`resolution` must be preview, normal, fine or custom.");
+    if (lh !== undefined) st.setLayerHeight(lh);
+    if (per !== undefined) st.setPerimeters(per);
+    if (lw !== undefined) st.setLineWidth(lw);
+    if (tb !== undefined) st.setTopBottomLayers(tb);
+    if (inf !== undefined) st.setPrintInfill(inf);
+    if (cell !== undefined) {
+      st.setResolution("custom");
+      st.setCustomH(cell);
+    } else if (patch.resolution !== undefined) st.setResolution(patch.resolution);
+    if (patch.snapVoxel !== undefined) st.setSnapVoxel(!!patch.snapVoxel);
+    if (patch.compositeSkin !== undefined) st.setCompositeSkin(!!patch.compositeSkin);
+    if (patch.anisotropicInfill !== undefined) st.setAnisotropicInfill(!!patch.anisotropicInfill);
+    appendLog(useStore.setState as unknown as SetState, "AI assistant: print settings changed");
+  }
+  const s = useStore.getState();
+  return {
+    layerHeightMm: s.layerHeight,
+    perimeters: s.perimeters,
+    lineWidthMm: s.lineWidth,
+    wallThicknessMm: Math.round(s.perimeters * s.lineWidth * 1000) / 1000,
+    topBottomLayers: s.topBottomLayers,
+    topBottomThicknessMm: Math.round(s.topBottomLayers * s.layerHeight * 1000) / 1000,
+    printInfillPct: s.printInfill,
+    pattern: s.pattern,
+    resolution: s.resolution,
+    cellSizeMm: s.resolution === "custom" ? s.customH : s.voxelInfo?.h ?? null,
+    voxelGrid: s.voxelInfo ? { cellMm: s.voxelInfo.h } : null,
+    snapVoxel: s.snapVoxel,
+    compositeSkin: s.compositeSkin,
+    anisotropicInfill: s.anisotropicInfill,
+    note: "The layer height scales the top/bottom shell thickness (count × height) and the as-printed layer-adhesion model; it does not change the voxel grid.",
+  };
+}
+
+export interface AgentMmSettings {
+  /** Additional library materials mixed with the part material (empty = single material). */
+  materials?: string[];
+  /** Upper bound of a material's volume share in %, by name. */
+  maxPercent?: Record<string, number | null>;
+  keepMaterial?: string;
+  weightCompliance?: number;
+  weightRisk?: number;
+  riskExponent?: number;
+  cells?: number;
+  maxIterations?: number;
+  filterRadiusMm?: number;
+  multiStart?: boolean;
+  printedSkin?: boolean;
+  layerAdhesion?: boolean;
+  bondPercent?: number;
+}
+
+export function agentMultiMaterial(patch?: AgentMmSettings) {
+  const st = useStore.getState();
+  if (patch) {
+    const known = new Set(st.materials.map((m) => m.name));
+    const upd: Partial<MmSettings> = {};
+    if (patch.materials) {
+      for (const n of patch.materials) if (!known.has(n)) throw new Error(`Unknown material "${n}" (see list_materials).`);
+      upd.names = patch.materials.filter((n) => n !== st.material.name);
+      upd.enabled = upd.names.length > 0;
+    }
+    if (patch.maxPercent) {
+      const mp: Record<string, string> = { ...st.mm.maxPercent };
+      for (const [k, v] of Object.entries(patch.maxPercent)) {
+        if (!known.has(k)) throw new Error(`Unknown material "${k}" in maxPercent.`);
+        if (v === null) delete mp[k];
+        else if (typeof v !== "number" || !(v >= 0 && v <= 100)) throw new Error(`maxPercent["${k}"] must be 0..100 or null.`);
+        else mp[k] = String(v);
+      }
+      upd.maxPercent = mp;
+    }
+    if (patch.keepMaterial !== undefined) {
+      if (!known.has(patch.keepMaterial)) throw new Error(`Unknown keepMaterial "${patch.keepMaterial}".`);
+      upd.keepName = patch.keepMaterial;
+    }
+    const numOpt: [keyof AgentMmSettings, keyof MmSettings, number, number][] = [
+      ["weightCompliance", "wCompliance", 0, 1000],
+      ["weightRisk", "wRisk", 0, 1000],
+      ["riskExponent", "riskExponent", 1, 64],
+      ["cells", "cells", 200, 200000],
+      ["maxIterations", "maxIter", 1, 2000],
+      ["filterRadiusMm", "filterRadius", 0, 50],
+      ["bondPercent", "bondPercent", 0, 100],
+    ];
+    for (const [a, b, lo, hi] of numOpt) {
+      const v = patch[a];
+      if (v === undefined) continue;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < lo || v > hi) throw new Error(`\`${a}\` must be a number in [${lo}, ${hi}].`);
+      (upd as Record<string, unknown>)[b] = v;
+    }
+    if (patch.multiStart !== undefined) upd.multiStart = !!patch.multiStart;
+    if (patch.printedSkin !== undefined) upd.skin = !!patch.printedSkin;
+    if (patch.layerAdhesion !== undefined) upd.layerAdhesion = !!patch.layerAdhesion;
+    st.setMm(upd);
+    appendLog(useStore.setState as unknown as SetState, "AI assistant: multi-material settings changed");
+  }
+  return agentMmView();
+}
+
+/** Run the multi-material optimization on the current model + loads. */
+export async function agentRunMultiMaterial() {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  if (st.mm.names.length === 0) throw new Error("Add at least one more material first (set_multi_material).");
+  const issues = agentCheckSetup();
+  if (issues.supports === 0 || issues.loads === 0) throw new Error(`Setup incomplete: ${issues.warnings.join(" ")}`);
+  await useStore.getState().runMultiMaterial();
+  const run = useStore.getState().mmRun;
+  if (run.error) throw new Error(`Multi-material run failed: ${run.error}`);
+  const sm = run.summary;
+  if (!sm) throw new Error("The multi-material run produced no result.");
+  const names = sm.materials;
+  const share = (f: number[]) => Object.fromEntries(names.map((n, i) => [n, sig((f[i] ?? 0) * 100, 3)]));
+  return {
+    materials: names,
+    chosenDesign: sm.chosen,
+    iterations: sm.iterations,
+    converged: sm.converged,
+    volumeSharePercent: share(sm.volumeFractions),
+    massG: sig(sm.massG),
+    complianceNmm: sig(sm.compliance),
+    maxDisplacementMm: sig(sm.maxDisp),
+    failureRiskMax: sig(sm.riskMax),
+    failureRiskP: sig(sm.riskP),
+    failingCells: sm.failing,
+    grayFraction: sig(sm.grayFraction),
+    seconds: sig(sm.seconds, 3),
+    baselines: sm.baselines.map((b) => ({
+      design: b.label,
+      feasible: b.feasible,
+      complianceNmm: sig(b.compliance),
+      maxDisplacementMm: sig(b.maxDisp),
+      failureRiskMax: sig(b.riskMax),
+      volumeSharePercent: share(b.volumeFractions),
+    })),
+    reading:
+      "failureRiskMax >= 1 means a cell exceeds its allowable (stress, strain or layer adhesion). Lower complianceNmm = stiffer. baselines are the single-material designs of the same mix for comparison.",
+  };
+}
+
+// ---- Agent API: pipeline (import → loads → analysis → optimize → export) ----
+
+const b64ToBytes = (b64: string): Uint8Array => {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+};
+
+const bytesToB64 = (bytes: Uint8Array): string => {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+
+function failIfError(what: string) {
+  const e = useStore.getState().error;
+  if (e) throw new Error(`${what}: ${e}`);
+}
+
+/** Import a model (STL/3MF/STEP) and/or a Fusion load case (.sdz), like dropping files. */
+export async function agentImportFiles(files: { name: string; dataBase64: string }[]) {
+  if (!Array.isArray(files) || files.length === 0) throw new Error("No files given.");
+  for (const f of files) {
+    if (!/\.(stl|3mf|step|stp|sdz|smg|filasim)$/i.test(f.name ?? ""))
+      throw new Error(`Unsupported file type: ${f.name} (STL, 3MF, STEP, SDZ or a .smg / .filasim project).`);
+  }
+  const objs = files.map((f) => new File([b64ToBytes(f.dataBase64).slice()], f.name));
+  useStore.setState({ error: null });
+  await useStore.getState().loadFiles(objs);
+  failIfError("Import failed");
+  const s = useStore.getState();
+  return {
+    model: agentModelInfo(),
+    fileName: s.fileName,
+    loadCase: files.some((f) => /\.sdz$/i.test(f.name)) ? s.sdzState : undefined,
+    notice: s.notice,
+    loads: agentListBcs(),
+  };
+}
+
+const r4 = (x: number | null | undefined) =>
+  typeof x === "number" && Number.isFinite(x) ? Math.round(x * 1e4) / 1e4 + 0 : null;
+const sig = (x: number | null | undefined, d = 4) =>
+  typeof x === "number" && Number.isFinite(x) ? (Math.abs(x) < 1e-9 ? 0 : Number(x.toPrecision(d))) : null;
+
+/** Stiffness report of the live solution (analysis or optimized design),
+ *  per applied load plus reactions and the force balance. */
+export async function agentStiffnessReport() {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  const [ls, rf] = await Promise.all([engine.loadStiffness(), engine.reactionForces().catch(() => [])]);
+  // An acceleration is a body load, not an engine BC (the worker folds it into
+  // the body-load vector), so it has no entry in the engine's per-BC lists.
+  const pushed = effectiveBcs(st.bcs, activeStep(st)).filter((b) => !b.bodyOff && b.kind !== "accel");
+  if (ls.loads.length !== pushed.length)
+    throw new Error("The loads changed since the last solve — run the analysis again.");
+  const loads = pushed.flatMap((bc, i) => {
+    const l = ls.loads[i];
+    if (!l) return [];
+    return [
+      {
+        id: bc.id,
+        name: bc.name,
+        kind: bc.kind,
+        faces: bc.tris.length ? agentFacesOfTris(st, bc.tris) : [],
+        appliedForceN: l.forceN.map((v) => r4(v)),
+        appliedForceMagnitudeN: sig(l.forceMagnitudeN),
+        appliedMomentNmm: l.momentNmm.map((v) => r4(v)),
+        meanDisplacementMm: l.meanDisplacementMm.map((v) => sig(v)),
+        maxDisplacementMm: sig(l.maxDisplacementMm),
+        workNmm: sig(l.workNmm),
+        stiffness: sig(l.stiffness),
+        stiffnessUnit: l.stiffnessUnit,
+      },
+    ];
+  });
+  const reactions = pushed.flatMap((bc, i) => {
+    const r = rf[i];
+    return r ? [{ id: bc.id, name: bc.name, kind: bc.kind, forceN: r.force.map((v) => r4(v)), momentNmm: r.moment.map((v) => r4(v)) }] : [];
+  });
+  const applied = [0, 0, 0];
+  for (const l of ls.loads) if (l) for (let d = 0; d < 3; d++) applied[d] += l.forceN[d];
+  const react = [0, 0, 0];
+  for (const r of rf) if (r) for (let d = 0; d < 3; d++) react[d] += r.force[d];
+  const imbalance = Math.hypot(applied[0] + react[0], applied[1] + react[1], applied[2] + react[2]);
+  // Judge the balance against the loads' total size, not their net: opposing
+  // loads (a tension pair) have a net of ~0 and would divide by noise.
+  const appliedMag = ls.loads.reduce((a, l) => a + (l ? l.forceMagnitudeN : 0), 0);
+  const stats = st.stats;
+  const lines: string[] = [];
+  for (const l of loads) {
+    const m = Math.hypot(...(l.appliedMomentNmm as number[]));
+    const isCouple = l.kind === "moment";
+    const what = isCouple
+      ? `moment ${m.toFixed(1)} N·mm`
+      : l.kind === "pressure"
+        ? `pressure, resultant ${l.appliedForceMagnitudeN ?? 0} N`
+        : `${l.appliedForceMagnitudeN ?? 0} N`;
+    lines.push(
+      `${l.name} (${l.kind}, ${what}): ` +
+        `mean displacement ${Math.hypot(...(l.meanDisplacementMm as number[]).map((v) => v ?? 0)).toPrecision(3)} mm, ` +
+        `stiffness ${l.stiffness ?? "n/a"} ${l.stiffnessUnit}`
+    );
+  }
+  return {
+    units: { length: "mm", force: "N", stiffness: "N/mm (moment loads: N·mm/rad)", energy: "N·mm" },
+    definition:
+      "Per load: stiffness = |F|² / W with W = Σ f·u the work the load does on the solution. For a single force it equals F/δ with δ the displacement along the force. Higher = stiffer.",
+    solver: stats
+      ? {
+          converged: stats.converged,
+          iterations: stats.iterations,
+          relResidual: stats.relResidual,
+          seconds: sig(stats.seconds, 3),
+        }
+      : null,
+    maxDisplacementMm: sig(stats?.maxDisplacement),
+    complianceNmm: sig(ls.complianceNmm),
+    strainEnergyNmm: sig(ls.strainEnergyNmm),
+    loads,
+    reactions,
+    equilibrium: {
+      appliedForceN: applied.map((v) => r4(v)),
+      reactionForceN: react.map((v) => r4(v)),
+      imbalanceN: sig(imbalance),
+      relativeImbalance: appliedMag > 0 ? sig(imbalance / appliedMag) : null,
+      ok: appliedMag > 0 ? imbalance / appliedMag < 0.02 : imbalance < 1e-6,
+    },
+    summary: lines,
+  };
+}
+
+/** Solve the current setup (Analyze step) and report stiffness. */
+export async function agentRunAnalysis(opts: { asPrinted?: boolean; infillPct?: number } = {}) {
+  const s0 = useStore.getState();
+  if (!s0.model) throw new Error("No model loaded.");
+  if (!s0.bcs.some((b) => b.tris.length > 0)) throw new Error("No loads or supports set.");
+  if (opts.asPrinted !== undefined) s0.setAnalyzeMode(opts.asPrinted ? "printed" : "solid");
+  if (typeof opts.infillPct === "number") s0.setPrintInfill(Math.min(100, Math.max(1, opts.infillPct)));
+  useStore.setState({ error: null });
+  const t0 = Date.now();
+  await useStore.getState().runSolve();
+  failIfError("Analysis failed");
+  const s = useStore.getState();
+  if (!s.stats) throw new Error("The analysis produced no result (model under-constrained? see check_setup).");
+  const report = await agentStiffnessReport();
+  return {
+    kind: "analysis" as const,
+    mode: s.analyzeMode,
+    material: s.material.name,
+    infillPct: s.analyzeMode === "printed" ? s.printInfill : 100,
+    wallSeconds: Math.round((Date.now() - t0) / 100) / 10,
+    ...report,
+  };
+}
+
+/** Optimize infill (graded/binary) or shape for the current loads and report stiffness. */
+export async function agentRunOptimization(opts: { budgetPct?: number; mode?: "graded" | "binary" | "solid" } = {}) {
+  const s0 = useStore.getState();
+  if (!s0.model) throw new Error("No model loaded.");
+  if (!s0.bcs.some((b) => b.tris.length > 0)) throw new Error("No loads or supports set.");
+  if (opts.mode) s0.setOptMode(opts.mode);
+  if (typeof opts.budgetPct === "number") s0.setBudget(opts.budgetPct);
+  useStore.setState({ error: null });
+  const t0 = Date.now();
+  await useStore.getState().runOptimize();
+  failIfError("Optimization failed");
+  const s = useStore.getState();
+  const o = s.optSummary;
+  if (!o) throw new Error("The optimization produced no result.");
+  let stiffness: Awaited<ReturnType<typeof agentStiffnessReport>> | { error: string };
+  try {
+    stiffness = await agentStiffnessReport();
+  } catch (e) {
+    stiffness = { error: e instanceof Error ? e.message : String(e) };
+  }
+  const fin = (x: number | null | undefined) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+  return {
+    kind: "optimization" as const,
+    optMode: o.solid ? "solid (Part Topo)" : s.optMode,
+    material: s.material.name,
+    wallSeconds: Math.round((Date.now() - t0) / 100) / 10,
+    converged: o.converged,
+    iterations: o.iterations,
+    verified: o.verified !== false,
+    massGrams: sig(o.massGrams),
+    massSolidGrams: sig(o.massSolidGrams),
+    massFractionOfSolid: sig(o.massFrac),
+    meanInfill: sig(o.meanInfill),
+    levels: o.bins.map((b) => ({ density: sig(b.density), cells: b.cells })),
+    stiffnessVsSolid: sig(fin(o.stiffnessVsSolid)),
+    gainVsUniformEqualWeight: sig(fin(o.gainVsUniform)),
+    note:
+      "stiffnessVsSolid = stiffness of the optimized design as a fraction of the fully solid part (1 = as stiff as solid). gainVsUniformEqualWeight = how much stiffer than a uniform infill of the same weight (0.25 = 25 % stiffer).",
+    stiffness,
+  };
+}
+
+export type AgentExportKind = "project" | "project_with_results" | "slicer_3mf" | "shape_stl" | "modifiers_zip";
+
+/** Export through the app's own code paths; returns the bytes instead of downloading. */
+export async function agentExport(kind: AgentExportKind) {
+  const st = useStore.getState();
+  if (!st.model) throw new Error("No model loaded.");
+  const out: { name: string; mime: string; bytes: Uint8Array }[] = [];
+  downloadSink = (f) => out.push(f);
+  useStore.setState({ error: null });
+  try {
+    switch (kind) {
+      case "project":
+        await st.saveProject(false);
+        break;
+      case "project_with_results":
+        await st.saveProject(true);
+        break;
+      case "slicer_3mf":
+        if (!useStore.getState().optSummary) throw new Error("Run the optimization first — the slicer 3MF carries the optimized infill regions.");
+        await st.downloadThreeMf();
+        break;
+      case "shape_stl":
+        if (!useStore.getState().optSummary?.solid) throw new Error("shape_stl needs a Part Topo (shape) optimization result.");
+        await st.downloadShape();
+        break;
+      case "modifiers_zip":
+        if (!useStore.getState().optSummary) throw new Error("Run the optimization first.");
+        await st.downloadStls();
+        break;
+      default:
+        throw new Error(`Unknown export kind "${String(kind)}".`);
+    }
+  } finally {
+    downloadSink = null;
+  }
+  failIfError("Export failed");
+  const f = out[0];
+  if (!f) throw new Error("The export produced no file.");
+  return { name: f.name, mime: f.mime, sizeBytes: f.bytes.length, dataBase64: bytesToB64(f.bytes) };
+}
+
+// ---- Agent API: viewport for the assistant ---------------------------------
+
+export interface AgentViewportOpts {
+  view?: "iso" | "front" | "back" | "left" | "right" | "top" | "bottom" | "current" | "sheet";
+  /** "setup" shows the part with loads; "result" the colored result view. */
+  mode?: "setup" | "result";
+  /** Result field to show (see RESULT_FIELDS values, e.g. "u", "vm", "sf"); implies mode "result". */
+  field?: string;
+  /** Draw numbered load/support markers and force arrows (default true). */
+  loads?: boolean;
+  /** Draw face ids on front-facing faces (default false). */
+  faceLabels?: boolean;
+  minFaceAreaMm2?: number;
+  /** Longest image side in px (default 900; sheet 1400). */
+  maxDim?: number;
+  format?: "jpeg" | "png";
+}
+
+const AGENT_VIEWS: Record<string, CameraView> = {
+  iso: "default",
+  front: "front",
+  back: "behind",
+  left: "left",
+  right: "right",
+  top: "top",
+  bottom: "bottom",
+};
+
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+/** Face anchors: a point ON each face (the triangle nearest its centroid) with that
+ *  triangle's normal — curved faces have centroids inside the part. */
+function agentFaceAnchors(st: AppState, faces: AgentFace[]) {
+  const { ids } = agentPatches(st);
+  const pos = st.model!.positions;
+  const cen = new Map(faces.map((f) => [f.id, f.centroid]));
+  const best = new Map<number, { d: number; p: [number, number, number]; n: [number, number, number] }>();
+  for (let t = 0; t < ids.length; t++) {
+    const c = cen.get(ids[t]);
+    if (!c) continue;
+    const o = 9 * t;
+    const px = (pos[o] + pos[o + 3] + pos[o + 6]) / 3;
+    const py = (pos[o + 1] + pos[o + 4] + pos[o + 7]) / 3;
+    const pz = (pos[o + 2] + pos[o + 5] + pos[o + 8]) / 3;
+    const d = (px - c[0]) ** 2 + (py - c[1]) ** 2 + (pz - c[2]) ** 2;
+    const cur = best.get(ids[t]);
+    if (cur && cur.d <= d) continue;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    best.set(ids[t], { d, p: [px, py, pz], n: [nx / l, ny / l, nz / l] });
+  }
+  return best;
+}
+
+/** Area-weighted centroid and outward normal of a triangle selection. */
+function selectionPoint(st: AppState, tris: Uint32Array) {
+  const pos = st.model!.positions;
+  const c = [0, 0, 0];
+  const n = [0, 0, 0];
+  let area = 0;
+  for (const t of tris) {
+    const o = 9 * t;
+    const ux = pos[o + 3] - pos[o], uy = pos[o + 4] - pos[o + 1], uz = pos[o + 5] - pos[o + 2];
+    const vx = pos[o + 6] - pos[o], vy = pos[o + 7] - pos[o + 1], vz = pos[o + 8] - pos[o + 2];
+    const nx = (uy * vz - uz * vy) / 2, ny = (uz * vx - ux * vz) / 2, nz = (ux * vy - uy * vx) / 2;
+    const a = Math.hypot(nx, ny, nz);
+    area += a;
+    n[0] += nx; n[1] += ny; n[2] += nz;
+    for (let d = 0; d < 3; d++) c[d] += (a * (pos[o + d] + pos[o + 3 + d] + pos[o + 6 + d])) / 3;
+  }
+  const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+  return {
+    world: [c[0] / (area || 1), c[1] / (area || 1), c[2] / (area || 1)] as [number, number, number],
+    normal: [n[0] / nl, n[1] / nl, n[2] / nl] as [number, number, number],
+  };
+}
+
+const MARKER_COLOR: Record<string, string> = {
+  fixed: "#1d4ed8",
+  frictionless: "#1d4ed8",
+  displacement: "#1d4ed8",
+  cylindrical: "#1d4ed8",
+  elastic: "#1d4ed8",
+  force: "#ea580c",
+  bearing: "#ea580c",
+  pressure: "#7c3aed",
+  moment: "#059669",
+  mass: "#0f766e",
+};
+
+/** Annotated, token-efficient picture of the viewport plus everything needed to
+ *  read it numerically (pixel → mm, marker table, legend). */
+export async function agentViewport(o: AgentViewportOpts = {}) {
+  const st0 = useStore.getState();
+  if (!st0.model) throw new Error("No model loaded.");
+  if (!sceneEvents.captureForAgent) throw new Error("The 3D viewport is not available (hidden tab?).");
+  const view = o.view ?? "iso";
+  if (view !== "current" && view !== "sheet" && !AGENT_VIEWS[view]) throw new Error(`Unknown view "${view}".`);
+  const wantResult = o.mode === "result" || !!o.field;
+  if (wantResult && !st0.hasResult && !st0.optSummary)
+    throw new Error("No results yet — run run_analysis or run_optimization first, or use mode \"setup\".");
+  if (o.mode === "setup" && st0.viewMode !== "setup") await st0.setViewMode("setup");
+  if (wantResult && st0.viewMode !== "deformed") await st0.setViewMode("deformed");
+  if (o.field) {
+    if (!RESULT_FIELDS.some((f) => f.value === o.field))
+      throw new Error(`Unknown field "${o.field}". Use one of: ${RESULT_FIELDS.map((f) => f.value).join(", ")}.`);
+    await useStore.getState().setResultField(o.field);
+  }
+  await nextFrame();
+  await nextFrame();
+  const st = useStore.getState();
+
+  // Markers: one per load/support, numbered in list order.
+  const bcs = effectiveBcs(st.bcs, activeStep(st)).filter((b) => b.tris.length > 0 && !b.bodyOff);
+  const showLoads = o.loads !== false;
+  const markerInfo = bcs.map((b, i) => {
+    const g = selectionPoint(st, b.tris);
+    const dir =
+      b.kind === "force" || b.kind === "bearing"
+        ? b.force
+        : b.kind === "pressure" && b.pressure != null
+          ? ((b.pressure >= 0 ? g.normal.map((v) => -v) : g.normal) as [number, number, number])
+          : undefined;
+    return { n: i + 1, bc: b, world: g.world, dir };
+  });
+  const faceList = o.faceLabels ? agentFaces() : [];
+  const minArea = o.minFaceAreaMm2 ?? 0;
+  const labelFaces = faceList
+    .filter((f) => f.areaMm2 >= minArea)
+    .sort((a, b) => b.areaMm2 - a.areaMm2)
+    .slice(0, 60);
+  const anchors = o.faceLabels ? agentFaceAnchors(st, labelFaces) : new Map();
+
+  // Legend of the active result field.
+  let legend: AgentCaptureOpts["legend"] = null;
+  let legendText: string | null = null;
+  if (st.viewMode === "deformed" && st.hasResult && st.resultField !== "reaction") {
+    const lo = st.legendMin ?? st.fieldRange?.min;
+    const hi = st.legendMax ?? st.fieldRange?.max;
+    if (typeof lo === "number" && typeof hi === "number" && hi > lo) {
+      const def = RESULT_FIELDS.find((f) => f.value === st.resultField);
+      legend = { title: def?.label ?? st.resultField, unit: def?.unit ?? "", min: lo, max: hi, flip: st.resultField.startsWith("sf") };
+      legendText = `${legend.title}: blue = ${sig(lo)}, red = ${sig(hi)} ${legend.unit}`.trim() + (legend.flip ? " (flipped: red = low = critical)" : "");
+    }
+  }
+
+  const views: (CameraView | "current")[] =
+    view === "sheet" ? ["default", "front", "top", "right"] : view === "current" ? ["current"] : [AGENT_VIEWS[view]];
+  const cap = sceneEvents.captureForAgent({
+    views,
+    maxDim: Math.min(2000, Math.max(300, o.maxDim ?? (view === "sheet" ? 1400 : 900))),
+    format: o.format ?? "jpeg",
+    markers: showLoads
+      ? markerInfo.map((m) => ({
+          label: String(m.n),
+          world: m.world,
+          dir: m.dir,
+          color: MARKER_COLOR[m.bc.kind] ?? "#64748b",
+        }))
+      : [],
+    faces: labelFaces.flatMap((f) => {
+      const a = anchors.get(f.id);
+      return a ? [{ id: f.id, world: a.p, normal: a.n }] : [];
+    }),
+    legend,
+  });
+  if (!cap) throw new Error("The viewport has no size (is the 3D view visible?).");
+
+  return {
+    image: { dataBase64: cap.dataBase64, mime: cap.mime, width: cap.width, height: cap.height },
+    state: {
+      viewMode: st.viewMode,
+      resultField: st.viewMode === "deformed" ? st.resultField : null,
+      deformScale: st.viewMode === "deformed" ? st.deformScale : null,
+      material: st.material.name,
+    },
+    legend: legendText,
+    views: cap.views,
+    markers: markerInfo.map((m) => ({
+      n: m.n,
+      id: m.bc.id,
+      name: m.bc.name,
+      kind: m.bc.kind,
+      faces: agentFacesOfTris(st, m.bc.tris),
+      colour: MARKER_COLOR[m.bc.kind] ?? "grey",
+      ...(m.bc.force ? { forceN: m.bc.force } : {}),
+      ...(m.bc.kind === "pressure" ? { pressureMpa: m.bc.pressure } : {}),
+      ...(m.bc.kind === "moment" ? { momentNmm: m.bc.moment } : {}),
+      worldMm: m.world.map((v) => Math.round(v * 100) / 100),
+    })),
+    readingGuide:
+      "Numbered discs = loads/supports (blue = support, orange = force with arrow in force direction, violet = pressure, green = moment); the number matches `markers`. " +
+      "Small grey-blue numbers on faces (if enabled) are face ids for add_support/add_force. Bottom-left triad = world X (red), Y (green), Z (blue = build direction); " +
+      "a dot means that axis points at or away from you. Bottom bar = scale in mm. Colour bar (result views) = field range. " +
+      "To convert a pixel to mm use `views[i].mmPerPixel` (orthographic; 1 px = that many mm in the image plane) with `screenRight`/`screenUp` as the world directions of image x and up.",
+  };
 }
 
 // ---- assembly component list (multi-body activate / deactivate) ----
@@ -2516,6 +4496,7 @@ async function applyActiveSet(set: SetState, get: () => AppState, mask: boolean[
     await engine.setCompositeSkin(get().compositeSkin);
     await engine.setSmoothStress(get().smoothStress);
     await engine.setMaterialStress(get().materialStress);
+      await engine.setSurfaceRecovery(get().surfaceRecovery);
     await engine.setLayerShear(get().layerShear);
     // 5. Segmentation source: the reply's patches are the load default (CAD
     //    faces for STEP, engine crease default otherwise) — restore the
@@ -2618,7 +4599,7 @@ async function applyActiveSet(set: SetState, get: () => AppState, mask: boolean[
               : "The active body has disconnected parts — they only fuse where gaps are smaller than the voxel size."
             : null,
           openActive
-            ? "An active body is an open (sheet) body — filaSim needs closed solids, check the part carefully."
+            ? "An active body is an open (sheet) body — the solver needs closed solids, check the part carefully."
             : null,
           paused > 0
             ? `${paused} condition${paused > 1 ? "s" : ""} sit on hidden bodies — paused until those bodies return.`
@@ -2890,9 +4871,33 @@ async function pushSnap(get: () => AppState) {
 /** (Re)build the Mesh-view voxel hull: full, or voxel-true cut by the
  *  section plane (whole cells dropped — the interior cells become visible,
  *  so the skin thickness can be inspected instead of a planar cut). */
+/** Palette (hex per material index) of the last multi-material run; null = none. */
+let mmPalette: string[] | null = null;
+
 async function refreshMeshView(set: SetState, get: () => AppState): Promise<boolean> {
   const st = get();
   if (!st.model || st.viewMode !== "mesh") return true;
+  // Multi-material fork: with a result present, the Mesh view colours every
+  // cell by its material (voxel-true section included). The density tint
+  // toggle and the strain view keep priority when the user turned them on.
+  if (!st.strainView && !st.meshDensity && st.mm.enabled && st.mmRun.summary && mmPalette) {
+    try {
+      const cutting = st.sectionOn && lastSectionPlane !== null;
+      const { hull, edges, material, info } = await engine.voxelMeshMm(cutting ? lastSectionPlane : null);
+      if (get().viewMode !== "mesh") return true;
+      set({ voxelInfo: info, voxelMeshReady: true });
+      sceneEvents.onVoxelCutActive?.(cutting);
+      sceneEvents.onMeshFieldColor?.(false);
+      sceneEvents.onMeshMaterials?.(mmPalette);
+      sceneEvents.onVoxelMesh?.(hull, edges, material);
+      return true;
+    } catch (e) {
+      sceneEvents.onMeshMaterials?.(null);
+      set({ error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  }
+  sceneEvents.onMeshMaterials?.(null);
   // Inherent-strain layer view: voxel hull up to the scrubbed build layer,
   // cells colored by their per-element strain source (∝ density). Uses the
   // material shrink (XY/Z) to scale the reported source magnitude.
@@ -2950,6 +4955,7 @@ async function refreshMeshView(set: SetState, get: () => AppState): Promise<bool
 async function prebuildMeshView(set: SetState, get: () => AppState) {
   const st = get();
   if (!st.model || st.voxelMeshReady) return;
+  if (st.mm.enabled && st.mmRun.summary) return; // built lazily with material colours
   const wall = st.perimeters * st.lineWidth;
   try {
     const { hull, edges, density, info } = await engine.voxelMeshCut(
@@ -2974,7 +4980,10 @@ async function prebuildMeshView(set: SetState, get: () => AppState) {
  *  the whole set (engine stash included) and snap out of any result view. */
 function invalidateResults(set: (p: Partial<AppState>) => void, get: () => AppState) {
   clearEnvelopeCache();
+  sceneEvents.onGapCells?.(null, 0);
   set({
+    gapAlert: null,
+    gapShown: null,
     check: null,
     stats: null,
     hasResult: false,
@@ -3052,6 +5061,11 @@ function markResultsStale(
   get: () => AppState,
   ...keys: (keyof ResultEpochs)[]
 ) {
+  // Multi-material result: outdated once loads, supports or materials change.
+  const mmr = get().mmRun;
+  if (mmr.summary && !mmr.stale && (keys.includes("loads") || keys.includes("material"))) {
+    set({ mmRun: { ...mmr, stale: true } });
+  }
   if (get().results.length === 0) return;
   const ep = { ...get().resultEpochs };
   for (const k of keys) ep[k] += 1;
@@ -3257,7 +5271,11 @@ function orientFetchField(set: SetState, get: () => AppState) {
         const sw = get().orientSweep;
         if (!sel || !sw) break;
         const dir = orientDir(-90 + sel.ip * sw.stepDeg, -90 + sel.ir * sw.stepDeg);
-        const values = await engine.layerSfField(dir, sw.ids, get().resultSurface);
+        // The §15 orientation preview samples the LAYER criterion, which is a
+        // cell quantity with no surface-shell analogue — the surface reading
+        // borrows the STL geometry, so it borrows the STL sampling here too.
+        const surf = get().resultSurface;
+        const values = await engine.layerSfField(dir, sw.ids, surf === "voxel" ? "voxel" : "stl");
         const now = get().orientSel;
         if (!now) break;
         if (now.ip !== sel.ip || now.ir !== sel.ir) continue; // stale — refetch newest
@@ -3960,6 +5978,7 @@ function collectSettings(s: AppState) {
     anisotropicInfill: s.anisotropicInfill,
     smoothStress: s.smoothStress,
     materialStress: s.materialStress,
+    surfaceRecovery: s.surfaceRecovery,
     analyzeMode: s.analyzeMode,
     buildBedTemp: s.buildBedTemp,
     buildChamberTemp: s.buildChamberTemp,
@@ -3982,6 +6001,7 @@ function collectSettings(s: AppState) {
     exportSlicer: s.exportSlicer,
     densityThreshold: s.densityThreshold,
     resultSurface: s.resultSurface,
+    mm: s.mm,
   };
 }
 type ProjectSettings = ReturnType<typeof collectSettings>;
@@ -4089,7 +6109,15 @@ function invalidateGrid(set: (p: Partial<AppState>) => void, get: () => AppState
   }
 }
 
+/** While set, `download` hands the file to this sink instead of the browser
+ *  (the MCP bridge exports through the normal export code paths this way). */
+let downloadSink: ((f: { name: string; mime: string; bytes: Uint8Array }) => void) | null = null;
+
 function download(bytes: Uint8Array, filename: string, mime: string) {
+  if (downloadSink) {
+    downloadSink({ name: filename, mime, bytes });
+    return;
+  }
   const blob = new Blob([bytes.slice()], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -4113,6 +6141,10 @@ export const useStore = create<AppState>((set, get) => ({
   activeBcId: null,
   loadSteps: [initialStep],
   activeLoadStepId: initialStep.id,
+  sdzPending: null,
+  sdzState: { status: "none", study: "", detail: "" },
+  mm: loadMm(),
+  mmRun: emptyMmRun(),
   material: initialSettings.materials[0],
   materials: initialSettings.materials,
   // Mirror of the active set's curve (§24); falls back to the legacy value
@@ -4156,6 +6188,7 @@ export const useStore = create<AppState>((set, get) => ({
   smoothStress: true,
   layerShear: true,
   materialStress: true,
+  surfaceRecovery: false,
   bandedContour: false,
   bandCount: CONTOUR_BANDS,
   colorSteps: CONTOUR_BANDS,
@@ -4170,6 +6203,9 @@ export const useStore = create<AppState>((set, get) => ({
   symC: 0,
   optMode: "graded",
   retainBc: true,
+  verifyDesign: true,
+  baselines: true,
+  fastCheck: true,
   selfSupport: false,
   overhangDeg: 45,
   solidPattern: "rectilinear",
@@ -4178,6 +6214,8 @@ export const useStore = create<AppState>((set, get) => ({
   importingStep: false,
   error: null,
   notice: null,
+  gapAlert: null,
+  gapShown: null,
   check: null,
   stats: null,
   hasResult: false,
@@ -4193,6 +6231,10 @@ export const useStore = create<AppState>((set, get) => ({
   settingsSfTarget: 2.0,
   settingsApplied: null,
   criterionViewPrev: null,
+  refine: null,
+  refineOffer: null,
+  refinePrevDeform: null,
+  refineLegend: null,
   results: [],
   activeResultId: null,
   resultEpochs: { ...ZERO_EPOCHS },
@@ -4210,7 +6252,6 @@ export const useStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   loadStepsOpen: false,
   imprintOpen: false,
-  supportOpen: false,
   disclaimerOpen: !disclaimerSkippedInit(),
   disclaimerSkipped: disclaimerSkippedInit(),
   sampleSkipped: sampleSkippedInit(),
@@ -4258,6 +6299,8 @@ export const useStore = create<AppState>((set, get) => ({
     set({ activeStep: target });
     // The symmetry plane is an Optimize-step editing aid — hide it elsewhere.
     pushSymmetry(get);
+    // Multi-material result surfaces replace the part only in the Optimize step.
+    sceneEvents.onMultiMaterial?.(target === 5 && get().mm.enabled ? mmParts : null);
   },
 
   async loadFile(name, bytes, unitId, sampleCache) {
@@ -4368,6 +6411,7 @@ export const useStore = create<AppState>((set, get) => ({
       await engine.setCompositeSkin(get().compositeSkin);
       await engine.setSmoothStress(get().smoothStress);
       await engine.setMaterialStress(get().materialStress);
+      await engine.setSurfaceRecovery(get().surfaceRecovery);
       await engine.setLayerShear(get().layerShear);
       const freshStep = makeLoadStep("Load step 1");
       set({
@@ -4423,7 +6467,7 @@ export const useStore = create<AppState>((set, get) => ({
               ? "3MF contained multiple meshes — analyzing the largest body only."
               : null,
             model.bodyCount > 1
-              ? `Part contains ${model.bodyCount} separate bodies. filaSim cannot connect separate bodies — they only fuse where gaps are smaller than the voxel size. Merge them in CAD if they should act as one part.`
+              ? `Part contains ${model.bodyCount} separate bodies. The solver cannot connect separate bodies — they only fuse where gaps are smaller than the voxel size. Merge them in CAD if they should act as one part.`
               : null,
           ]
             .filter(Boolean)
@@ -4439,7 +6483,14 @@ export const useStore = create<AppState>((set, get) => ({
       sceneEvents.onRegions?.(null);
       sceneEvents.onAnimateMode?.(null);
       sceneEvents.onVoxelMesh?.(null, null);
+      sceneEvents.onGapCells?.(null, 0);
+      set({ gapAlert: null, gapShown: null });
       sceneEvents.onOptShape?.(null, null);
+      mmParts = null;
+      mmPalette = null;
+      sceneEvents.onMeshMaterials?.(null);
+      sceneEvents.onMultiMaterial?.(null);
+      set({ mmRun: emptyMmRun() });
       sceneEvents.onModelLoaded?.(model);
       // CAD colors + exact CAD edges ride separately from the model payload.
       sceneEvents.onCadColors?.(get().cadColors ? (stepInfo?.cadTriColors ?? null) : null);
@@ -4470,6 +6521,9 @@ export const useStore = create<AppState>((set, get) => ({
           `  ${model.bodyCount} separate bodies — not connected in the simulation (bodies only fuse across sub-voxel gaps)`
         );
       }
+      // Multi-material fork: a Fusion setup (.sdz) waiting for its geometry.
+      if (get().sdzPending) await applySdzSetup(set, get);
+      else set({ sdzState: { status: "none", study: "", detail: "" } });
     } catch (e) {
       const emsg = e instanceof Error ? e.message : String(e);
       // A cancelled STEP conversion is the user's Stop, not an error.
@@ -4518,6 +6572,136 @@ export const useStore = create<AppState>((set, get) => ({
     set({ bcs, activeBcId: null, activeStep: 1, notice: SAMPLE_NOTICE, isSample: true });
     await pushBcs(get);
     pushBcGlyphs(get, null);
+  },
+
+  async loadFiles(files) {
+    const sdz = files.find((f) => /\.sdz$/i.test(f.name));
+    const rest = files.filter((f) => f !== sdz);
+    const geo = rest.find((f) => /\.(stl|3mf|step|stp)$/i.test(f.name));
+    if (!sdz) {
+      const f = files[0];
+      if (!f) return;
+      if (/\.(smg|filasim)$/i.test(f.name)) await get().openProject(f);
+      else await get().loadFile(f.name, await f.arrayBuffer());
+      return;
+    }
+    try {
+      set({ busy: "Reading Fusion setup (.sdz)…", error: null });
+      const setup = await parseSdz(await sdz.arrayBuffer());
+      set({ sdzPending: setup, busy: null, sdzState: { status: "waiting", study: setup.studyName, detail: "" } });
+    } catch (e) {
+      const msg = `.sdz konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`;
+      set({ busy: null, error: msg, sdzState: { status: "error", study: "", detail: msg } });
+      return;
+    }
+    if (geo) {
+      // loadFile applies the pending setup itself once the model is in.
+      await get().loadFile(geo.name, await geo.arrayBuffer());
+    } else if (get().model && get().stepInfo) {
+      await applySdzSetup(set, get, true);
+    } else {
+      set({
+        notice:
+          "Setup aus der .sdz gelesen. Jetzt die STEP-Datei desselben Körpers laden (oder beide Dateien zusammen hineinziehen), dann werden Material, Lasten und Lager automatisch gesetzt.",
+        sdzState: {
+          status: "waiting",
+          study: get().sdzPending?.studyName ?? "",
+          detail: "Lastfall gelesen. Als Nächstes das passende Modell (STEP desselben Körpers) laden. Der Lastfall wird dann automatisch angewendet.",
+        },
+      });
+    }
+  },
+
+  async applySdzAnyway() {
+    if (get().sdzPending) await applySdzSetup(set, get, true, true);
+  },
+
+  discardSdz() {
+    set({ sdzPending: null, sdzState: { status: "none", study: "", detail: "" } });
+  },
+
+  setMm(patch) {
+    const mm = sanitizeMm({ ...get().mm, ...patch });
+    set({ mm });
+    saveMm(mm);
+  },
+
+  clearMultiMaterial() {
+    mmParts = null;
+    mmPalette = null;
+    sceneEvents.onMultiMaterial?.(null);
+    sceneEvents.onMeshMaterials?.(null);
+    set({ mmRun: emptyMmRun(), voxelMeshReady: false });
+    if (get().viewMode === "mesh") void refreshMeshView(set, get);
+  },
+
+  async runMultiMaterial() {
+    const st = get();
+    if (st.mmRun.running || st.busy) return;
+    if (!st.model) {
+      set({ mmRun: { ...st.mmRun, error: "Load a model first." } });
+      return;
+    }
+    const mats = mmMix(st.material, st.materials, st.mm.names);
+    if (mats.length < 2) {
+      set({ mmRun: { ...emptyMmRun(), error: "Add at least one more material in the Properties step." } });
+      return;
+    }
+    const keepIdx = Math.max(0, mats.findIndex((m) => m.name === st.mm.keepName));
+    const opts: MmOptions = {
+      // Failure limits come from the library: the yield strength of isotropic
+      // materials, the (conservative) tensile strength of printed ones, and
+      // the strain at rupture when the material has one.
+      materials: mats.map((m) => ({
+        name: m.name,
+        e: m.e0,
+        nu: m.nu,
+        density: m.density,
+        stressAllow: (isIsotropic(m) ? m.yieldStrength : m.strength) || undefined,
+        strainAllow: m.strainAtRupture && m.strainAtRupture > 0 ? m.strainAtRupture : undefined,
+        // Across the layers: interlayer strength of printed materials, the
+        // yield strength of isotropic ones (no layers).
+        stressAllowZ: (isIsotropic(m) ? m.yieldStrength : m.strengthZ) || undefined,
+      })),
+      wCompliance: st.mm.wCompliance,
+      wRisk: st.mm.wRisk,
+      riskExponent: st.mm.riskExponent,
+      maxFraction: mats.map((m) => {
+        const v = (st.mm.maxPercent[m.name] ?? "").trim();
+        return v === "" ? null : Math.max(0, Math.min(100, Number(v) || 0)) / 100;
+      }),
+      keepMaterial: keepIdx,
+      filterRadius: st.mm.filterRadius,
+      maxIter: st.mm.maxIter,
+      multiStart: st.mm.multiStart,
+      cells: st.mm.cells,
+      skinMm: st.mm.skin ? st.perimeters * st.lineWidth : 0,
+      layerAdhesion: st.mm.layerAdhesion,
+      bondFactor: st.mm.bondPercent / 100,
+    };
+    const colors: Record<string, string> = {};
+    mats.forEach((m, i) => (colors[m.name] = mmColor(i)));
+    mmParts = null;
+    sceneEvents.onMultiMaterial?.(null);
+    set({ mmRun: { ...emptyMmRun(), running: true, colors } });
+    try {
+      await pushBcs(get);
+      const out = await engine.mmRun(opts, (p) =>
+        set((cur) => ({ mmRun: { ...cur.mmRun, progress: p, history: [...cur.mmRun.history, p] } }))
+      );
+      mmParts = out.regions.map((r) => ({
+        color: colors[mats[r.material]?.name ?? ""] ?? "#888888",
+        positions: r.positions,
+        indices: r.indices,
+      }));
+      mmPalette = mats.map((_, i) => mmColor(i));
+      set((cur) => ({ mmRun: { ...cur.mmRun, running: false, summary: out.summary, stale: false }, voxelMeshReady: false }));
+      if (get().activeStep === 5) sceneEvents.onMultiMaterial?.(mmParts);
+      // Mesh view: cells coloured by material (rebuilt on next entry, or now).
+      if (get().viewMode === "mesh") await refreshMeshView(set, get);
+    } catch (e) {
+      set((cur) => ({ mmRun: { ...cur.mmRun, running: false, error: e instanceof Error ? e.message : String(e) } }));
+    }
   },
 
   confirmImport(unitId, remember) {
@@ -5431,21 +7615,6 @@ export const useStore = create<AppState>((set, get) => ({
     set({ imprintOpen: open });
   },
 
-  maybeShowSupport() {
-    if (!supportSuppressed()) set({ supportOpen: true });
-  },
-
-  closeSupport(dontShowAgain) {
-    set({ supportOpen: false });
-    if (dontShowAgain) {
-      try {
-        localStorage.setItem(SUPPORT_SUPPRESS_KEY, String(Date.now() + SUPPORT_SUPPRESS_MS));
-      } catch {
-        // storage blocked: the decision just won't persist
-      }
-    }
-  },
-
   setResolution(r) {
     set({ resolution: r });
     if (r === "custom" && get().customH <= 0) {
@@ -5704,23 +7873,6 @@ export const useStore = create<AppState>((set, get) => ({
     })();
   },
 
-  setMaterialStress(on) {
-    set({ materialStress: on });
-    if (!get().model) return;
-    void (async () => {
-      await engine.setMaterialStress(on);
-      // Pure post-processing: re-fetch the active field under the new modulus.
-      // (SF is unaffected — the same factor cancels — but refresh it anyway so
-      // the dock stays consistent if the user toggles mid-session.)
-      session.clearAllFields();
-      clearEnvelopeCache(); // reduced fields were sampled at the old setting
-      if (get().hasResult) {
-        await pushScalarField(set, get);
-        await refreshMinSf(set, get);
-      }
-    })();
-  },
-
   onSectionPlaneMoved(normal, constant) {
     lastSectionPlane = { normal, constant };
     if (get().viewMode !== "mesh" || !get().sectionOn) return;
@@ -5807,6 +7959,9 @@ export const useStore = create<AppState>((set, get) => ({
   setRetainBc(on) {
     set({ retainBc: on });
     markResultsStale(set, get, "opt");
+  },
+  setCheckOpts(p) {
+    set(p);
   },
   setSelfSupport(on) {
     set({ selfSupport: on });
@@ -5895,6 +8050,245 @@ export const useStore = create<AppState>((set, get) => ({
 
   logNote(msg) {
     appendLog(set, msg);
+  },
+
+  // ---- DESIGN §27: local refinement ----------------------------------------
+
+  offerRefine(point, screen) {
+    if (!refinableResult(get())) return;
+    set({ refineOffer: { at: point, screen } });
+  },
+
+  dismissRefineOffer() {
+    if (get().refineOffer) set({ refineOffer: null });
+  },
+
+  async beginRefine(point, screen) {
+    const s = get();
+    if (!refinableResult(s)) return;
+    // §27 dec. 15, amended: the box lives on the UNDEFORMED geometry (that is
+    // where the analysis grid is), so an exaggerated part would show it floating
+    // off the surface that was clicked. Drop the exaggeration for the duration
+    // and put it back on close — the same handshake the reaction view uses.
+    if (s.refinePrevDeform === null && s.deformScale !== 0) {
+      set({ refinePrevDeform: s.deformScale });
+      s.setDeformScale(0);
+    }
+    set({
+      refineOffer: null,
+      refine: {
+        at: point,
+        screen,
+        // Keep the card wherever it was last dragged to this session: reopening
+        // it at the dock every time undoes the user's arrangement.
+        card: s.refine?.card ?? null,
+        halfCells: REFINE_HALF_CELLS,
+        tier: 4,
+        // The voxel re-solve stays the default everywhere, including on a STEP
+        // import: it is the validated shipping path, and the surface modes are
+        // a different read-back convention rather than a strictly better one.
+        // Sticky within a session once the user picks another.
+        mode: (surfaceRefinable(s) && s.refine?.mode) || "voxel",
+        // Cells, not the part surface: the refined sub-grid's own hull is the
+        // mesh the reported number was read off, and it shows the refinement
+        // plainly — the part surface has to be clipped to the box and carries
+        // the same staircase the refinement exists to see past. Sticky within
+        // a session once the user picks the other one.
+        surface: s.refine?.surface ?? "voxel",
+        plan: null,
+        result: null,
+        range: null,
+        resultId: s.activeResultId,
+        field: s.resultField,
+        busy: false,
+        stage: null,
+        error: null,
+      },
+    });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineBox(halfCells) {
+    const r = get().refine;
+    if (!r || r.busy) return;
+    const n = Math.round(Math.min(REFINE_HALF_MAX, Math.max(REFINE_HALF_MIN, halfCells)));
+    if (n === r.halfCells) return;
+    // Changing the box invalidates the reading it produced, never silently
+    // leaving old numbers next to a new outline.
+    set({ refine: { ...r, halfCells: n, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineTier(tier) {
+    const r = get().refine;
+    if (!r || r.busy || r.tier === tier) return;
+    set({ refine: { ...r, tier, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineMode(mode) {
+    const s = get();
+    const r = s.refine;
+    if (!r || r.busy || r.mode === mode) return;
+    if (mode !== "voxel" && !surfaceRefinable(s)) return;
+    // A surface reading has no voxel hull to draw on, so the "Draw on" choice
+    // collapses to the part surface. Leaving it on Cells would paint the CELL
+    // field beside a surface number — two conventions, one legend, which is the
+    // exact confusion §27 dec. 15 exists to prevent.
+    const surface: RefineSurface = mode === "voxel" ? r.surface : "stl";
+    set({ refine: { ...r, mode, surface, result: null, range: null, error: null } });
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    await priceRefineBox(set, get);
+  },
+
+  async setRefineSurface(surface) {
+    const r = get().refine;
+    if (!r || r.busy || r.surface === surface) return;
+    set({ refine: { ...r, surface } });
+    if (!r.result) return; // nothing drawn yet
+    try {
+      const ov = await fetchRefineOverlay(r.field, surface);
+      sceneEvents.onRefineHull?.(ov.data);
+      const now = get().refine;
+      if (now) {
+        const range = widenToReported(ov.range, now.result, now.field);
+        set({ refine: { ...now, surface: ov.surface, range } });
+        pinRefineLegend(set, get, range, now.field);
+      }
+    } catch {
+      sceneEvents.onRefineHull?.(null);
+      restoreRefineLegend(set, get);
+    }
+  },
+
+  setRefineCardPos(pos) {
+    const r = get().refine;
+    if (r) set({ refine: { ...r, card: pos } });
+  },
+
+  async runRefine() {
+    const s = get();
+    const r = s.refine;
+    if (!r || r.busy || (r.plan?.overCap && r.mode !== "surface")) return;
+    const printed = refinePrintedOpts(s);
+    set({ refine: { ...r, busy: true, error: null } });
+    appendLog(
+      set,
+      `Local refinement at (${r.at.map((v) => v.toFixed(2)).join(", ")}) — ` +
+        (r.mode === "surface"
+          ? `surface reading on the CAD triangles in a ±${r.halfCells}-cell box (no solve)`
+          : `box ±${r.halfCells} cells at h/${r.tier}, ~${(r.plan?.cells ?? 0).toLocaleString()} cells` +
+            (printed ? " — walls resolved + material inherited (2 solves)" : " — solid (1 solve)") +
+            (r.mode === "both" ? ", then read on the CAD triangles" : ""))
+    );
+    try {
+      // §28: a Solid voxel probe reads the CAD surface, so on a STEP import the
+      // faces in the box are re-tessellated to the box cell first.
+      const deepRun = printed === null && r.mode === "voxel";
+      const facets = deepRun ? await prepareRefineSurface(set, get, r) : null;
+      const mid = get().refine;
+      if (!mid || mid.at !== r.at) return;
+      set({ refine: { ...mid, stage: deepRun ? "Solving the box…" : null } });
+      const out = await engine.localRefine(
+        r.at,
+        r.halfCells,
+        r.tier,
+        REFINE_CELL_CAP,
+        r.field,
+        r.mode,
+        printed
+      );
+      if (out.deep && facets) out.deep.facets = facets;
+      // The user may have moved on while it solved.
+      const now = get().refine;
+      if (!now || now.at !== r.at) return;
+      // §28 dec. 3: a deep reading lives on the part SURFACE (A1eq corner
+      // values); the sub-grid hull carries the cell field, a different number.
+      const surface: RefineSurface = out.deep ? "stl" : r.surface;
+      const ov = await fetchRefineOverlay(r.field, surface);
+      sceneEvents.onRefineHull?.(ov.data);
+      // The overlay is clipped to the DEEPEST box. When the gate nested, that
+      // is a quarter-width box inside the one outlined, so outline it too —
+      // otherwise the picture looks like a fraction of the box was simulated.
+      const lv = out.deep?.levels;
+      if (lv && lv.length === 2) {
+        sceneEvents.onRefineBox?.(lv[0].lo, lv[0].hi, { lo: lv[1].lo, hi: lv[1].hi });
+      }
+      const range = widenToReported(ov.range, out, r.field);
+      set({
+        refine: {
+          ...now,
+          busy: false,
+          stage: null,
+          result: out,
+          surface: ov.surface,
+          range,
+        },
+      });
+      pinRefineLegend(set, get, range, r.field);
+      if (out.deep) {
+        const d = out.deep;
+        const last = d.levels[d.levels.length - 1];
+        const rho = last.rhoCells === null || last.rhoCells >= 1e4 ? "flat" : `${last.rhoCells.toFixed(1)} cells/radius`;
+        const fc = d.facets;
+        appendLog(
+          set,
+          `  deep probe (A1eq): ${d.levels.length === 2 ? "gate fired, nested box h " + last.h.toFixed(4) : "one box"}, ${rho}` +
+            (d.resolved ? "" : " — UNDER-RESOLVED, quote the interval") +
+            (d.nestError ? `; nested box refused: ${d.nestError}` : "") +
+            `; surface ${d.surface}` +
+            (fc && "skipped" in fc ? ` (${fc.skipped})` : fc && fc.faces > 0 ? ` (${fc.faces} faces, ${fc.triangles.toLocaleString()} tris, ${(fc.ms / 1000).toFixed(1)} s)` : "")
+        );
+      }
+      const f = refineHeadline(out, r.field);
+      const solveLine = out.solve && out.diag
+        ? `${out.solve.iterations} iterations, driver slip ${(100 * out.diag.driverSlip).toFixed(3)} %, ` +
+          `cut faces ${(100 * out.diag.faceStress).toFixed(1)} %` +
+          (out.diag.faceOk ? "" : " — BOX TOO SMALL")
+        : "no solve";
+      const shellLine = out.shell
+        ? `; surface ${out.shell.trisScored.toLocaleString()}/${out.shell.trisTotal.toLocaleString()} elements` +
+          `, edge/h ${out.shell.edgeHMean.toFixed(2)}` +
+          (out.shell.skippedSliver > 0 ? `, ${out.shell.skippedSliver} slivers dropped` : "")
+        : "";
+      appendLog(
+        set,
+        `  ${solveLine}${shellLine}` +
+          (f
+            ? `; ${refineHeadlineKind(r.field)} ${f.value.toPrecision(4)} vs ` +
+              `${f.fromShell ? "cells" : "global"} ${f.global.toPrecision(4)} ` +
+              `(${f.deltaPct >= 0 ? "+" : ""}${f.deltaPct.toFixed(1)} %)`
+            : "")
+      );
+    } catch (err) {
+      const now = get().refine;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (now) set({ refine: { ...now, busy: false, stage: null, error: msg } });
+      appendLog(set, `  local refinement failed: ${msg}`);
+    }
+  },
+
+  closeRefine() {
+    const s = get();
+    if (!s.refine && !s.refineOffer) return;
+    set({ refine: null, refineOffer: null });
+    // Hand the exaggeration back exactly as it was found.
+    if (s.refinePrevDeform !== null) {
+      const prev = s.refinePrevDeform;
+      set({ refinePrevDeform: null });
+      s.setDeformScale(prev);
+    }
+    sceneEvents.onRefineBox?.(null);
+    sceneEvents.onRefineHull?.(null);
+    restoreRefineLegend(set, get);
+    void engine.clearRefine().catch(() => {});
   },
 
   async selectResult(id) {
@@ -6028,7 +8422,6 @@ export const useStore = create<AppState>((set, get) => ({
 
   async runSolve() {
     if (!get().model || !session.beginRun()) return;
-    get().maybeShowSupport();
     // Build sim ignores structural BCs (its only "loads" are the per-layer
     // eigenstrain + the build plate), so it skips the multi-step path and the
     // under-constraint gate, and isn't retained as a switchable structural result.
@@ -6400,6 +8793,8 @@ export const useStore = create<AppState>((set, get) => ({
           // stash failed — the solve still shows, it just isn't switchable
         }
       }
+      // §28.6: gaps this grid cannot resolve (build sim runs on its own grid).
+      if (!buildsim) await reportThinGaps(set, get);
       set({ busy: null });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -6424,7 +8819,6 @@ export const useStore = create<AppState>((set, get) => ({
 
   async runModal() {
     if (!get().model || !session.beginRun()) return;
-    get().maybeShowSupport();
     set({ busy: "Building analysis mesh…", error: null });
     sceneEvents.onAnimateMode?.(null);
     let stopResidualPoll = () => {};
@@ -6905,7 +9299,6 @@ export const useStore = create<AppState>((set, get) => ({
   async runOptimize() {
     const st = get();
     if (!st.model || !session.beginRun()) return;
-    get().maybeShowSupport();
     // Base label for the live iteration ticker; the pipeline's phase pushes
     // (assembly, verification, baselines, regions…) overwrite `busy` between
     // and after the iterations so the chip never freezes on one message.
@@ -7023,6 +9416,9 @@ export const useStore = create<AppState>((set, get) => ({
           binary,
           solid,
           retainBc: st.retainBc,
+          verifyDesign: st.verifyDesign,
+          baselines: st.baselines,
+          fastCheck: st.fastCheck,
           selfSupport: st.selfSupport,
           overhangDeg: st.overhangDeg,
           // Binary mode always pins the pattern (rectilinear/concentric) on the
@@ -7102,6 +9498,9 @@ export const useStore = create<AppState>((set, get) => ({
           sceneEvents.onOptShape?.(skelPositions ?? null, skelIndices ?? null, skelDensity ?? null);
         }
       );
+      console.info(
+        `engine: re-solve MGCG it verify=${out.summary.verifyIters} uniform=${out.summary.uniformIters} solid=${out.summary.solidIters}`
+      );
       appendLog(
         set,
         `Optimize ${out.summary.converged ? `converged in ${out.summary.iterations} iterations` : `stopped at the ${out.summary.iterations}-iteration cap`} ` +
@@ -7109,11 +9508,20 @@ export const useStore = create<AppState>((set, get) => ({
           (out.summary.solid
             ? `retained volume ${(out.summary.meanInfill * 100).toFixed(1)}%`
             : `levels ${out.summary.bins.map((b) => `${Math.round(b.density * 100)}%`).join("/")} · mean infill ${(out.summary.meanInfill * 100).toFixed(1)}%`) +
-          ` · mass ${out.summary.massGrams.toFixed(1)} g (${Math.round(out.summary.massFrac * 100)}% of solid)`
+          ` · mass ${out.summary.massGrams.toFixed(1)} g (${Math.round(out.summary.massFrac * 100)}% of solid)` +
+          ` · re-solve MGCG it: verify ${out.summary.verifyIters ?? "?"} / uniform ${out.summary.uniformIters ?? "?"} / solid ${out.summary.solidIters ?? "?"}`
       );
+      if (!Number.isFinite(out.summary.stiffnessVsSolid) || !Number.isFinite(out.summary.gainVsUniform)) {
+        appendLog(
+          set,
+          out.summary.verified === false
+            ? "  verification and baselines skipped (options in the Optimize step) — numbers are the optimizer's own"
+            : "  baselines skipped (option in the Optimize step) — no comparison card"
+        );
+      } else
       appendLog(
         set,
-        `  verification: stiffness ${Math.round(out.summary.stiffnessVsSolid * 100)}% of solid · ` +
+        `  verification${out.summary.verified === false ? " (skipped — optimizer's own numbers)" : ""}: stiffness ${Math.round(out.summary.stiffnessVsSolid * 100)}% of solid · ` +
           (out.summary.solid
             ? `+${(out.summary.gainVsUniform * 100).toFixed(1)}% stiffer than the same material spread uniformly`
             : `+${(out.summary.gainVsUniform * 100).toFixed(1)}% stiffer than uniform ${Math.round(out.summary.meanInfill * 100)}% infill at equal weight`)
@@ -7222,6 +9630,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
       sceneEvents.onOptShape?.(null, null);
       sceneEvents.onVertexDensity?.(out.vertexDensity);
+      void reportThinGaps(set, get); // §28.6, on the optimizer's grid
       // The result set after this run is: any surviving as-printed result plus
       // optimized + (infill modes) the uniform/solid baselines. Anchor the
       // exaggeration on the stiffest of those so switching keeps it equal.
@@ -7439,7 +9848,7 @@ export const useStore = create<AppState>((set, get) => ({
           ? "step"
           : "stl";
       const manifest: ProjectManifest = {
-        app: "filaSim",
+        app: PROJECT_APP,
         schemaVersion: PROJECT_SCHEMA,
         appVersion: APP_VERSION,
         fileName: s.fileName,
@@ -7478,7 +9887,7 @@ export const useStore = create<AppState>((set, get) => ({
       };
       const bytes = await engine.exportProject(JSON.stringify(manifest), `model.${ext}`, includeResults);
       const base = s.fileName.replace(/\.(stl|3mf|step|stp)$/i, "");
-      download(bytes, `${base}.filasim`, "application/octet-stream");
+      download(bytes, `${base}${PROJECT_EXT}`, "application/octet-stream");
       set({
         busy: null,
         notice: includeResults
@@ -7496,11 +9905,11 @@ export const useStore = create<AppState>((set, get) => ({
       const bytes = await file.arrayBuffer();
       const opened = await engine.openProjectModel(bytes);
       const mf = JSON.parse(opened.manifest) as ProjectManifest;
-      if (mf.app !== "filaSim" || typeof mf.schemaVersion !== "number") {
-        throw new Error("Not a filaSim project file.");
+      if (!READABLE_PROJECT_APPS.includes(mf.app) || typeof mf.schemaVersion !== "number") {
+        throw new Error("Not a smartMaterialGenerator or filaSim project file.");
       }
       if (mf.schemaVersion > PROJECT_SCHEMA) {
-        throw new Error("This project was saved by a newer version of filaSim — please update to open it.");
+        throw new Error("This project was saved by a newer version — please update to open it.");
       }
       // STEP-model projects: the engine returned the embedded .step bytes;
       // re-tessellate through meshStep with the SAVED opts. Same meshStep
@@ -7667,7 +10076,10 @@ export const useStore = create<AppState>((set, get) => ({
         // default OFF on load rather than silently changing their results.
         anisotropicInfill: st.anisotropicInfill ?? false,
         smoothStress: st.smoothStress,
-        materialStress: st.materialStress,
+        // No longer switchable (2026-10-06): a project saved with either
+        // display switch flipped opens with the fixed display.
+        materialStress: true,
+        surfaceRecovery: false,
         analyzeMode: projIso ? "solid" : st.analyzeMode,
         // Pre-temperature-ladder projects lack the temps (and older files may
         // carry a now-removed `buildMaterial` preset id — silently ignored;
@@ -7675,6 +10087,8 @@ export const useStore = create<AppState>((set, get) => ({
         buildBedTemp: st.buildBedTemp ?? 60,
         buildChamberTemp: st.buildChamberTemp ?? 25,
         budget: st.budget,
+        // Additive (multi-material fork): absent in files saved before it.
+        mm: sanitizeMm((st as Partial<ProjectSettings>).mm),
         smoothIters: st.smoothIters,
         nBins: st.nBins,
         minMemberMm: st.minMemberMm,
@@ -7730,7 +10144,8 @@ export const useStore = create<AppState>((set, get) => ({
       await engine.setSmoothStress(st.smoothStress);
       // Session display setting, not part of the project manifest.
       await engine.setLayerShear(get().layerShear);
-      await engine.setMaterialStress(st.materialStress);
+      await engine.setMaterialStress(true);
+      await engine.setSurfaceRecovery(false);
       // Replay the saved orientation (clears the engine grid + opt; restore
       // rebuilds them), then push the loads/supports.
       if (Array.isArray(mf.transform) && mf.transform.length === 12) {
@@ -7924,6 +10339,27 @@ export const useStore = create<AppState>((set, get) => ({
     sceneEvents.onWireframe?.(on);
   },
 
+  async showGapVoxels() {
+    if (!get().gapAlert || get().busy) return;
+    await get().setViewMode("mesh");
+    if (get().viewMode !== "mesh") return;
+    try {
+      const { centers, h } = await engine.gapCells();
+      if (!get().gapAlert) return; // dismissed or re-solved meanwhile
+      sceneEvents.onGapCells?.(centers, h);
+      const n = centers.length / 3;
+      set({ gapShown: n });
+      appendLog(set, `  thin gap: ${n.toLocaleString()} voxels painted red in the Mesh view`);
+    } catch (e) {
+      set({ error: e instanceof Error ? e.message : String(e) });
+    }
+  },
+
+  dismissGapAlert() {
+    sceneEvents.onGapCells?.(null, 0);
+    set({ gapAlert: null, gapShown: null });
+  },
+
   setSmoothShading(on) {
     set({ smoothShading: on });
     sceneEvents.onSmoothShading?.(on);
@@ -7972,6 +10408,7 @@ export const useStore = create<AppState>((set, get) => ({
     if (get().resultSurface === surface) return;
     // The Part Topo body has no STL skin to map results onto — voxels only.
     if (surface === "stl" && resultIsSolidBody(get())) return;
+    if (surface === "surface" && surfaceResultBlockedReason(get()) !== null) return;
     set({ resultSurface: surface });
     try {
       if (surface === "voxel") {
@@ -7995,6 +10432,19 @@ export const useStore = create<AppState>((set, get) => ({
   fitLegend() {
     // Rescale (and pin) the legend to the CURRENT step's data — the shared-scale
     // escape hatch when one load case dwarfs the others.
+    //
+    // With a local refinement on screen, "visible" means THE BOX: the part
+    // around it is ghosted, and fitting to the whole part's range is what leaves
+    // the refinement a flat block of one colour — the range across a few
+    // millimetres is a fraction of the range across the part (§27 dec. 15 keeps
+    // both surfaces on ONE scale, so fitting the box rescales both).
+    const s = get();
+    if (s.refine?.range) {
+      const [lo, hi] = s.refine.range;
+      set({ legendMin: lo, legendMax: hi });
+      sceneEvents.onLegendRange?.(lo, hi);
+      return;
+    }
     const r = currentLegendRange(get());
     if (r) {
       set({ legendMin: r[0], legendMax: r[1] });
@@ -8044,3 +10494,30 @@ export const useStore = create<AppState>((set, get) => ({
     sceneEvents.onAnimateMode?.(null);
   },
 }));
+
+// ---- Heartbeat: a long compute step (verification re-solve, baselines, big
+// meshes) is silent between phase changes — say once in a while that the
+// engine is still working and for how long, so it never reads as a hang.
+// The engine runs in a worker, so these timers keep firing during a solve.
+{
+  const HEARTBEAT_MS = 20_000;
+  let opStart = 0;
+  setInterval(() => {
+    const st = useStore.getState();
+    const busy = st.busy;
+    if (!busy) {
+      opStart = 0;
+      return;
+    }
+    const now = Date.now();
+    if (!opStart) opStart = now;
+    if (now - lastLogAt < HEARTBEAT_MS) return;
+    const sec = Math.round((now - opStart) / 1000);
+    const mm = Math.floor(sec / 60);
+    const ss = String(sec % 60).padStart(2, "0");
+    appendLog(
+      useStore.setState as unknown as SetState,
+      `  … still running (${mm}:${ss} since start): ${String(busy).replace(/…$/, "")}`
+    );
+  }, 5_000);
+}

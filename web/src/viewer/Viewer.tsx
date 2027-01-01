@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/shallow";
 import { SceneManager } from "./SceneManager";
-import { sceneEvents, useStore, resultStale, type ResultEntry, type ProvVal } from "../store";
+import {
+  sceneEvents,
+  useStore,
+  refinableResult,
+  resultStale,
+  type ResultEntry,
+  type ProvVal,
+} from "../store";
 import { RESULT_FIELDS } from "../types";
 import { cssBands, cssGradient, jet, ramp } from "./colormaps";
 import {
@@ -101,13 +109,16 @@ export function Viewer() {
     sceneEvents.onDisplacements = (d, stats) => scene.setDisplacements(d, stats);
     sceneEvents.onVertexDensity = (d) => scene.setVertexDensity(d);
     sceneEvents.onRegions = (r) => scene.setRegions(r);
+    sceneEvents.onMultiMaterial = (parts) => scene.setMultiMaterial(parts);
     sceneEvents.onViewState = (mode, scale) => scene.setViewState(mode, scale);
     sceneEvents.onVoxelMesh = (hull, edges, density) => scene.setVoxelMesh(hull, edges, density);
+    sceneEvents.onGapCells = (centers, h) => scene.setGapCells(centers, h);
     sceneEvents.onBuildGhost = (p) => scene.setBuildGhost(p);
     sceneEvents.onBuildActive = (p, m) => scene.setBuildActive(p, m);
     sceneEvents.onPeelMap = (p, v, max) => scene.setPeelMap(p, v, max);
     sceneEvents.onMeshDensity = (on) => scene.setMeshDensity(on);
     sceneEvents.onMeshFieldColor = (on) => scene.setMeshFieldColor(on);
+    sceneEvents.onMeshMaterials = (pal) => scene.setMeshMaterials(pal);
     sceneEvents.onWireframe = (on) => scene.setWireframe(on);
     sceneEvents.onSmoothShading = (on) => scene.setSmoothShading(on);
     sceneEvents.onFeatureEdges = (on) => scene.setFeatureEdges(on);
@@ -124,14 +135,23 @@ export function Viewer() {
     sceneEvents.onOptShape = (p, i, d) => scene.setOptShape(p, i, d);
     sceneEvents.onResultSolid = (solid) => scene.setResultSolid(solid);
     sceneEvents.captureThumbnail = () => scene.captureThumbnail();
+    sceneEvents.captureForAgent = (o) => scene.captureForAgent(o);
     sceneEvents.onRegionVisibility = (vis) => scene.setRegionVisibility(vis);
     sceneEvents.onScalarField = (v, flip, signed, range) =>
       scene.setScalarField(v, flip ?? false, signed ?? false, range ?? null);
     sceneEvents.onSectionVolume = (data) => scene.setSectionVolume(data);
+    // DESIGN §27 — local refinement: the box outline, the refined hull, and the
+    // right-click pick that starts one.
+    sceneEvents.onRefineBox = (lo, hi, nested) => scene.setRefineBox(lo, hi, nested);
+    sceneEvents.onRefineHull = (d) => scene.setRefineHull(d);
+    sceneEvents.onRefinePickHandler = (fn) => scene.setRefinePickHandler(fn);
     sceneEvents.onReactionForces = (items) => scene.setReactionForces(items);
     sceneEvents.onDispComponent = (comp) => scene.setDispComponent(comp);
     sceneEvents.onVoxelResult = (p, d, e, ed) => scene.setVoxelResult(p, d, e, ed);
-    sceneEvents.onResultSurface = (s) => scene.setResultSurface(s);
+    // §27.6's surface reading is a different FIELD on the same geometry as the
+    // STL surface, so the scene draws it the same way — only the values differ.
+    sceneEvents.onResultSurface = (s) =>
+      scene.setResultSurface(s === "voxel" ? "voxel" : "stl");
     sceneEvents.onLegendRange = (min, max) => scene.setLegendRange(min, max);
     sceneEvents.onShowExtremes = (on, unit) => scene.setShowExtremes(on, unit);
     sceneEvents.onUnitsChanged = () => scene.relabelCallouts();
@@ -198,6 +218,37 @@ export function Viewer() {
     }
     scene.setProbeFormatter(fmt);
   }, [viewMode, resultField, meshDensity]);
+
+  // DESIGN §27 — "Refine here" is offered only while a refinable result is on
+  // screen (As-printed / Solid, a stress or SF field, not stale, not the
+  // envelope). Installing the handler conditionally is also what keeps the
+  // brush/erase right-click from ever colliding with it.
+  const canRefine = useStore(refinableResult);
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (canRefine) {
+      scene.setRefinePickHandler(({ point, clientX, clientY }) => {
+        // Offer, don't start: taking the offer zeroes the exaggeration first,
+        // and that must not happen on a stray right-click.
+        useStore.getState().offerRefine(point, { x: clientX, y: clientY });
+      });
+    } else {
+      scene.setRefinePickHandler(null);
+      useStore.getState().closeRefine();
+    }
+  }, [canRefine]);
+
+  // A refinement is a reading of ONE result through ONE field (§27 dec. 16):
+  // switching either drops it rather than leaving numbers that describe
+  // something no longer on screen.
+  const activeResultId = useStore((s) => s.activeResultId);
+  useEffect(() => {
+    const r = useStore.getState().refine;
+    if (r && (r.resultId !== activeResultId || r.field !== resultField)) {
+      useStore.getState().closeRefine();
+    }
+  }, [activeResultId, resultField]);
 
   // Drag & drop is handled window-wide in App (overlays above the canvas
   // would otherwise swallow drops).
@@ -372,14 +423,14 @@ function Legend() {
   const legendMax = useStore((s) => s.legendMax);
   const setLegendRange = useStore((s) => s.setLegendRange);
   const fitLegend = useStore((s) => s.fitLegend);
+  /** A refinement with something drawn: "fit" then means the box (§27 dec. 15). */
+  const refineOn = useStore((s) => s.refine?.range != null);
   const bandedContour = useStore((s) => s.bandedContour);
   const toggleBandedContour = useStore((s) => s.toggleBandedContour);
   const bandCount = useStore((s) => s.bandCount);
   const setBandCount = useStore((s) => s.setBandCount);
   const smoothStress = useStore((s) => s.smoothStress);
   const setSmoothStress = useStore((s) => s.setSmoothStress);
-  const materialStress = useStore((s) => s.materialStress);
-  const setMaterialStress = useStore((s) => s.setMaterialStress);
   const results = useStore((s) => s.results);
   const activeResultId = useStore((s) => s.activeResultId);
   const reactionForces = useStore((s) => s.reactionForces);
@@ -541,13 +592,17 @@ function Legend() {
             />
           </div>
         </div>
-        {(multiStep || overridden) && (
+        {(multiStep || overridden || refineOn) && (
           <button
             className="legendreset"
             onClick={() => fitLegend()}
-            title="Rescale the color range to fit what's visible now. Otherwise the scale holds fixed across load steps so they compare directly."
+            title={
+              refineOn
+                ? "Rescale the color range to the REFINED BOX. The part around it is ghosted, and its range is far wider — both surfaces share one scale (§27), so this rescales them together."
+                : "Rescale the color range to fit what's visible now. Otherwise the scale holds fixed across load steps so they compare directly."
+            }
           >
-            ⤢ fit to visible
+            ⤢ fit to {refineOn ? "the box" : "visible"}
           </button>
         )}
         {bandedContour && (
@@ -569,19 +624,6 @@ function Legend() {
               onChange={(e) => setSmoothStress(e.target.checked)}
             />
             <span>smoothed (nodal average)</span>
-          </label>
-        )}
-        {isField && !isPeel && (
-          <label
-            className="legendcheck"
-            title="Report the true material stress at boundary (cut) cells instead of the occupancy-scaled value — removes the staircase stripes on curved skins. Safety factor unchanged."
-          >
-            <input
-              type="checkbox"
-              checked={materialStress}
-              onChange={(e) => setMaterialStress(e.target.checked)}
-            />
-            <span>material stress (decouple occupancy)</span>
           </label>
         )}
         {isSf && (

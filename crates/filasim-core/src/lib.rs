@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 //! filasim-core: voxel-based structural analysis engine for filaSim
 //! (formerly "Smart Infill Generator" — hence the `sig` crate prefix).
@@ -16,13 +17,19 @@ pub mod bvh;
 pub mod cancel;
 pub mod check;
 pub mod cutcell;
+pub mod decimate;
 pub mod cylinder;
+pub mod deepprobe;
 pub mod eps;
 pub mod fem;
 pub mod freq;
 pub mod mesh;
+pub mod materials;
 pub mod mg;
+pub mod mmgen;
+pub mod mmopt;
 pub mod modal;
+pub mod onesided;
 pub mod orient;
 pub mod par;
 pub mod pipeline;
@@ -36,8 +43,14 @@ pub mod simp;
 pub mod solve;
 pub mod strength;
 pub mod spr;
+pub mod stepout;
 pub mod stress;
+pub mod submodel;
+pub mod surfrecover;
+pub mod surfshell;
+pub mod thingap;
 pub mod threemf;
+pub mod threshold;
 pub mod ti;
 pub mod voxel;
 pub mod zip;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 // Machine status strip: ready-lamp, grid / solver / optimizer telemetry,
 // units, and the "Log for nerds" drawer toggle.
@@ -8,6 +9,7 @@ import { useShallow } from "zustand/shallow";
 import { useStore } from "../store";
 import { fmtLen, lenUnit } from "./fmt";
 import { format, unitLabel } from "../units";
+import { MmbReadout } from "./mmb";
 
 export function StatusStrip() {
   const s = useStore(
@@ -46,6 +48,7 @@ export function StatusStrip() {
       <div>
         <span className={lamp} /> {state}
       </div>
+      <MmbReadout />
       {m && (
         <div className="partinfo" title={s.fileName ?? undefined}>
           <b>{s.fileName}</b> · {fmtLen(m.bbox[3] - m.bbox[0])} × {fmtLen(m.bbox[4] - m.bbox[1])} ×{" "}
@@ -128,7 +131,7 @@ export function StatusStrip() {
         onClick={() => s.openImprint(true)}
         title="Impressum & Datenschutzerklärung"
       >
-        § IMPRINT
+        § ABOUT
       </button>
       <button
         className={s.logOpen ? "on" : ""}

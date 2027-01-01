@@ -1,8 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# From filaSim by CNC Kitchen. Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
+#
+# Runs only when started by hand. Before the app goes on a public website, enter
+# the operator in web/src/brand.ts (SITE_OPERATOR), see docs/deploy.md.
 name: Deploy to GitHub Pages
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -55,7 +58,7 @@ jobs:
         run: npm run build
         working-directory: web
         env:
-          VITE_BASE: /filaSim/
+          VITE_BASE: /smartMaterialGenerator/
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to filaSim are documented here.
+All notable changes to smartMaterialGenerator are documented here. Releases up to 0.2.0 and part of
+the entries under "Unreleased" are those of filaSim by CNC Kitchen, on which this project is based.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -9,7 +10,41 @@ compatibility or simulation results; patch releases are fixes only.
 
 ## [Unreleased]
 
+### Changed
+- **Own name and notices**: the app, its exports and the MCP server call themselves smartMaterialGenerator. An about
+  page names origin, license, source and third-party parts; the imprint and donation links of CNC Kitchen are gone.
+  Changed files carry a note, NOTICE.md and THIRD-PARTY-LICENSES.txt are new.
+- **Project files** are saved as `.smg`. Files ending in `.filasim` still open; filaSim cannot open `.smg` files.
+- **MCP server**: settings are called `SMG_...`, the `FILASIM_...` names still work. Exports go to
+  `~/smartmaterialgenerator-exports` unless set otherwise.
+- Nothing is published automatically from this repository any more.
+
 ### Added
+- **Loose shreds in a check** (`filasim-native`, check mode): pieces without load or support, together at most 1 % of the
+  cells, are left out with a note instead of ending the check.
+- **Material that stays** (`filasim-native`, `"solidBody": "kept.stl"`, `"optimize": {"budgetOfPart": true}`): the layout
+  counts material that is added to the shape in any case, in stiffness and in mass.
+- **Layers in the layout** (`filasim-native`, `"optimize": {"layerStrength": true}`): stress across the layers counts as
+  much more as the material is weaker there, so members turn out of that direction while they form.
+- **Safety factor that does not follow the mesh at sharp edges**: `sfLocal` beside `sf`, with the stress averaged over
+  2.3 mm among surface cells (theory of critical distances; 4.6 mm measured on printed PLA by Ahmed & Susmel). `sf` is
+  unchanged.
+- **Second grid for infill designs** (`filasim-native`, `"secondVoxelSizeMm"`): the same zones are solved once more with
+  other cells and reported under `secondGrid`.
+- **Solid zones in infill designs** (`filasim-native`, `"solidRods"`): cylinders that are printed solid, e.g. the material
+  clamped by a screw, count as solid in stiffness, strength and mass.
+- **Sharp shape layouts** (`filasim-native`, `"optimize": {"projection": true}`): the filtered field is projected step by
+  step, so the solve sees members that are solid to their edge. Members thinner than the minimum size carry nothing
+  while they form and so do not arise; each cell is weighed by what it gives per volume it really adds. `coarseCells` lets the layout form on a coarse grid
+  first; `"export": {"field": "density.bin", "formats": []}` writes the density field instead of a mesh.
+- **Press-only supports** (`filasim-native`, check mode): BC kind `press_only`, a wall that pushes but
+  never pulls and does not hold sideways. The nodes that would pull are released and the case is solved
+  again until nothing changes; within 1.3 % of the hand calculation of a gaping joint. A part that lifts
+  off is an error. `pressing` reports the share of the support that carries.
+- **Surface results** (`filasim-native`, check mode, `"surface": true`): displacement and safety factor at
+  every corner of the working mesh.
+- **Cell forces** (`filasim-native`, check mode, `"cellForces": true`): the forces at the corners of every filled cell,
+  from which the caller reads the section force and moment at any plane, for instance where a part is to be cut.
 - **Principal stresses in the result picker**: σ₁ (max), σ₂ (mid) and σ₃ (min)
   join the Stress (MPa) group, ordered by value rather than magnitude — σ₁ is
   the maximum-tension field a textbook Kt and a max-normal-stress (brittle)
@@ -155,6 +190,16 @@ compatibility or simulation results; patch releases are fixes only.
     micro-timings and a nested-start probe. `mg.rs` records the negative results.
 
 ### Fixed
+- `npm run dev:st` and `build:st` showed an empty page (the version number was missing in their configuration).
+- Infill zones (`region*.stl`) were never written when the design was verified under its load cases (`filasim-native`).
+- **Light layouts fell apart** (solid mode below about 15 % of the mass). The coarse levels of the multigrid solver held
+  the free faces of every part that ends between coarse nodes, lost supports that no coarse node lies in, and ran on a
+  stiffness floor of 20 %; the optimizer then stopped the solver early and followed displacements that were up to 50
+  times too small. Coarse levels keep only real supports now, small ones as springs, the floor is 1e-4, and the
+  optimizer solves to a residual of 1 %. Fewer solver iterations in all layouts measured.
+- `minMemberMm` was capped at 10 mm without a word, and sheets one cell thick on the boundary passed for members.
+- A light layout could come to rest too early: the limit for the change per step now scales with the mass.
+- Self-weight of an infill design solved under further load cases used the mass of the solid part (`filasim-native`).
 - **A pressure load drew no glyph in the setup view** — it was the only load
   with nothing but a face tint to show for itself: no marker, no value label,
   so a pressure was invisible next to the arrows of a force. It now gets a

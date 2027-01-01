@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! Voxelization: classify cell centers of a regular grid by generalized
 //! winding number. |w| >= 0.5 counts as inside, which also tolerates
@@ -72,25 +73,93 @@ impl VoxelGrid {
             lo[1] - 0.5 * (ny as f64 * h - (hi[1] - lo[1])),
             lo[2],
         ];
-        let bvh = WindingBvh::build(mesh);
-        let mut scale = vec![0f32; nx * ny * nz];
-        let (onx, ony) = (nx, ny);
-        let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
-        par::map_indexed(&mut scale, |i| {
-            let cx = i % onx;
-            let cy = (i / onx) % ony;
-            let cz = i / (onx * ony);
-            let q = [
-                ox + (cx as f64 + 0.5) * h,
-                oy + (cy as f64 + 0.5) * h,
-                oz + (cz as f64 + 0.5) * h,
-            ];
-            if bvh.winding_number(q).abs() >= 0.5 {
-                1.0
-            } else {
-                0.0
+        Self::voxelize_extent(mesh, h, origin, nx, ny, nz)
+    }
+
+    /// Voxelize the part inside an EXPLICIT world box — the sub-grid of a local
+    /// refinement (DESIGN §27). Same `WindingBvh` inside-test, same 3×3×3
+    /// occupancy supersampling, same `BOUNDARY_FLOOR` solid rule as
+    /// [`voxelize`]; only the extent differs. Any drift from that convention
+    /// and the refinement stops being comparable to the global solve it is
+    /// driven by, which is the whole point of the delta it reports.
+    ///
+    /// The caller owns alignment: pass `lo`/`hi` on the global grid's own cell
+    /// boundaries and an `h` that divides the global `h`, and every sub-cell
+    /// nests exactly inside one parent cell (which is what makes the
+    /// inherit-eps mapping in [`crate::submodel`] exact). Cell counts are
+    /// ROUNDED, not ceiled, so an exactly-nesting box stays exact.
+    ///
+    /// Note the winding number is a global quantity — the whole mesh is built
+    /// into the BVH, not just the triangles near the box.
+    pub fn voxelize_in_box(mesh: &TriMesh, h: f64, lo: [f64; 3], hi: [f64; 3]) -> Self {
+        let n = |d: usize| ((((hi[d] - lo[d]) / h).round()) as i64).max(1) as usize;
+        Self::voxelize_extent(mesh, h, lo, n(0), n(1), n(2))
+    }
+
+    /// 3×3×3 samples per cell, one bit each, x fastest: does the point lie in the part?
+    ///
+    /// Nine lines per tower of cells run through the part along z, and between two crossings nothing changes. That is many
+    /// times faster than asking for the winding number at every point, which now happens only along lines on which the mesh
+    /// is not closed.
+    fn sample(mesh: &TriMesh, h: f64, origin: [f64; 3], nx: usize, ny: usize, nz: usize) -> Vec<u32> {
+        let towers = crate::cutcell::towers(mesh, origin, h, [nx, ny]);
+        let bvh = std::sync::OnceLock::new();
+        let mut columns: Vec<Vec<u32>> = vec![Vec::new(); nx * ny];
+        par::map_indexed(&mut columns, |tower| {
+            if towers[tower].is_empty() {
+                return Vec::new();
             }
+            let mut cells = vec![0u32; nz];
+            let mut crossings: Vec<(f64, i32)> = Vec::new();
+            for line in 0..9 {
+                // A little off the middle, so that a line does not run exactly through the edge of two triangles
+                let middle = |axis: usize, cell: usize, k: usize, off: f64| {
+                    origin[axis] + (cell as f64 + (2 * k + 1) as f64 / 6.0 + off) * h
+                };
+                let at = [middle(0, tower % nx, line % 3, 1.234_567e-5), middle(1, tower / nx, line / 3, 2.718_281e-5)];
+                crossings.clear();
+                crossings.extend(towers[tower].iter().filter_map(|&t| crate::cutcell::crossing(&mesh.tris[t as usize], at)));
+                crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let closed = crossings.iter().map(|c| c.1).sum::<i32>() == 0;
+                let (mut passed, mut depth) = (0, 0);
+                for k in 0..3 * nz {
+                    let z = middle(2, k / 3, k % 3, 0.0);
+                    let inside = if closed {
+                        while passed < crossings.len() && crossings[passed].0 < z {
+                            depth += crossings[passed].1;
+                            passed += 1;
+                        }
+                        depth != 0
+                    } else {
+                        let bvh = bvh.get_or_init(|| WindingBvh::build(mesh));
+                        bvh.winding_number([at[0], at[1], z]).abs() >= 0.5
+                    };
+                    cells[k / 3] |= u32::from(inside) << (line + 9 * (k % 3));
+                }
+            }
+            cells
         });
+        let mut out = vec![0u32; nx * ny * nz];
+        for (tower, column) in columns.iter().enumerate() {
+            for (cz, s) in column.iter().enumerate() {
+                out[cz * nx * ny + tower] = *s;
+            }
+        }
+        out
+    }
+
+    /// The shared voxelization kernel: everything after the extent is decided.
+    fn voxelize_extent(
+        mesh: &TriMesh,
+        h: f64,
+        origin: [f64; 3],
+        nx: usize,
+        ny: usize,
+        nz: usize,
+    ) -> Self {
+        let samples = Self::sample(mesh, h, origin, nx, ny, nz);
+        let center_in: Vec<bool> = samples.iter().map(|s| s >> 13 & 1 == 1).collect();
+        let (onx, ony) = (nx, ny);
         // Finite-Cell occupancy pass. The center-inside result above is reused
         // only to find boundary cells fast; occupancy decides the final SET and
         // value. A cell whose center+all 6 neighbors agree is fully interior
@@ -99,7 +168,7 @@ impl VoxelGrid {
         // iff occupancy ≥ BOUNDARY_FLOOR — including center-outside cells the
         // surface cuts (inflation) and dropping sub-floor slivers.
         const BOUNDARY_FLOOR: f32 = 0.15;
-        let center_in = scale.clone();
+        let mut scale = vec![0f32; center_in.len()];
         let onz = nz;
         par::map_indexed(&mut scale, |i| {
             let cx = i % onx;
@@ -112,10 +181,10 @@ impl VoxelGrid {
                     && x < onx as i64
                     && y < ony as i64
                     && z < onz as i64
-                    && center_in[((z as usize) * ony + y as usize) * onx + x as usize] > 0.0
+                    && center_in[((z as usize) * ony + y as usize) * onx + x as usize]
             };
             let (xi, yi, zi) = (cx as i64, cy as i64, cz as i64);
-            let self_in = center_in[i] > 0.0;
+            let self_in = center_in[i];
             let all_same = in_at(xi - 1, yi, zi) == self_in
                 && in_at(xi + 1, yi, zi) == self_in
                 && in_at(xi, yi - 1, zi) == self_in
@@ -125,26 +194,7 @@ impl VoxelGrid {
             if all_same {
                 return if self_in { 1.0 } else { 0.0 };
             }
-            // The 27 subsample points all lie in one cell, so they share almost
-            // the entire BVH descent — evaluate them in one traversal instead of
-            // 27 independent root-to-leaf walks (bit-for-bit the same result).
-            let mut pts = [[0f64; 3]; 27];
-            let mut k = 0;
-            for a in 0..3 {
-                for b in 0..3 {
-                    for c in 0..3 {
-                        pts[k] = [
-                            ox + (cx as f64 + (2 * a + 1) as f64 / 6.0) * h,
-                            oy + (cy as f64 + (2 * b + 1) as f64 / 6.0) * h,
-                            oz + (cz as f64 + (2 * c + 1) as f64 / 6.0) * h,
-                        ];
-                        k += 1;
-                    }
-                }
-            }
-            let mut w = [0f64; 27];
-            bvh.winding_number_batch(&pts, &mut w);
-            let inside = w.iter().filter(|&&x| x.abs() >= 0.5).count() as u32;
+            let inside = samples[i].count_ones();
             let occ = inside as f32 / 27.0;
             if occ >= BOUNDARY_FLOOR {
                 occ
@@ -285,4 +335,39 @@ pub fn pick_voxel_size(
         return h0; // wall finer than the budget allows: don't snap
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::primitives;
+
+    /// The samples along lines say the same as the winding number at every point, also with overlapping bodies and with
+    /// a hole in the mesh.
+    #[test]
+    fn samples_along_lines_agree_with_the_winding_number() {
+        let sphere = primitives::sphere([5.0, 5.0, 5.0], 4.0, 24, 16);
+        let mut pair = sphere.tris.clone();
+        pair.extend(primitives::cylinder([7.0, 5.0, 5.0], 2.5, 9.0, 24).tris);
+        let mut open = sphere.tris.clone();
+        open.remove(40);
+        for (name, tris) in [("sphere", sphere.tris), ("overlapping", pair), ("open", open)] {
+            let mesh = TriMesh::from_triangles(tris);
+            let (h, n) = (0.9, 13);
+            let samples = VoxelGrid::sample(&mesh, h, [-0.8; 3], n, n, n);
+            let bvh = WindingBvh::build(&mesh);
+            let mut differ = 0;
+            for (i, s) in samples.iter().enumerate() {
+                let cell = [i % n, i / n % n, i / (n * n)];
+                for k in 0..27 {
+                    let sub = [k % 3, k / 3 % 3, k / 9];
+                    let p = std::array::from_fn(|a| -0.8 + (cell[a] as f64 + (2 * sub[a] + 1) as f64 / 6.0) * h);
+                    differ += usize::from((bvh.winding_number(p).abs() >= 0.5) != (s >> k & 1 == 1));
+                }
+            }
+            // Only a point that lies on the surface may fall to either side
+            assert!(differ <= 4, "{name}: {differ} of {} samples differ", 27 * samples.len());
+            assert!(samples.iter().any(|s| *s != 0), "{name}");
+        }
+    }
 }

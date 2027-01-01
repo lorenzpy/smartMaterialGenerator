@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! Attach user boundary conditions (defined as triangle selections on the
 //! input mesh) to voxel-grid nodes, assemble the node-level problem, and run
@@ -60,6 +61,10 @@ pub enum BcKind {
     /// artificially stiffened and the support-edge stress singularity of a
     /// Fixed patch is spread out physically.
     Elastic(f64),
+    /// Support that only pushes, like a wall: springs of a bedding modulus in N/mm³ along the outward normal, no hold
+    /// sideways. The springs that would pull are taken out by [`crate::onesided`]; whoever solves the assembled problem
+    /// without it treats the wall as glued on.
+    PressOnly(f64),
     /// Total force vector (N), split equally over attached nodes.
     Force([f64; 3]),
     /// Pressure (MPa), applied as total force -p * (sum of selected area vectors).
@@ -207,6 +212,16 @@ pub fn assemble(
         // margin). The sub-mesh/BVH are reused below for per-node normals.
         let (nodes, sub_mesh, sub_bvh) =
             attach_selection(mesh, grid, &boundary, bi, &sel, attach_d2, &node_pos)?;
+        let consistent = settings.consistent_loads;
+        let nodes = match &bc.kind {
+            BcKind::Force(_) | BcKind::Pressure(_) | BcKind::Bearing(_) | BcKind::Moment(_) | BcKind::Mass { rigid: false, .. }
+                if consistent =>
+            {
+                let shared = consistent_nodes(mesh, grid, &sel);
+                if shared.is_empty() { nodes } else { shared }
+            }
+            _ => nodes,
+        };
         let (s0, f0) = (problem.springs.len(), problem.forces.len());
 
         match &bc.kind {
@@ -318,12 +333,25 @@ pub fn assemble(
                     }
                 }
             }
+            BcKind::PressOnly(k_wall) => {
+                let w = area_weights(mesh, &sel, &nodes, grid, false);
+                for (i, &n) in nodes.iter().enumerate() {
+                    let k = k_wall.max(0.0) * w[i];
+                    let p = node_pos(n);
+                    let normal = unit_normal(&sub_mesh.tris[sub_bvh.closest_triangle(p).0 as usize]);
+                    if k <= 0.0 || normal == [0.0; 3] {
+                        continue;
+                    }
+                    problem.springs.push((n, normal, k));
+                    constraints.push(ConstraintDir { pos: p, dir: normal });
+                }
+            }
             BcKind::Elastic(k_found) => {
                 // Consistent Winkler foundation: node spring = modulus times
                 // the node's tributary area of the selection, so the total
                 // foundation stiffness is k * A regardless of resolution.
                 let k_found = k_found.max(0.0);
-                let w = area_weights(mesh, &sel, &nodes, grid);
+                let w = area_weights(mesh, &sel, &nodes, grid, false);
                 for (i, &n) in nodes.iter().enumerate() {
                     let k = k_found * w[i];
                     if k <= 0.0 {
@@ -341,7 +369,7 @@ pub fn assemble(
             BcKind::Force(f) => {
                 // Area-weighted distribution => consistent nodal loads on flat
                 // faces (corner/edge/interior get their Voronoi share).
-                let w = area_weights(mesh, &sel, &nodes, grid);
+                let w = area_weights(mesh, &sel, &nodes, grid, consistent);
                 let total: f64 = w.iter().sum();
                 for (i, &n) in nodes.iter().enumerate() {
                     let s = w[i] / total;
@@ -351,14 +379,14 @@ pub fn assemble(
             }
             BcKind::Pressure(p) => {
                 // Per-sample normals: correct on curved selections.
-                let fv = pressure_forces(mesh, &sel, &nodes, grid, *p);
+                let fv = pressure_forces(mesh, &sel, &nodes, grid, consistent, *p);
                 for (i, &n) in nodes.iter().enumerate() {
                     problem.forces.push((n, fv[i]));
                     load_nodes.push(n);
                 }
             }
             BcKind::Bearing(f) => {
-                let fv = bearing_forces(mesh, &sel, &nodes, grid, *f, |n| node_pos(n));
+                let fv = bearing_forces(mesh, &sel, &nodes, grid, consistent, *f, |n| node_pos(n));
                 for (i, &n) in nodes.iter().enumerate() {
                     if fv[i] != [0.0; 3] {
                         problem.forces.push((n, fv[i]));
@@ -367,7 +395,7 @@ pub fn assemble(
                 }
             }
             BcKind::Moment(m) => {
-                let fv = moment_forces(mesh, &sel, &nodes, grid, *m, |n| node_pos(n));
+                let fv = moment_forces(mesh, &sel, &nodes, grid, consistent, *m, |n| node_pos(n));
                 for (i, &n) in nodes.iter().enumerate() {
                     if fv[i] != [0.0; 3] {
                         problem.forces.push((n, fv[i]));
@@ -415,7 +443,7 @@ pub fn assemble(
                     // F = m·a spread over the patch + transported couple
                     // M = (p − c) × F. Inert when no acceleration is active.
                     let fv =
-                        mass_forces(mesh, &sel, &nodes, grid, *point, *mass, a, |n| node_pos(n));
+                        mass_forces(mesh, &sel, &nodes, grid, consistent && !*rigid, *point, *mass, a, |n| node_pos(n));
                     for (i, &n) in nodes.iter().enumerate() {
                         if fv[i] != [0.0; 3] {
                             problem.forces.push((n, fv[i]));
@@ -566,7 +594,7 @@ pub fn point_mass_lumping(mesh: &TriMesh, grid: &VoxelGrid, bcs: &[BcSpec]) -> V
         else {
             continue;
         };
-        let w = area_weights(mesh, &bc.tris, &nodes, grid);
+        let w = area_weights(mesh, &bc.tris, &nodes, grid, false);
         let wsum: f64 = w.iter().sum();
         if wsum <= 0.0 {
             continue;
@@ -578,13 +606,102 @@ pub fn point_mass_lumping(mesh: &TriMesh, grid: &VoxelGrid, bcs: &[BcSpec]) -> V
     out
 }
 
+/// Pitch of the load samples, in cells. A node on the rim of a loaded face owns
+/// half a cell of it, so the pitch must be well below that: at 0.5 along
+/// the longest edge single nodes were off by up to 52 %, and a rod in plain
+/// tension read 1.4 times its stress in the corners of the loaded end.
+const SAMPLE_PITCH: f64 = 0.1;
+/// Upper bound of samples along one triangle edge (200 cells at full pitch).
+const SAMPLE_MAX: usize = 2000;
+
+/// Points on a sub-cell lattice over the selected triangles: `f(tri_index, point, area)`.
+fn surface_samples<F: FnMut(u32, [f64; 3], f64)>(mesh: &TriMesh, sel: &[u32], h: f64, mut f: F) {
+    for &ti in sel {
+        let t = &mesh.tris[ti as usize];
+        let mut a = [t[0] as f64, t[1] as f64, t[2] as f64];
+        let mut b = [t[3] as f64, t[4] as f64, t[5] as f64];
+        let mut c = [t[6] as f64, t[7] as f64, t[8] as f64];
+        let av = crate::mesh::triangle_area_vector(t);
+        let area = ((av[0] as f64).powi(2) + (av[1] as f64).powi(2) + (av[2] as f64).powi(2))
+            .sqrt();
+        if area <= 0.0 {
+            continue;
+        }
+        let edge = |p: [f64; 3], q: [f64; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        // Span the lattice from the corner opposite the longest edge, so a long
+        // thin triangle takes few samples
+        let (ab, bc, ca) = (edge(a, b), edge(b, c), edge(c, a));
+        if ab >= bc && ab >= ca {
+            std::mem::swap(&mut a, &mut c);
+        } else if ca >= bc {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let count = |len: f64| ((len / (SAMPLE_PITCH * h)).ceil() as usize).clamp(1, SAMPLE_MAX);
+        let (mu, mv) = (count(edge(a, b)), count(edge(a, c)));
+        let sample_area = area / (mu * mv) as f64;
+        for i in 0..mu {
+            for j in 0..mv {
+                let (mut u, mut v) = ((i as f64 + 0.5) / mu as f64, (j as f64 + 0.5) / mv as f64);
+                if u + v > 1.0 {
+                    u = 1.0 - u;
+                    v = 1.0 - v;
+                }
+                let p = [
+                    a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]),
+                    a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]),
+                    a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]),
+                ];
+                f(ti, p, sample_area);
+            }
+        }
+    }
+}
+
+/// The corners of the cell below the point `p` of a surface with outward normal `n`, each with its share of a force there;
+/// the displacement of the point is the mean of the corners with the same shares.
+pub fn corner_shares(grid: &VoxelGrid, p: [f64; 3], n: [f64; 3]) -> Option<[(u32, f64); 8]> {
+    let g: [f64; 3] = std::array::from_fn(|d| (p[d] - grid.origin[d]) / grid.h);
+    // Straight below the surface first; deeper only where a cell with next to no material was left out
+    [1e-4, 0.05, 0.2, 0.5, 1.0].into_iter().find_map(|depth| {
+        let cell: [f64; 3] = std::array::from_fn(|d| (g[d] - depth * n[d]).floor());
+        let size = [grid.nx, grid.ny, grid.nz];
+        if (0..3).any(|d| cell[d] < 0.0 || cell[d] >= size[d] as f64) {
+            return None;
+        }
+        let c = cell.map(|x| x as usize);
+        if grid.scale[(c[2] * grid.ny + c[1]) * grid.nx + c[0]] <= 0.0 {
+            return None;
+        }
+        let at: [f64; 3] = std::array::from_fn(|d| (g[d] - cell[d]).clamp(0.0, 1.0));
+        Some(std::array::from_fn(|k| {
+            let o = [k & 1, k >> 1 & 1, k >> 2];
+            let node = ((c[2] + o[2]) * (grid.ny + 1) + c[1] + o[1]) * (grid.nx + 1) + c[0] + o[0];
+            (node as u32, (0..3).map(|d| if o[d] == 1 { at[d] } else { 1.0 - at[d] }).product())
+        }))
+    })
+}
+
+/// Every node that takes a share of a load on the selection, see [`corner_shares`].
+fn consistent_nodes(mesh: &TriMesh, grid: &VoxelGrid, sel: &[u32]) -> Vec<u32> {
+    let mut found = std::collections::BTreeSet::new();
+    surface_samples(mesh, sel, grid.h, |ti, p, _| {
+        let corners = corner_shares(grid, p, unit_normal(&mesh.tris[ti as usize]));
+        found.extend(corners.into_iter().flatten().filter(|c| c.1 > 0.0).map(|c| c.0));
+    });
+    found.into_iter().collect()
+}
+
 /// Sample selected triangles on a sub-cell lattice; route each sample's area
-/// share to the nearest attached node. `f(node_slot, tri_index, sample_area)`.
+/// share to the nearest attached node, or with `consistent` to the corners of
+/// the cell it lies in ([`corner_shares`]). `f(node_slot, tri_index, sample_area)`.
 fn sample_selection<F: FnMut(usize, u32, f64)>(
     mesh: &TriMesh,
     sel: &[u32],
     nodes: &[u32],
     grid: &VoxelGrid,
+    consistent: bool,
     mut f: F,
 ) {
     let h = grid.h;
@@ -602,76 +719,60 @@ fn sample_selection<F: FnMut(usize, u32, f64)>(
     };
     let mut leftovers: f64 = 0.0;
     let mut leftover_tris: Vec<(u32, f64)> = Vec::new();
-    for &ti in sel {
-        let t = &mesh.tris[ti as usize];
-        let a = [t[0] as f64, t[1] as f64, t[2] as f64];
-        let b = [t[3] as f64, t[4] as f64, t[5] as f64];
-        let c = [t[6] as f64, t[7] as f64, t[8] as f64];
-        let av = crate::mesh::triangle_area_vector(t);
-        let area = ((av[0] as f64).powi(2) + (av[1] as f64).powi(2) + (av[2] as f64).powi(2))
-            .sqrt();
-        if area <= 0.0 {
-            continue;
-        }
-        let edge = |p: [f64; 3], q: [f64; 3]| {
-            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
-        };
-        let longest = edge(a, b).max(edge(b, c)).max(edge(c, a));
-        let m = ((longest / (0.5 * h)).ceil() as usize).clamp(1, 48);
-        let sample_area = area / (m * m) as f64;
-        for i in 0..m {
-            for j in 0..m {
-                let (mut u, mut v) = ((i as f64 + 0.5) / m as f64, (j as f64 + 0.5) / m as f64);
-                if u + v > 1.0 {
-                    u = 1.0 - u;
-                    v = 1.0 - v;
+    surface_samples(mesh, sel, h, |ti, p, sample_area| {
+        if consistent {
+            if let Some(corners) = corner_shares(grid, p, unit_normal(&mesh.tris[ti as usize])) {
+                // All corners are in `nodes`, see `consistent_nodes`
+                for (n, share) in corners.into_iter().filter(|c| c.1 > 0.0) {
+                    f(slot_of[&n], ti, sample_area * share);
                 }
-                let p = [
-                    a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]),
-                    a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]),
-                    a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]),
-                ];
-                let gx = ((p[0] - grid.origin[0]) / h).round() as i64;
-                let gy = ((p[1] - grid.origin[1]) / h).round() as i64;
-                let gz = ((p[2] - grid.origin[2]) / h).round() as i64;
-                // Nearest attached node within an expanding neighborhood.
-                let mut best: Option<(usize, f64)> = None;
-                for radius in [1i64, 2] {
-                    for dz in -radius..=radius {
-                        for dy in -radius..=radius {
-                            for dx in -radius..=radius {
-                                if let Some(n) = node_of(gx + dx, gy + dy, gz + dz) {
-                                    if let Some(&slot) = slot_of.get(&n) {
-                                        let np = [
-                                            grid.origin[0] + (gx + dx) as f64 * h,
-                                            grid.origin[1] + (gy + dy) as f64 * h,
-                                            grid.origin[2] + (gz + dz) as f64 * h,
-                                        ];
-                                        let d2 = (np[0] - p[0]).powi(2)
-                                            + (np[1] - p[1]).powi(2)
-                                            + (np[2] - p[2]).powi(2);
-                                        if best.map_or(true, |(_, bd)| d2 < bd) {
-                                            best = Some((slot, d2));
-                                        }
-                                    }
+                return;
+            }
+        }
+        let gx = ((p[0] - grid.origin[0]) / h).round() as i64;
+        let gy = ((p[1] - grid.origin[1]) / h).round() as i64;
+        let gz = ((p[2] - grid.origin[2]) / h).round() as i64;
+        // The rounded node is the nearest of all; only where it is not
+        // attached, search an expanding neighborhood.
+        if let Some(&slot) = node_of(gx, gy, gz).and_then(|n| slot_of.get(&n)) {
+            f(slot, ti, sample_area);
+            return;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for radius in [1i64, 2] {
+            for dz in -radius..=radius {
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if let Some(n) = node_of(gx + dx, gy + dy, gz + dz) {
+                            if let Some(&slot) = slot_of.get(&n) {
+                                let np = [
+                                    grid.origin[0] + (gx + dx) as f64 * h,
+                                    grid.origin[1] + (gy + dy) as f64 * h,
+                                    grid.origin[2] + (gz + dz) as f64 * h,
+                                ];
+                                let d2 = (np[0] - p[0]).powi(2)
+                                    + (np[1] - p[1]).powi(2)
+                                    + (np[2] - p[2]).powi(2);
+                                if best.map_or(true, |(_, bd)| d2 < bd) {
+                                    best = Some((slot, d2));
                                 }
                             }
                         }
                     }
-                    if best.is_some() {
-                        break;
-                    }
-                }
-                match best {
-                    Some((slot, _)) => f(slot, ti, sample_area),
-                    None => {
-                        leftovers += sample_area;
-                        leftover_tris.push((ti, sample_area));
-                    }
                 }
             }
+            if best.is_some() {
+                break;
+            }
         }
-    }
+        match best {
+            Some((slot, _)) => f(slot, ti, sample_area),
+            None => {
+                leftovers += sample_area;
+                leftover_tris.push((ti, sample_area));
+            }
+        }
+    });
     // Orphan samples (selection thinner than the grid can see): spread evenly.
     if leftovers > 0.0 && !nodes.is_empty() {
         for (ti, sa) in leftover_tris {
@@ -683,7 +784,7 @@ fn sample_selection<F: FnMut(usize, u32, f64)>(
 }
 
 /// Unit outward normal of a triangle; zero vector when degenerate.
-fn unit_normal(t: &[f32; 9]) -> [f64; 3] {
+pub fn unit_normal(t: &[f32; 9]) -> [f64; 3] {
     let av = crate::mesh::triangle_area_vector(t);
     let len = ((av[0] as f64).powi(2) + (av[1] as f64).powi(2) + (av[2] as f64).powi(2)).sqrt();
     if len > 0.0 {
@@ -694,9 +795,9 @@ fn unit_normal(t: &[f32; 9]) -> [f64; 3] {
 }
 
 /// Per-attached-node area share of the selection.
-fn area_weights(mesh: &TriMesh, sel: &[u32], nodes: &[u32], grid: &VoxelGrid) -> Vec<f64> {
+fn area_weights(mesh: &TriMesh, sel: &[u32], nodes: &[u32], grid: &VoxelGrid, consistent: bool) -> Vec<f64> {
     let mut w = vec![0f64; nodes.len()];
-    sample_selection(mesh, sel, nodes, grid, |slot, _ti, a| w[slot] += a);
+    sample_selection(mesh, sel, nodes, grid, consistent, |slot, _ti, a| w[slot] += a);
     // Guard: never let all-zero weights through.
     if w.iter().sum::<f64>() <= 0.0 {
         w.fill(1.0);
@@ -710,6 +811,7 @@ fn pressure_forces(
     sel: &[u32],
     nodes: &[u32],
     grid: &VoxelGrid,
+    consistent: bool,
     p: f64,
 ) -> Vec<[f64; 3]> {
     // Unit normals per selected triangle.
@@ -726,7 +828,7 @@ fn pressure_forces(
         normal_of.insert(ti, n);
     }
     let mut fv = vec![[0f64; 3]; nodes.len()];
-    sample_selection(mesh, sel, nodes, grid, |slot, ti, a| {
+    sample_selection(mesh, sel, nodes, grid, consistent, |slot, ti, a| {
         let n = normal_of[&ti];
         for d in 0..3 {
             fv[slot][d] += -p * a * n[d];
@@ -812,6 +914,7 @@ fn bearing_forces<F: Fn(u32) -> [f64; 3]>(
     sel: &[u32],
     nodes: &[u32],
     grid: &VoxelGrid,
+    consistent: bool,
     f: [f64; 3],
     node_pos: F,
 ) -> Vec<[f64; 3]> {
@@ -831,7 +934,7 @@ fn bearing_forces<F: Fn(u32) -> [f64; 3]>(
     }
     let load_dir = [f_rad[0] / fr_len, f_rad[1] / fr_len, f_rad[2] / fr_len];
 
-    let w = area_weights(mesh, sel, nodes, grid);
+    let w = area_weights(mesh, sel, nodes, grid, consistent);
     let mut rhat = vec![[0f64; 3]; nodes.len()];
     let mut gain = vec![0f64; nodes.len()];
     let mut denom = 0f64;
@@ -874,6 +977,7 @@ fn moment_forces<F: Fn(u32) -> [f64; 3]>(
     sel: &[u32],
     nodes: &[u32],
     grid: &VoxelGrid,
+    consistent: bool,
     m: [f64; 3],
     node_pos: F,
 ) -> Vec<[f64; 3]> {
@@ -881,7 +985,7 @@ fn moment_forces<F: Fn(u32) -> [f64; 3]>(
     if m == [0.0; 3] {
         return out;
     }
-    let w = area_weights(mesh, sel, nodes, grid);
+    let w = area_weights(mesh, sel, nodes, grid, consistent);
     let wsum: f64 = w.iter().sum();
     if wsum <= 0.0 {
         return out;
@@ -940,6 +1044,7 @@ fn mass_forces<F: Fn(u32) -> [f64; 3]>(
     sel: &[u32],
     nodes: &[u32],
     grid: &VoxelGrid,
+    consistent: bool,
     point: [f64; 3],
     mass: f64,
     accel: [f64; 3],
@@ -950,7 +1055,7 @@ fn mass_forces<F: Fn(u32) -> [f64; 3]>(
     if force == [0.0; 3] {
         return out;
     }
-    let w = area_weights(mesh, sel, nodes, grid);
+    let w = area_weights(mesh, sel, nodes, grid, consistent);
     let wsum: f64 = w.iter().sum();
     if wsum <= 0.0 {
         return out;
@@ -977,7 +1082,7 @@ fn mass_forces<F: Fn(u32) -> [f64; 3]>(
     // Transported couple M = (p − c) × F, realised with zero net force.
     let arm = [point[0] - c[0], point[1] - c[1], point[2] - c[2]];
     let moment = cross3(arm, force);
-    let cpl = moment_forces(mesh, sel, nodes, grid, moment, &node_pos);
+    let cpl = moment_forces(mesh, sel, nodes, grid, consistent, moment, &node_pos);
     for (o, m) in out.iter_mut().zip(&cpl) {
         for d in 0..3 {
             o[d] += m[d];
@@ -1126,6 +1231,31 @@ mod tests {
         let side: Vec<u32> = (0..2 * SEGS as u32).collect();
         let top: Vec<u32> = (3 * SEGS as u32..4 * SEGS as u32).collect();
         (mesh, side, top)
+    }
+
+    /// An even pull must load every node by its share of the face: full inside,
+    /// half on an edge, a quarter in a corner.
+    #[test]
+    fn a_flat_face_loads_its_rim_by_half() {
+        let mesh = primitives::boxx([0.0; 3], [10.0; 3]);
+        let top: Vec<u32> = (0..mesh.tris.len() as u32)
+            .filter(|&i| [2, 5, 8].iter().all(|&k| mesh.tris[i as usize][k] == 10.0))
+            .collect();
+        let (grid, _) = pad_for_levels(&VoxelGrid::voxelize(&mesh, 1.0), SolveSettings::default().max_levels);
+        let bcs = vec![BcSpec { kind: BcKind::Force([0.0, 0.0, 100.0]), tris: top }];
+        let asm = assemble(&mesh, &grid, &bcs, None, &SolveSettings::default()).unwrap();
+        let (mx, my) = (grid.nx + 1, grid.ny + 1);
+        let mut worst = 0.0f64;
+        for (n, f) in &asm.problem.forces {
+            let n = *n as usize;
+            let p = [
+                grid.origin[0] + (n % mx) as f64 * grid.h,
+                grid.origin[1] + (n / mx % my) as f64 * grid.h,
+            ];
+            let share: f64 = p.iter().map(|&x| if x < 0.01 || x > 9.99 { 0.5 } else { 1.0 }).product();
+            worst = worst.max((f[2] / share - 1.0).abs());
+        }
+        assert!(worst < 0.05, "node load off by {:.0} %", 100.0 * worst);
     }
 
     #[test]

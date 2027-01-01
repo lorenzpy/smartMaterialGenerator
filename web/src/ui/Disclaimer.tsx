@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 // Startup disclaimer: shown on EVERY page load (deliberately not persisted —
 // consent is per session), closeable only through the consent button.
 // The dev/testing escape hatch lives in the nerd log.
 
+import { SOURCE_URL, UPSTREAM_URL } from "../brand";
 import { useStore } from "../store";
+import { MMB, useMmbConfirm } from "./mmb";
 
-const GITHUB_URL = "https://github.com/CNCKitchen/filaSim";
 
 export function Disclaimer() {
   const open = useStore((s) => s.disclaimerOpen);
   const consent = useStore((s) => s.consentDisclaimer);
+  // Consent has to be a deliberate click: the middle button does nothing here.
+  useMmbConfirm({ when: open, priority: MMB.locked, label: "Consent", enabled: false });
   if (!open) return null;
   return (
     <div className="modalback disclaimerback">
@@ -50,9 +54,16 @@ export function Disclaimer() {
           <li>
             Everything runs locally in your browser — your models never leave your machine. The
             code is fully open source (AGPL-3.0):{" "}
-            <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
-              github.com/CNCKitchen/filaSim
+            <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
+              {SOURCE_URL.replace("https://", "")}
             </a>
+          </li>
+          <li>
+            This is a <b>modified version</b> of{" "}
+            <a href={UPSTREAM_URL} target="_blank" rel="noopener noreferrer">
+              filaSim
+            </a>{" "}
+            by CNC Kitchen. It is not made, reviewed or supported by CNC Kitchen.
           </li>
         </ul>
         <button className="primary consent" onClick={consent}>

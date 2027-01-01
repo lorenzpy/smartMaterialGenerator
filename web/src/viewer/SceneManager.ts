@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 // Imperative three.js layer: mesh display, patch hover/select, brush,
 // BC coloring + support glyphs, axis gizmo, rigid-body-mode animation,
@@ -13,9 +14,9 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { Bc, LoadedModel, ReactionDisplay } from "../types";
 import type { Tool, ViewMode } from "../store";
-import { ramp } from "./colormaps";
+import { ramp, jet } from "./colormaps";
 import type { OptRegion } from "../engine/EngineClient";
-import { BC_COLORS, ColorManager } from "./ColorManager";
+import { BC_COLORS, ColorManager, LUT_ROW_MASK, writeFieldUvs } from "./ColorManager";
 import { GizmoController } from "./GizmoController";
 import { CalloutManager, type BcCalloutItem } from "./CalloutManager";
 import { ResultSurfaceManager } from "./ResultSurfaceManager";
@@ -53,6 +54,56 @@ function pngBytesFromCanvas(c: HTMLCanvasElement): Uint8Array | null {
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+/** Overlay items the AI-oriented capture draws on top of the 3D render. */
+export interface AgentMarker {
+  label: string;
+  world: [number, number, number];
+  /** Force direction: draws an arrow from the marker. */
+  dir?: [number, number, number];
+  color: string;
+}
+export interface AgentFaceLabel {
+  id: number;
+  world: [number, number, number];
+  normal: [number, number, number];
+}
+export interface AgentLegend {
+  title: string;
+  unit: string;
+  min: number;
+  max: number;
+  /** Safety-factor fields flip the ramp (red = critical low). */
+  flip: boolean;
+}
+export interface AgentCaptureOpts {
+  /** Presets to render; "current" keeps the live camera. >1 view makes a 2×2 sheet. */
+  views: (CameraView | "current")[];
+  maxDim: number;
+  format: "jpeg" | "png";
+  markers: AgentMarker[];
+  faces: AgentFaceLabel[];
+  legend: AgentLegend | null;
+}
+export interface AgentCaptureView {
+  name: string;
+  /** Tile rectangle inside the image, pixels. */
+  rect: { x: number; y: number; w: number; h: number };
+  mmPerPixel: number;
+  /** Unit vectors in world space. */
+  towardCamera: [number, number, number];
+  screenRight: [number, number, number];
+  screenUp: [number, number, number];
+  markers: { label: string; px: number; py: number; visible: boolean }[];
+  faceLabels: number[];
+}
+export interface AgentCapture {
+  dataBase64: string;
+  mime: string;
+  width: number;
+  height: number;
+  views: AgentCaptureView[];
 }
 
 export interface SceneCallbacks {
@@ -217,6 +268,8 @@ export class SceneManager {
   private viewH = 0;
 
   private regionMeshes: THREE.Mesh[] = [];
+  /** Multi-material fork: per-material surface meshes (replace the part). */
+  private mmMeshes: THREE.Mesh[] = [];
   private regionVisible: boolean[] = [];
   private viewMode: ViewMode = "setup";
 
@@ -227,6 +280,33 @@ export class SceneManager {
 
   // Live optimization skeleton / density-threshold cutaway.
   private optShapeMesh: THREE.Mesh | null = null;
+  // DESIGN §27 local refinement: the box outline, the refined hull, and the
+  // right-click pick handler that starts one.
+  private refineBoxLines: THREE.LineSegments[] = [];
+  /** §28.6: the critical voxels, red — shown in the Mesh view only. */
+  private gapGroup = new THREE.Group();
+  private gapDisposables: { dispose(): void }[] = [];
+  private readonly refineGroup = new THREE.Group();
+  private refineDisposables: { dispose(): void }[] = [];
+  private refineHullOn = false;
+  /** The live overlay, kept so it can be RE-COLOURED when the legend range
+   *  moves and RE-POSED when the deformation scale does. Colouring it once at
+   *  build time left it stuck on the range that happened to be current, which
+   *  is the one thing §27 dec. 15 (one legend, one scale) forbids. */
+  private refineOverlay: {
+    geo: THREE.BufferGeometry;
+    base: Float32Array;
+    disp: Float32Array;
+    values: Float32Array;
+    lineGeo: THREE.BufferGeometry | null;
+    lineBase: Float32Array | null;
+    lineDisp: Float32Array | null;
+  } | null = null;
+  /** Displacement exaggeration the part is currently drawn at (0 = rest pose). */
+  private refineDeformScale = 0;
+  private onRefinePick:
+    | ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void)
+    | null = null;
   // Result is a Part Topo body: hide the original envelope hull in result views
   // and render the body opaque (no moiré against the coincident envelope).
   private resultSolid = false;
@@ -293,7 +373,12 @@ export class SceneManager {
     lutJet: () => this.colorMgr.lutJet,
     peelClippingPlanes: () => (this.sectionOn ? [this.sectionPlane] : null),
     onPositionsApplied: () => this.callouts.updateExtremeMarkers(true),
-    onDeformScale: (s) => this.sectionField.setDefScale(s),
+    onDeformScale: (s) => {
+      this.sectionField.setDefScale(s);
+      // The refinement overlay rides the SAME exaggeration as the part.
+      this.refineDeformScale = s;
+      this.applyRefinePositions();
+    },
   });
 
   // Surface coloring: BC repaint/hover tint, scalar-field LUT paths, banding.
@@ -407,7 +492,15 @@ export class SceneManager {
     canvas.addEventListener("pointerup", this.onPointerUp);
     // RMB is a selection tool (erase) — never the browser context menu.
     // OrbitControls only suppresses it while enabled; brush mode disables them.
-    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      // DESIGN §27: right-click over a result surface offers "Refine here".
+      // The handler is installed only while a refinable result is live, so
+      // brush/erase modes never see it.
+      if (!this.onRefinePick) return;
+      const p = this.pickRefinePoint(e);
+      if (p) this.onRefinePick({ point: p, clientX: e.clientX, clientY: e.clientY });
+    });
     canvas.addEventListener("pointerleave", () => {
       this.colorMgr.setHover(null);
       if (this.probeEl) this.probeEl.style.display = "none";
@@ -2232,6 +2325,18 @@ export class SceneManager {
   /** The surface currently carrying probeable values, with a per-vertex
    *  value accessor (vertex index into the non-indexed soup). */
   private probeSource(): { mesh: THREE.Mesh; valueAt: (i: number) => number } | null {
+    // DESIGN §27: while a refinement is drawn it OWNS the probe and the pin
+    // callouts. Everything around it is ghosted, so reading the global field
+    // there hands back a number from a surface the user is not looking at —
+    // pointing at a refined red cell and being told the coarse value is the
+    // single most misleading thing this feature could do.
+    const ov = this.refineOverlay;
+    if (ov && this.refineHullOn) {
+      const m = this.refineGroup.children.find((c): c is THREE.Mesh => c instanceof THREE.Mesh);
+      if (m && ov.values.length * 3 === ov.base.length) {
+        return { mesh: m, valueAt: (i) => ov.values[i] };
+      }
+    }
     if (this.results.voxResultActive()) {
       const vr = this.results.voxRes!;
       const m = vr.group.children.find((c): c is THREE.Mesh => c instanceof THREE.Mesh);
@@ -2443,6 +2548,11 @@ export class SceneManager {
    *  normalised source strength). */
   setMeshFieldColor(on: boolean) {
     this.results.setMeshFieldColor(on);
+  }
+
+  /** Multi-material fork: colour the Mesh-view cells by material (null = off). */
+  setMeshMaterials(palette: string[] | null) {
+    this.results.setMeshMaterials(palette);
   }
 
   /** Voxel-true section active: the cut lives in the geometry, so the voxel
@@ -2697,6 +2807,287 @@ export class SceneManager {
     }
   }
 
+
+  /** AI-oriented capture of the viewport: renders one or four camera presets
+   *  off the live canvas, then annotates the image (numbered load markers and
+   *  force arrows, face ids, axes triad, scale bar, colour legend) so an
+   *  assistant can read positions and values without hover or DOM labels.
+   *  The user's camera is restored afterwards. Null if the viewport has no size. */
+  captureForAgent(opts: AgentCaptureOpts): AgentCapture | null {
+    const r = this.renderer;
+    if (!r || !this.camera || !this.controls || this.viewW <= 0 || this.viewH <= 0) return null;
+    const cam = this.camera;
+    const saved = {
+      pos: cam.position.clone(),
+      up: cam.up.clone(),
+      zoom: cam.zoom,
+      half: this.orthoHalf,
+      target: this.controls.target.clone(),
+      near: cam.near,
+      far: cam.far,
+    };
+    const n = opts.views.length;
+    const cols = n > 1 ? 2 : 1;
+    const rows = n > 1 ? Math.ceil(n / 2) : 1;
+    const aspect = this.viewW / this.viewH;
+    // Tile size: the whole image fits maxDim on its longer side.
+    let tw = Math.floor(opts.maxDim / cols);
+    let th = Math.round(tw / aspect);
+    if (th * rows > opts.maxDim) {
+      th = Math.floor(opts.maxDim / rows);
+      tw = Math.round(th * aspect);
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = tw * cols;
+    canvas.height = th * rows;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = "#dedcd6";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const outViews: AgentCaptureView[] = [];
+    const v3 = new THREE.Vector3();
+    try {
+      opts.views.forEach((view, vi) => {
+        if (view !== "current") this.setCameraView(view);
+        cam.updateMatrixWorld();
+        cam.updateProjectionMatrix();
+        r.setScissorTest(false);
+        r.setViewport(0, 0, this.viewW, this.viewH);
+        r.clear();
+        r.render(this.scene, cam);
+        const ox = (vi % cols) * tw;
+        const oy = Math.floor(vi / cols) * th;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(ox, oy, tw, th);
+        ctx.clip();
+        ctx.drawImage(r.domElement, 0, 0, r.domElement.width, r.domElement.height, ox, oy, tw, th);
+
+        const right = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+        const up = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+        const toCam = cam.position.clone().sub(this.controls.target).normalize();
+        const toPx = (w: [number, number, number]) => {
+          v3.set(w[0], w[1], w[2]).project(cam);
+          return {
+            x: ox + (v3.x * 0.5 + 0.5) * tw,
+            y: oy + (1 - (v3.y * 0.5 + 0.5)) * th,
+            inside: Math.abs(v3.x) <= 1 && Math.abs(v3.y) <= 1,
+          };
+        };
+        const mmPerPixel = (cam.top - cam.bottom) / cam.zoom / th;
+        const fs = Math.max(11, Math.round(th / 38));
+        ctx.font = `600 ${fs}px sans-serif`;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "center";
+        const halo = (text: string, x: number, y: number, fill: string) => {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "rgba(255,255,255,0.92)";
+          ctx.strokeText(text, x, y);
+          ctx.fillStyle = fill;
+          ctx.fillText(text, x, y);
+        };
+
+        // Face ids (front-facing faces only; backs would just be clutter).
+        const faceDrawn: number[] = [];
+        ctx.font = `500 ${Math.max(9, fs - 3)}px sans-serif`;
+        for (const f of opts.faces) {
+          const facing = f.normal[0] * toCam.x + f.normal[1] * toCam.y + f.normal[2] * toCam.z;
+          if (facing < 0.2) continue;
+          const p = toPx(f.world);
+          if (!p.inside) continue;
+          halo(String(f.id), p.x, p.y, "#334155");
+          faceDrawn.push(f.id);
+        }
+
+        // Load / support markers with force arrows.
+        ctx.font = `700 ${fs}px sans-serif`;
+        const markerOut: AgentCaptureView["markers"] = [];
+        const arrowLen = this.bboxDiag * 0.16;
+        for (const m of opts.markers) {
+          const p = toPx(m.world);
+          if (m.dir && p.inside) {
+            const l = Math.hypot(m.dir[0], m.dir[1], m.dir[2]) || 1;
+            const tip = toPx([
+              m.world[0] + (m.dir[0] / l) * arrowLen,
+              m.world[1] + (m.dir[1] / l) * arrowLen,
+              m.world[2] + (m.dir[2] / l) * arrowLen,
+            ]);
+            const ang = Math.atan2(tip.y - p.y, tip.x - p.x);
+            ctx.strokeStyle = m.color;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(tip.x, tip.y);
+            ctx.stroke();
+            ctx.fillStyle = m.color;
+            ctx.beginPath();
+            ctx.moveTo(tip.x, tip.y);
+            ctx.lineTo(tip.x - 9 * Math.cos(ang - 0.4), tip.y - 9 * Math.sin(ang - 0.4));
+            ctx.lineTo(tip.x - 9 * Math.cos(ang + 0.4), tip.y - 9 * Math.sin(ang + 0.4));
+            ctx.closePath();
+            ctx.fill();
+          }
+          if (p.inside) {
+            const rad = fs * 0.8;
+            ctx.fillStyle = m.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(m.label, p.x, p.y + 0.5);
+          }
+          markerOut.push({ label: m.label, px: Math.round(p.x - ox), py: Math.round(p.y - oy), visible: p.inside });
+        }
+
+        // Axes triad (bottom-left) + view name (top-left).
+        const cx = ox + 38;
+        const cy = oy + th - 38;
+        const axes: [string, [number, number, number], string][] = [
+          ["X", [1, 0, 0], "#d33"],
+          ["Y", [0, 1, 0], "#2a2"],
+          ["Z", [0, 0, 1], "#27c"],
+        ];
+        ctx.lineWidth = 2.5;
+        for (const [name, a, col] of axes) {
+          const dx = a[0] * right.x + a[1] * right.y + a[2] * right.z;
+          const dy = a[0] * up.x + a[1] * up.y + a[2] * up.z;
+          const len = Math.hypot(dx, dy);
+          if (len < 0.08) {
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+            continue; // axis points at / away from the viewer
+          }
+          ctx.strokeStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + dx * 26, cy - dy * 26);
+          ctx.stroke();
+          ctx.font = `700 ${Math.max(10, fs - 1)}px sans-serif`;
+          halo(name, cx + dx * 34, cy - dy * 34, col);
+        }
+        ctx.font = `700 ${fs}px sans-serif`;
+        ctx.textAlign = "left";
+        halo(view === "current" ? "current view" : view === "default" ? "iso" : view, ox + 8, oy + fs, "#111827");
+        ctx.textAlign = "center";
+
+        // Scale bar (bottom-center): a round number of mm ≈ 20 % of the width.
+        const target = mmPerPixel * tw * 0.2;
+        const pow = Math.pow(10, Math.floor(Math.log10(target)));
+        const nice = [1, 2, 5, 10].map((k) => k * pow).reduce((a, b) => (Math.abs(b - target) < Math.abs(a - target) ? b : a));
+        const barPx = nice / mmPerPixel;
+        const bx = ox + tw / 2 - barPx / 2;
+        const by = oy + th - 14;
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + barPx, by);
+        ctx.moveTo(bx, by - 4);
+        ctx.lineTo(bx, by + 4);
+        ctx.moveTo(bx + barPx, by - 4);
+        ctx.lineTo(bx + barPx, by + 4);
+        ctx.stroke();
+        ctx.font = `600 ${Math.max(10, fs - 1)}px sans-serif`;
+        halo(`${nice} mm`, bx + barPx / 2, by - 11, "#111827");
+
+        // Colour legend (right edge), once per image.
+        if (opts.legend && vi === 0) {
+          const lg = opts.legend;
+          const bw = Math.max(12, Math.round(tw / 45));
+          const bh = Math.round(th * 0.55);
+          const lx = ox + tw - bw - Math.round(tw * 0.1);
+          const ly = oy + Math.round(th * 0.2);
+          for (let i = 0; i < bh; i++) {
+            let t = 1 - i / (bh - 1);
+            if (lg.flip) t = 1 - t;
+            const c = jet(t);
+            ctx.fillStyle = `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)})`;
+            ctx.fillRect(lx, ly + i, bw, 1);
+          }
+          ctx.strokeStyle = "#111827";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(lx, ly, bw, bh);
+          const fmt = (x: number) => (Math.abs(x) >= 1000 || (x !== 0 && Math.abs(x) < 0.01) ? x.toExponential(2) : Number(x.toPrecision(3)).toString());
+          ctx.textAlign = "right";
+          ctx.font = `600 ${Math.max(10, fs - 1)}px sans-serif`;
+          halo(fmt(lg.max), lx - 4, ly, "#111827");
+          halo(fmt((lg.max + lg.min) / 2), lx - 4, ly + bh / 2, "#111827");
+          halo(fmt(lg.min), lx - 4, ly + bh, "#111827");
+          halo(`${lg.title}${lg.unit ? " [" + lg.unit + "]" : ""}`, lx + bw, ly - fs, "#111827");
+          ctx.textAlign = "center";
+        }
+        ctx.restore();
+
+        outViews.push({
+          name: view === "default" ? "iso" : view,
+          rect: { x: ox, y: oy, w: tw, h: th },
+          mmPerPixel: Math.round(mmPerPixel * 1e4) / 1e4,
+          towardCamera: [toCam.x, toCam.y, toCam.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          screenRight: [right.x, right.y, right.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          screenUp: [up.x, up.y, up.z].map((v) => Math.round(v * 1e3) / 1e3) as [number, number, number],
+          markers: markerOut,
+          faceLabels: faceDrawn,
+        });
+      });
+    } finally {
+      cam.position.copy(saved.pos);
+      cam.up.copy(saved.up);
+      cam.zoom = saved.zoom;
+      cam.near = saved.near;
+      cam.far = saved.far;
+      this.orthoHalf = saved.half;
+      this.controls.target.copy(saved.target);
+      this.updateFrustum();
+      cam.lookAt(saved.target);
+      this.controls.update();
+    }
+    const mime = opts.format === "png" ? "image/png" : "image/jpeg";
+    const url = canvas.toDataURL(mime, 0.86);
+    return {
+      dataBase64: url.slice(url.indexOf(",") + 1),
+      mime,
+      width: canvas.width,
+      height: canvas.height,
+      views: outViews,
+    };
+  }
+
+  /** Multi-material fork: show one colored surface per material in place of
+   *  the part (null restores the normal view). */
+  setMultiMaterial(parts: { color: string; positions: Float32Array; indices: Uint32Array }[] | null) {
+    for (const m of this.mmMeshes) {
+      this.scene.remove(m);
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
+    this.mmMeshes = [];
+    if (parts) {
+      parts.forEach((r, i) => {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(r.positions, 3));
+        geo.setIndex(new THREE.BufferAttribute(r.indices, 1));
+        geo.computeVertexNormals();
+        const mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(r.color),
+          roughness: 0.55,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = i;
+        this.scene.add(mesh);
+        this.mmMeshes.push(mesh);
+      });
+    }
+    this.refreshClipping();
+    this.refreshView();
+  }
+
   setRegions(regions: OptRegion[] | null) {
     for (const m of this.regionMeshes) {
       this.scene.remove(m);
@@ -2764,6 +3155,330 @@ export class SceneManager {
     this.callouts.clearCallouts(); // values belong to the previous field
     this.colorMgr.setScalarField(values, flip, signed, range);
     this.refreshView();
+  }
+
+  // ---------- DESIGN §27: local refinement ----------
+
+  /** World point under the cursor on the result surface, in UNDEFORMED
+   *  (analysis) coordinates.
+   *
+   *  The ray hits the DISPLAYED geometry, which in a result view is deformed by
+   *  the exaggeration factor — a box centred on that point would sit beside the
+   *  part rather than in it. So the hit's barycentric weights are re-applied to
+   *  the surface's BASE positions, which is exact for any exaggeration.
+   */
+  private pickRefinePoint(ev: MouseEvent): [number, number, number] | null {
+    const vr = this.results.voxResultActive() ? this.results.voxRes : null;
+    const target = vr ? vr.group.children[0] : this.mesh;
+    const base = vr ? vr.base : this.basePositions;
+    if (!target || !base || !(target as THREE.Mesh).isMesh) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObject(target as THREE.Object3D, false);
+    const hit = hits.length ? hits[0] : null;
+    if (!hit || hit.faceIndex == null) return null;
+    const geo = (target as THREE.Mesh).geometry as THREE.BufferGeometry;
+    const pos = (geo.getAttribute("position") as THREE.BufferAttribute).array as Float32Array;
+    const f = hit.faceIndex;
+    if (9 * f + 8 >= base.length) return null;
+    const tri = new THREE.Triangle(
+      new THREE.Vector3(pos[9 * f], pos[9 * f + 1], pos[9 * f + 2]),
+      new THREE.Vector3(pos[9 * f + 3], pos[9 * f + 4], pos[9 * f + 5]),
+      new THREE.Vector3(pos[9 * f + 6], pos[9 * f + 7], pos[9 * f + 8])
+    );
+    const b = new THREE.Vector3();
+    tri.getBarycoord(hit.point, b);
+    const w = [b.x, b.y, b.z];
+    const out: [number, number, number] = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      for (let d = 0; d < 3; d++) out[d] += w[k] * base[9 * f + 3 * k + d];
+    }
+    return out;
+  }
+
+  /** DESIGN §28.6: paint the voxels that leave a gap in the part unresolved
+   *  red, and frame them. Two passes: opaque cubes slightly larger than a
+   *  cell (they win over the hull faces they sit on), and a faint copy drawn
+   *  through everything, so a bridged cell buried inside the hull still shows
+   *  where it is. Mesh view only (`refreshView`). `null` clears. */
+  setGapCells(centers: Float32Array | null, h: number) {
+    for (const d of this.gapDisposables) d.dispose();
+    this.gapDisposables = [];
+    this.gapGroup.clear();
+    if (this.gapGroup.parent) this.scene.remove(this.gapGroup);
+    const n = centers ? centers.length / 3 : 0;
+    if (centers && n > 0 && h > 0) {
+      const geo = new THREE.BoxGeometry(1.04 * h, 1.04 * h, 1.04 * h);
+      const solid = new THREE.MeshStandardMaterial({
+        color: 0xd8341c,
+        emissive: 0x5a0d02,
+        roughness: 0.6,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const xray = new THREE.MeshBasicMaterial({
+        color: 0xff3b1f,
+        transparent: true,
+        opacity: 0.22,
+        depthTest: false,
+        depthWrite: false,
+      });
+      this.gapDisposables.push(geo, solid, xray);
+      const m = new THREE.Matrix4();
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      const meshes = [new THREE.InstancedMesh(geo, solid, n), new THREE.InstancedMesh(geo, xray, n)];
+      for (let i = 0; i < n; i++) {
+        const [x, y, z] = [centers[3 * i], centers[3 * i + 1], centers[3 * i + 2]];
+        m.makeTranslation(x, y, z);
+        for (const im of meshes) im.setMatrixAt(i, m);
+        for (const [d, v] of [x, y, z].entries()) {
+          lo[d] = Math.min(lo[d], v - h / 2);
+          hi[d] = Math.max(hi[d], v + h / 2);
+        }
+      }
+      meshes[1].renderOrder = 6;
+      for (const im of meshes) {
+        im.instanceMatrix.needsUpdate = true;
+        im.computeBoundingSphere();
+        this.gapGroup.add(im);
+      }
+      this.scene.add(this.gapGroup);
+      // Frame the cells with some context around them.
+      const pad = Math.max(6 * h, 0.4 * Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+      this.frameBox([lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad]);
+    }
+    this.refreshView();
+  }
+
+  /** Re-centre the orbit on box `b` ([lo, hi]) and fit it to the viewport,
+   *  keeping the view direction — `fitView` for a region instead of the part. */
+  frameBox(b: [number, number, number, number, number, number]) {
+    if (!this.camera || !this.controls) return;
+    const center = new THREE.Vector3((b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-12) dir.set(0.7, -0.8, 0.55);
+    dir.normalize();
+    this.camera.position.copy(center).addScaledVector(dir, this.bboxDiag * 2.2);
+    this.controls.target.copy(center);
+    this.camera.near = this.bboxDiag / 100;
+    this.camera.far = this.bboxDiag * 50;
+    this.camera.lookAt(center);
+    this.camera.updateMatrixWorld();
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    let ex = 0;
+    let ey = 0;
+    const p = new THREE.Vector3();
+    for (let i = 0; i < 8; i++) {
+      p.set(b[i & 1 ? 3 : 0], b[i & 2 ? 4 : 1], b[i & 4 ? 5 : 2]).sub(center);
+      ex = Math.max(ex, Math.abs(p.dot(right)));
+      ey = Math.max(ey, Math.abs(p.dot(up)));
+    }
+    const aspect = this.viewH > 0 ? this.viewW / this.viewH : 1;
+    this.camera.zoom = 1;
+    this.orthoHalf = Math.max(ey, ex / aspect, 1e-6) * 1.08;
+    this.updateFrustum();
+    this.controls.update();
+    this.lastOrbitPivot = center.clone();
+  }
+
+  /** The refinement box outline, drawn as soon as the user picks a point so the
+   *  size slider has something to move. `null` clears it. With `nested` (a §28
+   *  deep probe whose gate fired) the nested box — the one the overlay is read
+   *  on — is the solid outline and the outer box goes faint and dashed. */
+  setRefineBox(
+    lo: [number, number, number] | null,
+    hi?: [number, number, number],
+    nested?: { lo: [number, number, number]; hi: [number, number, number] }
+  ) {
+    for (const l of this.refineBoxLines) {
+      this.scene.remove(l);
+      l.geometry.dispose();
+      (l.material as THREE.Material).dispose();
+    }
+    this.refineBoxLines = [];
+    const outline = (
+      lo: [number, number, number],
+      hi: [number, number, number],
+      material: THREE.LineBasicMaterial
+    ) => {
+      const c: number[] = [];
+      const v = (i: number): [number, number, number] => [
+        i & 1 ? hi[0] : lo[0],
+        i & 2 ? hi[1] : lo[1],
+        i & 4 ? hi[2] : lo[2],
+      ];
+      const EDGES: [number, number][] = [
+        [0, 1], [2, 3], [4, 5], [6, 7],
+        [0, 2], [1, 3], [4, 6], [5, 7],
+        [0, 4], [1, 5], [2, 6], [3, 7],
+      ];
+      for (const [a, b] of EDGES) c.push(...v(a), ...v(b));
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(c, 3));
+      const lines = new THREE.LineSegments(geo, material);
+      if (material instanceof THREE.LineDashedMaterial) lines.computeLineDistances();
+      lines.renderOrder = 5;
+      this.scene.add(lines);
+      this.refineBoxLines.push(lines);
+    };
+    if (lo && hi) {
+      if (nested) {
+        const dash = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 40;
+        outline(
+          lo,
+          hi,
+          new THREE.LineDashedMaterial({
+            color: 0xffb224,
+            dashSize: dash,
+            gapSize: dash,
+            opacity: 0.55,
+            depthTest: false,
+            transparent: true,
+          })
+        );
+        outline(
+          nested.lo,
+          nested.hi,
+          new THREE.LineBasicMaterial({ color: 0xffb224, depthTest: false, transparent: true })
+        );
+      } else {
+        outline(lo, hi, new THREE.LineBasicMaterial({ color: 0xffb224, depthTest: false, transparent: true }));
+      }
+    }
+    this.refreshView();
+  }
+
+  /** The refined box drawn in place — the part surface clipped to the box, or
+   *  the sub grid's voxel hull — coloured on the GLOBAL legend range (§27
+   *  dec. 15: one legend, one scale — two surfaces on different ranges in one
+   *  image is exactly how an FEA screenshot gets misread). While it is shown,
+   *  the global surface ghosts back so the box is what you look at. `null`
+   *  clears. */
+  setRefineHull(
+    data: {
+      positions: Float32Array;
+      edges: Float32Array;
+      values: Float32Array;
+      displacements: Float32Array;
+      edgeDisplacements: Float32Array;
+    } | null
+  ) {
+    for (const o of this.refineDisposables) o.dispose();
+    this.refineDisposables = [];
+    if (this.refineGroup.parent) this.scene.remove(this.refineGroup);
+    this.refineGroup.clear();
+    this.refineHullOn = false;
+    this.refineOverlay = null;
+    if (data && data.positions.length) {
+      const n = data.positions.length / 3;
+      const geo = new THREE.BufferGeometry();
+      // The buffer three.js draws from is a COPY: `base` stays the rest pose so
+      // the deformation can be re-applied at any scale (as the part's is).
+      geo.setAttribute("position", new THREE.BufferAttribute(data.positions.slice(), 3));
+      geo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+      const mat = new THREE.MeshStandardMaterial({
+        map: this.colorMgr.lutJet,
+        roughness: 0.55,
+        metalness: 0.05,
+        side: THREE.DoubleSide,
+        // The box sits exactly where the global surface is; bias it toward the
+        // camera so the two never z-fight.
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      this.refineGroup.add(mesh);
+      this.refineDisposables.push(geo, mat);
+      let lineGeo: THREE.BufferGeometry | null = null;
+      if (data.edges.length) {
+        lineGeo = new THREE.BufferGeometry();
+        lineGeo.setAttribute("position", new THREE.BufferAttribute(data.edges.slice(), 3));
+        const lmat = new THREE.LineBasicMaterial({
+          color: 0x2b2f36,
+          transparent: true,
+          opacity: 0.25,
+        });
+        this.refineGroup.add(new THREE.LineSegments(lineGeo, lmat));
+        this.refineDisposables.push(lineGeo, lmat);
+      }
+      this.refineOverlay = {
+        geo,
+        base: data.positions,
+        disp: data.displacements,
+        values: data.values,
+        lineGeo,
+        lineBase: data.edges.length ? data.edges : null,
+        lineDisp: data.edgeDisplacements.length ? data.edgeDisplacements : null,
+      };
+      this.scene.add(this.refineGroup);
+      this.refineHullOn = true;
+      this.applyRefinePositions();
+    }
+    // Min/max marks read the box while it is drawn, the whole result otherwise.
+    const ov = this.refineOverlay;
+    if (ov && ov.values.length * 3 === ov.base.length) this.callouts.setBoxExtremes(ov.geo, ov.values);
+    else this.callouts.setBoxExtremes(null);
+    this.refreshView();
+  }
+
+  /** Re-write the overlay's uv channel from the range `applyColors` just used,
+   *  so it tracks legend edits, the fit button and banding like every other
+   *  surface. Cheap: one pass over the overlay's vertices. */
+  private applyRefineColors() {
+    const o = this.refineOverlay;
+    if (!o) return;
+    const n = o.base.length / 3;
+    const uv = o.geo.getAttribute("uv") as THREE.BufferAttribute;
+    const uvs = uv.array as Float32Array;
+    const r = this.colorMgr.appliedRange;
+    if (o.values.length === n && r) {
+      writeFieldUvs(uvs, o.values, r.lo, r.hi, r.flip);
+    } else {
+      for (let i = 0; i < n; i++) {
+        uvs[2 * i] = 0.5;
+        uvs[2 * i + 1] = LUT_ROW_MASK;
+      }
+    }
+    uv.needsUpdate = true;
+  }
+
+  /** Deform the overlay exactly like the part around it — with the refinement's
+   *  OWN displacements, at the viewport's exaggeration. Left at the rest pose it
+   *  would sit visibly outside the ghosted surface it belongs to (the default
+   *  exaggeration puts peak deflection at 8 % of the bbox diagonal). */
+  private applyRefinePositions() {
+    const o = this.refineOverlay;
+    if (!o) return;
+    const s = this.refineDeformScale;
+    const move = (geo: THREE.BufferGeometry, base: Float32Array, disp: Float32Array | null) => {
+      const attr = geo.getAttribute("position") as THREE.BufferAttribute;
+      const out = attr.array as Float32Array;
+      if (s !== 0 && disp && disp.length === base.length) {
+        for (let i = 0; i < base.length; i++) out[i] = base[i] + s * disp[i];
+      } else {
+        out.set(base);
+      }
+      attr.needsUpdate = true;
+    };
+    move(o.geo, o.base, o.disp);
+    o.geo.computeVertexNormals();
+    if (o.lineGeo && o.lineBase) move(o.lineGeo, o.lineBase, o.lineDisp);
+    this.callouts.updateExtremeMarkers(true); // box marks ride the deflection
+  }
+
+  /** Fired on right-click over the result surface: the world point picked and
+   *  where on screen to anchor the card. Null target clears the handler. */
+  setRefinePickHandler(
+    fn: ((p: { point: [number, number, number]; clientX: number; clientY: number }) => void) | null
+  ) {
+    this.onRefinePick = fn;
   }
 
   /** Volumetric payload for the field-mapped section cap (null clears — the
@@ -3041,6 +3756,7 @@ export class SceneManager {
       apply((c as THREE.Mesh).material, planes);
     }
     for (const m of this.regionMeshes) apply(m.material, planes);
+    for (const m of this.mmMeshes) apply(m.material, planes);
     apply(this.optShapeMesh?.material ?? undefined, planes);
   }
 
@@ -3113,7 +3829,12 @@ export class SceneManager {
     // Mesh view: the STL stays as a transparent overlay on the voxel hull,
     // so the approximation quality is visible at a glance.
     const meshView = this.viewMode === "mesh";
-    const ghost = infill || showShape || meshView;
+    // §27 dec. 15: while a refined box is drawn in place, the global surface
+    // ghosts back so the refinement is what you look at.
+    const ghost = infill || showShape || meshView || this.refineHullOn;
+    // The voxel-result surface ghosts on the same rule — it is the OTHER thing
+    // that would otherwise sit opaque over the refined box.
+    this.results.setVoxResGhost(this.refineHullOn);
     mat.transparent = ghost;
     mat.opacity = ghost ? 0.15 : 1.0;
     mat.depthWrite = !ghost;
@@ -3128,8 +3849,10 @@ export class SceneManager {
     const hideHull = this.resultSolid && infill;
     // Bed-peel heatmap on screen: hide the part so the plate map reads cleanly
     // (no need to look under or through the model).
-    this.mesh.visible = !voxResult && !hideHull && !this.results.peelMap;
+    this.mesh.visible = !voxResult && !hideHull && !this.results.peelMap && this.mmMeshes.length === 0;
+    for (const m of this.mmMeshes) m.visible = true;
     this.results.voxelGroup.visible = this.viewMode === "mesh";
+    this.gapGroup.visible = this.viewMode === "mesh";
     if (this.results.voxRes) this.results.voxRes.group.visible = voxResult;
     // Wireframe overlay: undeformed model views only (its lines are built from
     // the rest shape, so it would not track a deformed result).
@@ -3155,6 +3878,7 @@ export class SceneManager {
     this.refreshClipping(); // mesh view exempts the ghost STL from the cut
     this.results.applyPositions();
     this.colorMgr.applyColors();
+    this.applyRefineColors(); // §27 dec. 15: the box shares the global legend
     this.syncCapField(); // cap follows the range applyColors just used
   }
 

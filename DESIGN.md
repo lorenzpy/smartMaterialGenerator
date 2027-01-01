@@ -1925,3 +1925,927 @@ subspace after a mode crossing.
 *Caveat carried through to the UI: this is an undamped free-vibration estimate of
 the analyzed geometry. It is a design aid; validate anything load-bearing against
 a measurement or FEA.*
+
+## 27. Local refinement — voxel submodeling at a picked point (interview 2026-08-02)
+
+**Problem.** The cell size is set by the print (extrusion width, layer height),
+not by stress accuracy. At 1–2 cells per feature radius the peak σ₁ reads
+25–47 % low, so a 1 mm fillet is rendered as a stress *reducer* and the safety
+factor is overstated by up to 1.9× — with nothing on screen saying so. Global
+refinement is not available (the cell size is coupled to the print model, and
+16 cells/radius on the reference bar would need ~35 M cells). Voxel submodeling
+reaches the same resolution for a fraction of that and is measured working:
+`submodel h=0.0625` from a `h=0.25` driver lands at −9.5 … +1.2 % vs Ansys for
+1.05 M + 6.2 M cells. Evidence, measurements and the pitfalls list live in
+[docs/feature-resolution-and-submodeling.md](docs/feature-resolution-and-submodeling.md);
+this section records only what was decided for the product.
+
+**Solution shape — the plan doc's option A, "the probe".** Right-click a point
+on a result surface → **Refine here**. A box is re-voxelized around that point
+at h/2, h/4 or h/8, driven by the global solution's displacements interpolated
+onto its *artificial* cut faces only, solved, and read back through the same
+path as the global. The answer appears as a floating card anchored to the point
+plus the refined voxel hull drawn in place. It is a **transient reading**: one
+at a time, session-only, and it changes nothing outside its own card.
+
+### 27.1 Decisions
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Scope | **As-printed + Solid results only**, and only while a stress/SF field is displayed. Optimized/Uniform are excluded (density field is a solve output, and Part Topo masks the shape); modal and buildsim are excluded outright. The menu item is present-but-disabled elsewhere, with the reason. |
+| 2 | Entry | **Right-click on the coloured surface → "Refine here"** (canvas `contextmenu` is already `preventDefault`ed, so the gesture is free). Deliberately NOT another modifier gesture — Ctrl-click / Shift-drag / Alt-drag are taken by the callout annotations. The name **"probe" is taken** by the hover value readout (`SceneManager.updateProbe`); this feature is **Local refinement** everywhere in the UI. **Amended 2026-08-03**: the right-click opens a one-item **context menu**, and taking it is what starts the refinement. The menu is not decoration — accepting it **drops the displacement exaggeration to 0** (snapshotted and restored on close, the same handshake `reactionPrevDeform` uses), and that must not happen on a stray right-click. It has to happen at all because the pick is re-projected onto the UNDEFORMED geometry — the analysis grid, the box and the sub grid all live there — so on an exaggerated part the box would be drawn detached from the surface that was clicked. |
+| 3 | Box | Axis-aligned in grid space, centred **exactly on the clicked cell** — no snapping to a nearby peak, because a box that silently moves reports a location the user didn't choose. Half-width ±N global cells (default **N = 8**, the conservative end of the plan doc's ±1.5×/±3× rule for an unknown driver), adjusted by **slider and mouse wheel** over the box, redrawn live. Clipped to the grid extent. |
+| 4 | Tier | Picker **h/2 · h/4 · h/8, default h/4**, with a live cell-count estimate on the card. Over the cap → the Run button is disabled and names the two fixes ("Est. 14.2 M cells — over the limit. Drop to h/4 or shrink the box."). **The cap is measured, not guessed**: take the per-cell footprint of the sub grid + its MG hierarchy during the build and set the limit from it. Never auto-drop a tier — two refinements on one part must be comparable. |
+| 5 | Sub-cell material | **Two runs per refinement.** (a) *Inherit* — each sub-cell takes its parent global cell's material with the parent's occupancy stripped and its own applied: `eps_sub = material_factor(parent) · occ_sub`, per field under TI. Same physical model, finer mesh — the driver stays consistent at the cut faces, so this run is the defensible one. (b) *Re-derive* — recompute the skin band, `skin_frac`, design cells and TI weights on the sub grid from the live `PrintedOpts`, so a wall that was one smeared `skin_frac` cell becomes ~4 resolved cells of real solid. **On Solid results the two collapse to one** (no walls, no infill) and only one solve runs. **Amended 2026-08-03**: which of the box's six faces the re-derive classifier treats as an artificial cut is **decided per face**, not globally. A box is clipped to the analysis grid, and the grid's −z plane is where `voxelize` snaps the part's bottom face — so a box anywhere near the bottom of the part shares it. Treating that as a cut deleted the part's real **bottom shells**, the layers flush on the build plate, from the material the submodel solves with. The classifier also runs on the **unpadded** box grid: multigrid padding appends void cells on the high side, which read as the part ending there (fake shell across the +z cut, fake wall band at +x/+y). |
+| 6 | Headline | **Re-derive is the headline** — the stress in the part as printed, read in genuinely solid material. One attribution line underneath splits the correction ("resolution +28 %, wall structure +11 %") from the inherit run. If the two runs disagree by more than ~2× the correction itself, the card says so: that pattern means the cut faces sit in re-derived material the driver never saw, i.e. the box is too small. |
+| 7 | Peak provenance | The card states whether the peak cell is **skin/wall or infill**. A peak inside an infill region is a homogenized-continuum value at a scale far below the infill's own period — it is not the stress in any printed filament, and must not be quoted as one. |
+| 8 | Driver | Interpolated global displacement on the **artificial cut faces only**: penalty springs `k = SPRING_FACTOR · e0 · h_sub` (300.0, mirroring `attach.rs`) plus equivalent forces `k·u_d`. Trilinear interpolation **skips inactive nodes and renormalises by accumulated weight** (copy the weighting from `SurfaceStress::sigma` in `tests/surfstress.rs`). A box-face node is *artificial* iff material continues outside the box there in the global grid; faces coinciding with the part's own free surface stay free. Constraining a real free surface silently changes the geometry — this is the pitfall that already bit twice. |
+| 9 | BCs inside the box | **Re-applied natively, never replaced by displacement data.** Surface force/pressure/moment are scaled by the **in-box share of the attached area** (applying the full N to a partial surface would silently double the load); fixed/slider/spring/displacement supports are re-attached at the sub `h`; cylindrical supports re-attach with the stored fit axis; body loads (accel, self-weight) come from the sub grid's own `build_vfrac`. **Boxes touching a rigid mount or a remote-mass coupling surface are refused** with a message — both are genuinely global objects (`rigid.rs` condenses a 6-DOF master over the whole grid) and both are rare. |
+| 10 | Load step | **The live step only.** With the envelope pseudo-step selected the menu item is disabled — "pick a load step to refine" — with a one-click switch to the step that is worst at that point. No cost multiplier, no silently-picked step 0. |
+| 11 | Read-back | Identical to the shipping path: `cell_field_cut(Some(cut))` → `recover_surface_material` → `recover_nodal`. Both raw and recovered are ALWAYS computed (recovery is a post-process, so it is free) — the band is the gap between the two conventions and cannot be read off whichever one is on screen. The **headline follows whichever convention the global result is currently displaying**, which since 2026-08-03 is the RAW read-back by default (V&V case 7.14), so the delta is like-for-like. `surface_band` + `MeshQuality` are always shown, and when quality is not `resolved` the card leads with `bound`, not `peak` — F3 only ever biases downward, which is the unconservative direction. |
+| 12 | Scoring | **Amended 2026-08-03**: the excluded cells are also **greyed in the picture** (NaN → mask row, the idiom §20 dec. 7 already uses). Colouring them put values on screen above anything the card is willing to report, so the image and the number described different cell sets — the invariant `max(drawn) ≤ reported` is now pinned by the smoke test. The reported peak may only come from the box's **interior core**: a 2-cell shell at every driven face is excluded (penalty-spring artifacts), and the §17/§20 BC-singularity exclusion (§20 dec. 5) applies to any re-applied support — a re-attached fixed support concentrates *harder* at h/4, so without this the refinement would reliably "find" its own singularity. Excluded count is reported, as the settings sweep already does. If the scored peak lands within ~3 cells of a driven face the card says "peak near a box face — enlarge or re-place". |
+| 13 | Reported quantities | **σ₁, von Mises and SF**, each with its uncertainty band. **`\|u\|` is not a result** — the box's displacement field is imposed by the driver, so its peak is the global's, interpolated. It appears instead as a **driver-agreement check**: `max \|u_sub − u_global\|` over the driven nodes as a % of local `\|u\|`. Green means the interpolation and penalty stiffness landed; red means one of them is wrong. |
+| 14 | Cut-face agreement | A second diagnostic compares the submodel's stress in a one-cell shell just inside each driven face against the interpolated global stress there. On failure the card **leads with the fix** — "Box too small — the driven faces disagree with the global by 18 %. Enlarge the box." — and the refined value is still shown, greyed and marked provisional. Same posture as the strength-goal infeasibility banner. This diagnostic is also the only guard on the plan doc's §8 untested case (a box cut through a region with its own gradients). |
+| 15 | Presentation | Floating card carrying the numbers, the box slider, the tier picker and both diagnostics. The refinement is drawn **in place inside the box on the GLOBAL legend range** with the surrounding global surface ghosted and the box wireframe visible. One legend, one scale — two surfaces coloured on different ranges in one image is exactly how FEA screenshots get misread. **Amended 2026-08-03**, all three from use: (a) the card **docks at the left edge of the view and drags by its header**, it is not anchored to the point — a panel anchored to the box lands on top of the box, which is the thing being looked at; (b) the overlay is drawn on the **part surface clipped to the box** by default, with the voxel hull one click away — the hull shows the mesh, the part surface shows the part, and the user asked for the part; (c) the overlay **re-reads the legend range on every refresh and deflects with the deformed view** — coloured once at build time it froze on whatever range happened to be current, which is the exact failure dec. 15 exists to prevent, and posed at rest it floated outside the ghosted surface it belongs to. **Also**: the docked card is anchored by its BOTTOM edge so it grows upward as the result fills it in (a top anchor measured before the run overflowed the window afterwards); the **analysis-voxel surface ghosts on the same rule as the STL** (switching the viewport chip to Voxels otherwise put the whole part's hull, opaque, over the box); and **"fit to visible" fits the BOX** while a refinement is drawn — the part around it is ghosted and its range is far wider, which is what left the refinement a flat block of one colour. **One reading, one picture, one probe** (2026-08-03, from four numbers on screen disagreeing): the hover probe and every pin callout **read the refinement** when one is drawn (they were reading the ghosted global field underneath — point at a refined red cell, get the coarse number); the fit range is **widened to contain the reported peak**, because the card reports a CELL extreme over the scored set while the picture shows that field averaged to the nodes, which always shaves the peak and otherwise leaves the headline off the top of its own scale; and the estimate and bound are shown as **one interval** (`85.9 → 98.5 MPa`) with the card saying outright which end to quote, rather than as two rows that read as two competing answers. **Amended 2026-10-06** (Stefan, from use): a reading **pins the legend's critical end to the box's drawn extreme** (widened to the reported value as above): the top on σ₁ / von Mises, the bottom on SF. The other end stays as the user had it, so it is still one scale for both surfaces. The legend is handed back when the reading goes away, unless it was edited or fitted in the meantime. The **min/max marks read the box** like the probe does (chips say "(box)"; the whole-part interior mark is hidden). After a §28 nested run, the **nested box is the solid outline and the first box is dashed**, because the overlay is clipped to the nested box. |
+| 16 | Lifetime | **One at a time**, replaced by the next. Dropped on any input change — result selection, field kind, geometry/pose, mesh resolution, loads, material, print settings, active property set. No persistence, no `.filasim` field, no staleness UI: a refinement is a reading, not a result. |
+| 17 | Authority | **Strictly nothing changes outside the card.** The dock's min SF, the export guard, the §17 SF-target goal and the §20 settings optimizer are all untouched. Wiring an unvalidated correction into a design decision is a separate feature with its own interview. |
+| 18 | Execution | A **second `Model` in the existing engine worker** (new `submodel` op), reusing the cancel + progress SharedArrayBuffers and the MT/COOP context. The two runs go sequentially, so peak memory is the global grid plus one sub grid. Not an in-place grid swap on the live `Model`: a failure mid-way would destroy the session's global result. |
+
+### 27.2 The one piece of new core API
+
+`VoxelGrid::voxelize` takes its bounds from the whole mesh
+([voxel.rs:58](crates/filasim-core/src/voxel.rs#L58)); there is no sub-box
+variant. Add:
+
+```rust
+pub fn voxelize_in_box(mesh: &TriMesh, h: f64, lo: [f64; 3], hi: [f64; 3]) -> Self
+```
+
+Same `WindingBvh` inside-test, same occupancy supersampling, same
+`BOUNDARY_FLOOR` solid rule — **only the extent differs**. Any convention drift
+and the refinement stops being comparable to the global, which is the entire
+point of the delta it reports.
+
+Two more followed, both display-side and both in `filasim-wasm`:
+`clip_tris_to_box` (Sutherland–Hodgman against the six half-spaces, then a
+triangle fan) and `Model::refine_surface`. Clipping rather than selecting whole
+triangles is not fussiness: tessellation has nothing to do with the box, one flat
+CAD face can be two triangles spanning the whole part, and a whole-triangle test
+would show an empty box — or, taking anything that touches, paint refined colour
+far outside the region that was refined. Every output vertex is an original
+vertex or a point on an original edge, so the drawn surface lies exactly on the
+CAD surface it covers.
+
+### 27.3 Validation — measured 2026-08-02
+
+`crates/filasim-core/tests/localrefine.rs` (`--ignored`, ~7 s):
+
+| Test | What it pins | Measured |
+|---|---|---|
+| `shipping_path_stepped_bar_fillet` | The ACTUAL product entry point (`submodel::refine` from a triangle mesh, through `assemble`, the cut-face driver and the scored read-back) on the Ansys-referenced bar. Asserts, in order of what would actually break: the driver LANDS, the cut faces AGREE, and the peak MOVES. | Driver slip **1.3 × 10⁻⁵**, cut-face agreement **13.0 %**. σ₁ at the fillet: global **−43.6 %** vs Ansys → refined **−20.3 %**, from 11 240 driven nodes on a 259 k-cell box. (Re-measured 2026-08-03 at **ν = 0.3**, matching the reference; the test ran ν = 0.35 until then, which is a defect — see §27.6. It moved the refined figure by ~1.8 points, so the original −43.4 / −22.1 stands qualitatively.) |
+| `printed_walls_match_a_global_fine_solve` | The only available validation of the WALLS-RESOLVED run — the headline number, which has no external reference. A printed bar refined h/4 around a point vs the same bar solved GLOBALLY at h/4 with the same print settings. Also the guard on `classify_cells_open`: with the flag off, the box grows a fake wall across its cut faces and this drifts. | Refinement **29.182** vs global-fine **29.814** → **−2.1 %**. Attribution: walls account for **+0.3 %** over the inherit run. (Was −1.0 % / +1.4 % before the per-face `open` fix of 2026-08-03; this box shares four of its faces with the grid boundary, so it was previously solving without the part's own top and side skin.) |
+| `box_faces_keep_the_parts_own_shells_and_cut_the_rest` | Which box faces are artificial cuts (dec. 5, amended). A printed block clicked on its BOTTOM face: the box runs into the grid floor, so `open = [t,t,t,t,f,t]`, the bottom sub-row must be **all shell** (the part's real bottom layers) and the z ceiling — a genuine cut mid-part — must grow **none**. Runs unignored (0.3 s). | 324 / 324 bottom cells shell; 0 / 324 at the ceiling. |
+| `regbench --check` | The global path is untouched. | **PASS** — every quality metric **+0.000 %**. |
+| `smoke-wasm.mjs` §27 block | The API the browser actually calls — plan / run / hull / surface / field / clear — plus the rules easy to regress from JS: the box is priced BEFORE anything is voxelized, an over-cap request is **refused** rather than silently downgraded, the drawn surface stays **inside** the box (clipped, not selected), and a box wholly inside the part reports "no part surface" so the front end can fall back to the hull. | All pass; driver slip 2.0 × 10⁻⁶, 22 812 shell cells excluded from scoring. |
+
+Three findings, all fixed and all worth keeping in mind:
+
+- **A box face at the grid boundary is not a cut** (found 2026-08-03, from the
+  question "are top/bottom layers used in the submodel?"). The box is clipped to
+  the analysis grid, and `voxelize` snaps the grid's −z plane to the part's own
+  bottom face so the first element row sits flush on the plate — so any box near
+  the bottom of the part *shares that plane*, and a single global `open` flag
+  deleted the part's real bottom shells from it. The same for lateral faces where
+  the part fills its grid exactly. Openness is now decided **per face** from
+  whether `plan`'s clamp hit the grid boundary, and the classifier runs on the
+  **unpadded box grid** — multigrid padding is void cells on the high side, which
+  the classifier reads as the part ending there (fake shell across the +z cut,
+  fake wall band at +x/+y). Cost of the bug: a box at the bottom of a part solved
+  with sparse infill where solid layers are printed.
+
+- **The fine grid sees material the coarse grid dropped.** A sub-cell at the
+  surface can be solid while its parent fell below `BOUNDARY_FLOOR` and was
+  voided — a large part of why refinement helps. Mapping those to `eps = 0` made
+  the solver read their nodes as inactive and pin them to zero, and the driven
+  face silently stopped moving (**driver slip 0.99**). Inherit therefore falls
+  back to the densest parent in the 3×3×3 neighbourhood, then to fully dense.
+- **`NodeProblem::prescribed` must NOT be used for the driver.** It rescales the
+  convergence test by `‖b − K·u_lift‖`, which is right for a support making a
+  small localized motion and catastrophically wrong for a boundary-value driver:
+  the lift is non-zero only on the box surface, so `K·u_lift` is the force needed
+  to hold the whole interior at zero. The solve then "converges" in ~20
+  iterations with the interior barely displaced. The plain `‖b‖` scale plus the
+  tight `SUB_TOL` is what case 7.13 was validated with.
+
+**Flagged, deliberately not covered:** BC re-application (dec. 9) is the largest
+new code path and ships **without** a validation case of its own — a box
+containing a support or load surface, checked against a global fine solve, was
+considered and declined. Area-share scaling being quietly wrong is the most
+likely defect in this feature. Revisit before the refinement is ever given
+authority over a reported number (dec. 17).
+
+**Pre-existing, unrelated:** `smoke-wasm.mjs` fails three assertions on master
+independently of this feature — `signed von Mises has the von Mises magnitude`,
+`TI printed SF field sane`, and `printed SF field sane`. All three were
+confirmed failing on a clean checkout (stash → rebuild → run), and the suite
+exits on the first, so reaching the §27 block requires bypassing them. They look
+like one family: zero-allowable cells in the SF field, and surface recovery
+applied per-field, since the read-back-fixes merge.
+
+**Resolved 2026-08-03 — all three; `smoke-wasm.mjs` passes 441/441.** The two SF
+ones were not zero-allowable cells at all: the surface fit carried 168 of 88 428
+vertices a float hair PAST `SF_CAP` (10.000116), and the assertion reads
+`v <= 10`. A safety factor is now clamped back into its own documented range
+after the recovery (`cell_values_opt`). `signed von Mises has the von Mises
+magnitude` had the diagnosis above exactly right — recovery is applied per SCALAR
+field, so `vm` was extrapolated as a magnitude and `svm` as a signed field, and
+they parted company wherever the sign flips. It passes now because the painted
+field no longer takes the recovery at all (V&V case 7.14): `surface_recovery`
+defaults OFF, since a degree-1 fit reads a stress concentration ~28 % low on a
+printed part. Should the recovery ever paint again, `svm` must be derived as
+recovered `vm` × the sign of the un-recovered field.
+
+### 27.4 Build order
+
+**One milestone, shipped complete** (2026-08-02). Core (`voxelize_in_box`,
+`submodel.rs`, `classify_cells_open`, `surface_band_where`), the wasm API
+(`refine_plan` / `local_refine` / `refine_hull` / `refine_field` /
+`clear_refine`), the worker + client + store plumbing, the right-click entry,
+the card and the refined-hull rendering landed together.
+
+**Follow-up from first use** (2026-08-03): the per-face `open` correctness fix
+above, plus three presentation changes under dec. 15 — the overlay tracks the
+legend range and the deformation, the card docks and drags instead of covering
+the box, and `refine_surface` draws the refinement on the part's own surface
+(`refineOverlay` replaces `refineHull` on the worker protocol, carrying
+positions + values + displacements for either surface).
+
+A box **opens on Cells** (the refined sub-grid's own hull), not on the part
+surface — that is the mesh the reported number was read off, and it shows the
+refinement plainly, where the clipped part surface carries the same staircase
+the refinement exists to see past. The choice is sticky for the session once the
+user picks the other one.
+
+### 27.5 Non-goals
+
+Conforming/body-fitted submodeling (breaks the one-KE matrix-free/SIMD fast
+path, and the prize shrank now that voxel submodeling reaches within 7–10 %).
+The plan doc's Phase 1 — geometric resolution flagging from `cut_normals`
+curvature — remains unbuilt and unvalidated; nothing here depends on it. Per-step
+correction tables, multiple simultaneous refinements, persistence, and any
+coupling to the optimizer or export.
+
+### 27.6 Surface-shell read-back — stress on the CAD triangles (built 2026-08-03)
+
+**Requested as a test, and explicitly reversible.** A second way to read the
+refinement box: lay constant-strain triangles on the part's *own* tessellation,
+sample the hex solve's displacement field at their corners, and close the stress
+state with the condition that actually holds on an outer surface. Gated to STEP
+imports, offered as a **Method** picker on the refine card, default off.
+
+**The physics, and the one correction to the request.** The ask was plane
+*strain*. On a traction-free outer surface that is the wrong closure: it sets
+ε_nn = 0 and so manufactures σ_nn = λ(ε_tt + ε_ss) on a face that carries no
+traction, inflating σ₁ by roughly ν/(1−ν) of the in-plane sum and getting the
+triaxiality — hence von Mises and SF — wrong. The shipped closure is **plane
+stress**: impose σ·n = 0, which for an isotropic material collapses to the
+textbook tangent-frame law with no 3×3 solve. The `uniaxial_patch_…` unit tests
+pin it; plane strain would return 1.17·S where they assert S.
+
+Two consequences worth stating plainly. (a) The closure is only valid where σ·n
+really vanishes — an **outer surface**. Read the same field on a plane whose
+normal has a load component and it returns ~0.35·S, correctly, because that
+plane is not free; the mode is therefore never for a section cut. (b) The
+elements use **solid isotropic** material (`settings.e0`) on every result kind,
+per Stefan's call that the surface of a printed part is wall. That is defensible
+micromechanics, not a simplification: in-plane the wall and the infill beneath
+it are in PARALLEL and share the tangential strain, so `E_solid · ε` is the
+stress in the actual extrusion rather than a homogenized fiction. It reads
+*higher* than the cell field on an as-printed result by roughly E_solid/E_eff,
+and the card says so.
+
+| # | Topic | Decision |
+|---|-------|----------|
+| A | Modes | **Voxel** (the shipping re-solve, still the default), **Surface** (no solve at all — read the existing global field on the triangles), **Both** (re-solve the box, then read the surface off *its* field). |
+| B | Gate | **STEP imports only** (`stepInfo !== null`). The tessellation IS the element mesh here, so a coarse or sliver-ridden STL would be differentiated as faithfully as a good one and would report the mesher's noise as stress. meshStep tessellates from the exact CAD surface with a controlled sag. `surfshell` still drops slivers by aspect ratio and reports the edge-length distribution — the gate is the first line of defence, not the only one. |
+| C | Where the strain is sampled | **NOT on the surface.** Sampling on it reads the Ansys fillet **25 % HIGH off a mesh that cannot resolve the fillet at all**, for two structural reasons: a surface vertex sits in a CUT cell whose trilinear support must be renormalized over the active nodes, and the active set changes *from vertex to vertex*, so two corners of one triangle read two differently-extrapolated fields and the difference lands in the gradient as fiction; and a cut cell is an ersatz soft continuum whose strain is not the material's even after `material_factor`. So the triangle is sampled at **two depths where the support is fully active (0.5 h and 1.5 h)** and the tangential strain is linearly extrapolated back to the surface. This is F3 surface recovery's idea one derivative earlier. Linear is the right order: the extrapolation is exact for any strain linear in depth, which covers both the constant-strain patch tests and beam bending — one depth alone would shave a bending peak by d/R. |
+| D | Elements | The **whole original triangles** that reach into the box, never the clipped fragments: clipping makes slivers whose CST gradient is noise. `clip_tris_to_box_parents` maps each drawn fragment back to its parent's reading, so the picture stops at the box face while the physics never runs on a sliver. |
+| E | Scoring | `surfshell::scored_tris` — the surface analogue of dec. 12. Elements within 2 h of an **artificial cut** face are dropped (penalty-spring layer); a face that is not open is the part's own surface and is the thing being measured, so nothing is dropped there. The BC-singularity exclusion applies too, but **its source differs by grid**: on the sub grid it is the submodel's own `score`, because re-deriving it would mean assembling the whole part's BCs against a grid a few mm across, where a support elsewhere on the part maps to no node and fails outright (found by the smoke test). |
+| F | Reported | σ₁, von Mises, SF as before, plus the **99.9th percentile beside the peak**. A per-triangle extreme over ~17 000 elements is an extreme-value statistic; the spread between the two is the surface analogue of the cell path's recovered-vs-raw band, and the card leads with the percentile when they differ by more than 5 %. |
+| G | Diagnostics | A shell has no residual, so its trustworthiness is the **mesh**: scored/total elements, edge length in units of h (the honest window is ~0.2–2.5; under it the element differentiates inside one cell, over it it averages across cells and flattens the peak), slivers and unsupported drops, and the **traction residual** — which is zero BY CONSTRUCTION, kept so a tangent-frame bug cannot hide. |
+| H | Presentation | The surface reading **supersedes** the cell reading when both are present, with the cell number shown underneath and labelled. Two conventions with equal billing is how a reader ends up quoting whichever is larger. In the shell modes the "Draw on" picker is **gone** and the overlay is forced to the part surface: the sub-grid hull would carry the *other* convention's numbers under one legend, which is exactly what dec. 15 exists to prevent. |
+| I | Authority | Unchanged from dec. 17 — **strictly nothing** outside the card. |
+
+#### Measured (`tests/surfshell_validate.rs`, `--ignored`, ~8 s)
+
+**Round Ø10 × 60 cantilever in bending**, where σxx = −M·y/I is closed-form and
+the surface normal sweeps every angle. Error in σxx as % of the extreme fibre
+stress at that station:
+
+| h (cells/radius) | shell, near-axis | shell, off-axis | cells, near-axis | cells, off-axis |
+|---|---|---|---|---|
+| 1.0 mm (5) | **3.38** | **2.98** | 23.43 | 16.07 |
+| 0.5 mm (10) | **2.40** | **2.66** | 11.51 | 10.93 |
+
+Five to seven times better than the cell read-back, and it converges under
+h-refinement (the assertion that keeps it from being a coincidence). Two things
+were **not** as predicted going in: the gain is not concentrated in the off-axis
+bin — the cells are *worse* near a grid axis — so this is not a staircase-
+orientation story but a boundary-cell story; and the shell's own error flattens
+out around 2.5 %, a floor set by the voxelized geometry (a staircased cylinder
+has the wrong second moment), which no read-back can remove.
+
+**Ansys stepped bar, σ₁ at the 1 mm fillet** (case 7.12; ν = 0.3 both codes).
+`shell_h_ladder_on_the_ansys_fillet` walks the mesh ladder, because a single
+mesh cannot tell an answer from a zero crossing — and here it is a zero crossing:
+
+| h (cells/r_f) | cells (7.12) | shell max | shell 99.9th | shell 99th |
+|---|---|---|---|---|
+| 1.0 (1) | −60.3 % | −24.8 % | −25.9 % | −28.9 % |
+| 0.5 (2) | −41.1 % | **−0.4 %** | −3.4 % | −16.6 % |
+| 0.25 (4) | −29.4 % | +10.4 % | +7.3 % | −8.1 % |
+| 0.125 (8) | −18.0 % | +18.6 % | +11.7 % | −4.0 % |
+
+LC3 (torsion — pure shear at the root) does not converge at all: +19.9, +24.1,
++15.9, +17.2 across the same ladder.
+
+**Two claims made when this shipped were wrong, and the ladder is what caught
+them.**
+
+The first draft of this section read the h = 0.5 number (−2.0 % then, −0.4 %
+with ν corrected) as evidence that the shell had recovered the fillet from the
+coarse solve. It had not. The cell read-back converges *from below* as h shrinks;
+the shell **crosses zero at h ≈ 0.5 and settles +12…+19 % high**. The excellent
+number is the sequence passing through the reference on its way up, and quoting
+it was the exact error `round_cantilever…`'s h-refinement assertion exists to
+prevent — applied to the smooth case but not, at first, to the concentration.
+
+The second was the framing of **Both** as "resolution and true surface
+together." An h/4 box puts the shell precisely in the range where it overshoots,
+so Both is the *least* trustworthy combination on a concentration, not the most.
+
+**What survives, and it is not nothing.** Production cell sizes are set by the
+print — h ≈ 0.45…0.9 on this part. In that range the cell read-back is −41…−60 %
+and the shell is −25…0 %. Both err low (unconservative), and the shell errs far
+less. On a SMOOTH surface (`round_cantilever…`) the shell is 2.4–3.4 % and
+converges properly. So the honest statement is: **at production resolution the
+shell is markedly closer on this fillet, but it is differently wrong rather than
+right, and it must not be h-refined toward.**
+
+`shell_on_a_submodel_matches_the_closed_form` still holds — the same cantilever
+refined at mid-span where nothing concentrates reads 3.13 % mean, the same as
+shell-on-global — so reading a *driven box* is unbiased. The overshoot belongs to
+the concentration, not to the submodel driver.
+
+#### A second concentration, and a thin wall — the generalization tests
+
+`hole_in_a_plate_second_concentration` asks whether the overshoot is a property
+of the method or of that one fillet. Ø10 hole in a 120 × 60 × 6 plate under
+tension, reference = Howland `Kt_net` = 2.573 on the ligament:
+
+| cells/radius | cells | shell |
+|---|---|---|
+| 5 | −28.3 % | −3.0 % |
+| 10 | −10.2 % | +12.7 % |
+| 20 | **−0.6 %** | **+18.1 %** |
+
+**Same +18 %, different topology.** The bias is the method's. And note what the
+cell column does that the fillet's could not: given enough cells per feature it
+**converges to the reference**. At 20 cells/radius the shipping read-back is
+−0.6 % and the shell is +18.1 % — so at adequate resolution the cells are right
+and the shell is wrong. The fillet case only looked different because 8
+cells/r_f is not adequate resolution.
+
+`thin_wall_tube_is_honest_about_what_it_cannot_read` (V&V 7.4's geometry, Ø20 ×
+2 mm) was expected to be the killer for whole-model use — two depth samples do
+not obviously fit in a 2-cell wall. **It is not a problem:** 100 % element
+coverage at 2, 4 and 8 cells of wall, 1.6–1.7 % error against `σ = M·y/I`,
+against 1.7–5.4 % for the cells. The nodes bounding a thin wall are still
+*active*, so `sample_full` keeps its support. The worry was unfounded.
+
+Two mesh bugs in that plate builder are worth recording because the guards
+caught them and nothing else would have: both vertical walls were wound
+inside-out (caught by an analytic-volume assertion — a bore wound outward
+voxelizes as a solid plate and no downstream number complains), and the bore was
+not subdivided through the thickness, making every element an aspect-36 sliver
+that `surfshell` correctly dropped, leaving nothing to read. The reference itself
+was also wrong at first: the Howland polynomial is `Kt_net`, not `Kt_gross` — it
+falls below 3 as the hole grows, which is impossible for a gross-referred
+factor.
+
+#### The cell-side candidate, and why the STEP gate is load-bearing
+
+`surfstress.rs` gained two `Recovery` variants to test whether the depth
+extrapolation could be done on cells, with no tessellation and therefore no gate
+— which would also have fixed the interior and the reported safety factor.
+**D1** (strain at 0.5 h / 1.5 h below the surface, extrapolated, solid modulus)
+and **D2** (D1 + σ·n = 0). Case 7.12 LC2:
+
+| h | mean (today) | cut+surf-rec | D1 | D2 |
+|---|---|---|---|---|
+| 1.0 | −60.3 % | −85.4 % | −24.3 % | −29.4 % |
+| 0.5 | −41.1 % | −51.0 % | +14.6 % | +14.6 % |
+| 0.25 | −29.4 % | −36.0 % | +24.0 % | +23.3 % |
+| 0.125 | −18.0 % | −22.6 % | **+35.3 %** | **+35.2 %** |
+
+They **diverge upward** — implied Kt reaches 2.14–2.55 against a true 1.58–1.86.
+The reason is the thing the shell does that they cannot: a shell discards
+`∂u/∂n` and replaces it with the traction condition, while D1/D2 keep the full
+gradient including the component that is worst at a boundary, then amplify its
+noise by the extrapolation's 1.58× lever before a max is taken. Discarding that
+component needs a surface tangent frame; a tangent frame needs a tessellation.
+**So the STEP gate is not incidental — it is what makes the method possible.**
+
+Incidentally confirmed: `cut+surf-rec` (F3) is worse than the plain mean at every
+mesh on this case, by 10–25 points — an independent reason for the §27.5 /
+case 7.14 decision to default `surface_recovery` off.
+
+Also gated: `regbench --check` **PASS, every quality metric +0.000 %** (the
+`sf_from_stress` extraction out of `sf_cells_ti` is bit-identical), 124 core lib
+tests, `tsc` clean, and `smoke-wasm.mjs` **all passed** with a new §27.6 block
+covering the contract the browser depends on — `surface` costs no solve and
+reports none, an over-cap box does not block it (nothing is voxelized), the
+shell refuses to fake a voxel hull, `both` reports both readings, and the
+drawn ≤ reported invariant survives the new convention.
+
+#### The REAL tessellation — `roundbarwithstep.step` through meshStep
+
+Everything above used a `revolve()` mesh built in the test: 240 even divisions,
+uniform triangles, no CAD face boundaries. A real import is none of those.
+`real_step_tessellation_vs_ansys` runs the actual file through the app's own
+path (`web/scripts/tessellate-step.mjs` → `roundbar.bin`, 24 346 triangles, 6
+CAD faces, fillet = the torus face at 1 985 elements) and compares the two
+readings a user can actually obtain: **map on STL** — the shipping default (F1,
+no F3, mean nodal recovery, sampled at the STL vertices, i.e. literally the
+painted field) — and the shell.
+
+| LC | h (cells/r_f) | map on STL | shell |
+|---|---|---|---|
+| axial | 1.0 (1) | −36.5 % | **−21.6 %** |
+| bending | 1.0 (1) | −52.4 % | **−28.9 %** |
+| torsion | 1.0 (1) | −34.5 % | **+9.6 %** |
+| axial | 0.5 (2) | −24.3 % | **−5.2 %** |
+| bending | 0.5 (2) | −35.8 % | **−11.0 %** |
+| torsion | 0.5 (2) | −18.9 % | **+8.7 %** |
+| axial | 0.25 (4) | −19.6 % | **−8.1 %** |
+| bending | 0.25 (4) | −24.6 % | **−9.6 %** |
+| torsion | 0.25 (4) | −8.0 % | +10.1 % |
+| axial | 0.125 (8) | −11.7 % | **+5.3 %** |
+| bending | 0.125 (8) | −16.4 % | **+5.0 %** |
+| torsion | 0.125 (8) | **−1.3 %** | +6.6 % |
+
+**On the real mesh the shell is better at 10 of 12 points, and the runaway
+overshoot does not appear** — bending goes −28.9 → +5.0 % across the ladder
+instead of the synthetic mesh's −24.8 → +18.6 %. Torsion sits at a stable ~+8 %
+rather than +16…+24 %. At print resolution (h ≈ 0.5 here) the shell is a factor
+of 2–3 closer in every load case.
+
+`coarser_elements_lower_the_shell_peak` was written to explain that gap and
+**failed to**. Coarser surface elements do lower the reading monotonically
+(+18.6 % at edge/h = 0.91 → +3.1 % at 7.19, one solve, four tessellations), but
+that trend is confounded with coarse elements simply not resolving where the
+peak is — and, decisively, it does not fit: the synthetic mesh at edge/h = 1.82
+reads +17.8 % while meshStep's at edge/h = 2.06 reads +5.0 %. Same ratio, 13
+points apart. **Why a real adaptive tessellation reads better is not
+established.** It matters, because every synthetic number in this section is
+therefore a pessimistic bound on what the product actually does, and the two
+concentration ladders above should be read in that light.
+
+#### 27.6b Whole-model surface reading — the third viewport chip (built 2026-08-03)
+
+`resultSurface` gains **`"surface"`** beside `stl` and `voxel`
+([ViewportChips.tsx](web/src/ui/ViewportChips.tsx)), backed by
+`Model::surface_field(kind)`, which runs `surfshell::shell_stress` over the whole
+mesh and returns one value per soup vertex — the same layout `result_field`
+produces, so the renderer is unchanged and the scene draws it on the STL
+geometry.
+
+**Gated on three conditions, all from the physics** (`surfaceResultBlockedReason`
+is the single predicate the chip, the setter and the auto-fallback all use, so
+they cannot drift): a STEP import; a stress or safety-factor field; and **no
+section plane** — the closure is `σ·n = 0`, true on an outer surface and false on
+a cut face, where it reads ~0.35× the truth. Changing the field or opening a
+section while it is active falls back to `stl` in `pushScalarField`, the funnel
+every such change already passes through.
+
+**What is blanked, and why it is one rule.** Elements the shell could not read
+(slivers, no fully-active support at depth) plus **every triangle carrying a load
+or support** and the §17/§20 singularity zone around a rigid one. A pressure face
+could in principle be projected onto its known traction (`project_traction`
+takes `t̄`), but a support's traction is a REACTION, not an input — there is no
+honest value there, so both get the mask-grey the criterion fields already use.
+BC membership is exact (`bcs[i].tris` index the working mesh), not a geometric
+radius.
+
+**Smoothing, which the refinement overlay deliberately does not do.**
+`surfshell::smooth_to_corners` area-weights the element TENSORS onto welded
+vertices and derives the scalar afterwards — σ₁ and von Mises are nonlinear, so
+averaging the scalar would report a state no stress tensor produces. It is
+evaluated **per corner** with a 30° crease (`CREASE_COS`), so a CAD feature edge
+stays sharp instead of being blurred across a real discontinuity. Follows the
+global `smooth_stress` toggle; its own cache (`surfFieldCache`) is separate from
+the STL one because the two hold different physical quantities on identical
+geometry, and a shared cache would paint the cell field and call it the surface
+reading.
+
+**One bug worth keeping.** The first version masked AFTER smoothing, so a
+support's singular stress dragged its neighbours up while itself vanishing. The
+smoke test caught it on an invariant that is free to assert and hard to argue
+with: **σ₁ is convex, so `σ₁(mean) ≤ max σ₁` — smoothing can never raise the
+peak.** It read 21.982 against an unsmoothed 21.682. Masked elements are now
+retired from the field before anything averages, which is the same rule
+`refine_field` states for cells.
+
+**The blank fringe along edges, and why the obvious fix was wrong (2026-08-04).**
+Elements were reading nothing in a thin band wherever two CAD faces meet. The
+obvious diagnosis — the voxel hull retreats from the CAD surface at a convex
+edge (by up to `√3/2·h` at a corner), so the `DEPTH = (0.5, 1.5)` probe never
+reaches full support — is **wrong**, and the ladder says so flatly:
+
+| h = 0.5 | unread | fillet peak | vs Ansys |
+|---|---|---|---|
+| depth (0.5, 1.5) | 111 | 96.32 | −11.0 % |
+| depth (1.0, 2.0) | 111 | 79.45 | −26.6 % |
+| depth (1.5, 2.5) | 111 | 56.38 | −47.9 % |
+| depth (2.5, 3.5) | 111 | 48.85 | −54.9 % |
+
+Identical at every depth and every h — deeper probing recovers **zero** while
+destroying the reading it does reach (the leading extrapolation error is
+`≈ ½·ε''·d₁·d₂`, so `(2.5, 3.5)` carries 23× the truncation of `(0.5, 1.5)`).
+
+The diagnosis that survives contact: every refused element is on a **rim**, and
+the boundary refusing it belongs to the NEIGHBOURING face. An end-cap triangle
+at the outer rim of the round bar has the cap's normal, so the probe travels
+along the axis — away from the cap, and straight down the cylinder it is
+touching. The probe runs *parallel* to the staircase that is refusing it, which
+no depth escapes. Every one of the 111 sat at r ≈ 5.93 on a bar of radius 6.
+
+The fix is therefore sideways, not deeper: [`RIM_SHIFT`](crates/filasim-core/src/surfshell.rs)
+translates the element rigidly within its own tangent plane — eight directions,
+quarter-cell radii, nearest hit wins. Measured on the real import: **111 → 0
+unread at every h, the largest shift ever needed is 0.25 h, and the referenced
+fillet peak does not move a digit** (96.32 → 96.32). Raising the cap to 2 h
+changes nothing, because the search takes the nearest hit.
+
+Two invariants make it a measurement rather than a fudge, both worth keeping:
+the shift is the same for BOTH depth samples (so their difference is still
+purely normal and the extrapolation is untouched), and the same for all THREE
+vertices (a rigid translation — a per-vertex shift would deform the triangle and
+manufacture strain, the same trap `sample_full` exists to avoid). It invents
+nothing: an element with no material behind it in any direction still comes back
+blank. The residual honesty cost is that a genuinely sharp convex rim reports
+the value just off the edge, so an edge concentration reads slightly low — which
+is why the count and the largest shift used are surfaced on the card
+(`shifted` / `shiftMax`) instead of being swallowed.
+
+**A second one, on the consuming side.** The mask is `NaN`, and `NaN` propagates
+through `Math.min` — so the legend scan in [FieldServer.ts](web/src/engine/FieldServer.ts)
+returned `NaN…NaN` the moment one triangle was blanked, and every vertex
+normalized to the low end: a uniformly blue part with a live, correct hover
+readout (the picker indexes the array directly and never sees the range). Range
+scans over a maskable field must COMPARE (`if (v < min)`), never reduce with
+`Math.min`; the other three scans in that file already did, and the same fix
+went into `ColorManager`'s auto-range fallback. `smoke-wasm.mjs` now pins that a
+comparison scan of `surface_field` reads a finite range. The surface reading
+also does **not** take the volumetric widening the cell surfaces do: those
+interior extremes are a different convention, and with sections blocked in this
+mode they would only compress the shell scale toward a number nothing on screen
+shows.
+
+#### Verdict (2026-08-03, after the full bench)
+
+**Where it belongs, in one line: a warning light at print resolution, never an
+answer, and never whole-model.**
+
+| regime | cells | shell | use |
+|---|---|---|---|
+| smooth surface, any h | 1.7–23 % | **1.6–3.4 %**, converges | shell is simply better |
+| concentration on a REAL import, print h | −19…−52 % | **−5…−29 %** | shell 2–3× closer |
+| concentration on a REAL import, refined | −1…−16 % | +5…+10 % | comparable; different signs |
+| concentration, SYNTHETIC fine tessellation | −0.6…−18 % | +13…+19 % | cells win — but see above |
+
+The last row is the pessimistic bound, not the product. On the geometry the app
+actually imports, the shell is better at 10 of 12 measured points and never
+worse than −29 %, where the painted field reaches −52 %.
+
+What has NOT been shown is that the shell converges. It doesn't: it settles at
++5…+10 % on the real mesh and +13…+19 % on synthetic ones, while the cell path
+keeps improving with h. So the shell is **better at print resolution and worse
+asymptotically**, and the crossover is somewhere around 4–8 cells per feature.
+
+On the question this bench was built to answer (2026-08-03, Stefan: "does it
+make sense to use the same approach for the whole model"): **as a display option,
+yes — as a replacement for the painted cell field, no.** Whole-model painting
+would be markedly closer at the resolution parts are actually meshed at, which is
+a real gain. But it would also disagree with the dock's safety factor, which is
+read from cells, and the disagreement grows exactly where a user refines to
+check. Ship it as a toggle beside the current painting, not instead of it, and
+leave dec. I alone.
+
+`Both` remains the weakest mode on the synthetic evidence, though the real mesh
+softens that — its h/4 box lands near the crossover rather than deep in an
+overshoot.
+
+**Not covered, deliberately.** Anisotropic surface material (dec. B fixes it
+solid by decision, so a wall printed at an angle to the surface is not modelled);
+concave regions where two depth samples straddle a thin section; the real
+`roundbarwithstep.step` tessellation from meshStep, which would test whether an
+uneven CAD tessellation behaves like the synthetic ones here; and any printed
+part against an external reference. As a test feature under dec. I it has
+authority over nothing, so these bound the reading, not the design.
+
+
+---
+
+**stressbench log (2026-10-04).** The local surface-stress accuracy benchmark (spec: `reports/Local stress accuracy methods benchmark.md`) lives on branch `stressbench`; results, Stage-0 verdict and reproduction commands are in `docs/stressbench-results.md`. Headline for this document: the §27/§27.6 Ansys-bar percentages hold (Ansys agrees with an in-house extrapolated axisymmetric reference within 0.1–0.8 %); the Kirsch/T2 percentages are ~6.6 points too optimistic (plane-stress Heywood vs a thick plate). No §28 proposal until the Stage-0 decision.
+
+**stressbench log (2026-10-05).** Stage 1 (A1) measured; details in `docs/stressbench-results.md` §10. A1 as specified (SPR-CX on clean cell-centre stresses) is rejected on the evidence; the amended A1u (equilibrated displacement recovery, bench-only) reads fillets within ≈ ±5 % from 5 cells per radius, and the §27 box read with A1u puts every benchmarked fillet within ±4.6 % from print-resolution drivers (18/18 load cases). No shipping code changed; no §28 proposal until the Stage-2 decision.
+
+**stressbench log (2026-10-05, Stage 2 decision).** §13 (Stefan's grooved shaft) failed A1eq's −5 % floor at 4–8 box cells per radius; §14 measured the two ways forward. Stefan chose option 1, the resolution-gated deeper box (2026-10-05). The proposal follows as §28.
+
+---
+
+## 28. Deep probe — surface recovery and a resolution gate for the §27 box (proposal 2026-10-05)
+
+**Why.** The stressbench programme ([docs/stressbench-results.md](docs/stressbench-results.md) §10–§14) measured what the §27 probe card reports against external or exact references on four part families. The card's headline, the raw max over the scored cells, reads **−1 … +47 %**: +3 … +47 % on Stefan's Ansys hook, up to +25 % on his grooved shaft. No reading on the card is bounded on both sides. A1eq is a surface recovery that fits a cubic displacement field to the box's nodal values: Navier-exact, σ·n = 0 collocated on the CAD triangles, curvature-adaptive patch, edge-aware at sharp CAD edges, quadratic at creases. It reads the box within **−4.4 … +5.9 %** on shaft fillets, the hook and the exact T12 bars (120 runs). On the 0.5 mm groove, though, at 4–8 box cells per radius it reads down to **−9.8 %**, which fails the programme's −5 % floor. Under-prediction is the unsafe sign. §14 then showed a second, deeper box clicked at A1eq's own peak passing all 90 groove runs (−3.1 … +2.6 % from the 0.5 mm driver). That holds **provided the hot face is tessellated with facets no longer than about one box cell**, and the app's 15° import does not do that: on the app facets the same boxes over-read by up to +11.5 %. Stefan chose this option (2026-10-05) over B5, Q2 elements in the box, which is research-only.
+
+**Shape: three changes to the §27 probe, nothing else.**
+
+1. **A1eq becomes the box's headline reading** on Solid results (dec. 1–3).
+2. **A resolution gate.** When A1eq's own curvature estimate at its peak puts the feature radius under N box cells, one nested box refines around that peak (dec. 4–7).
+3. **Per-face re-tessellation** of the CAD faces the box touches, so the box solves and reads the CAD surface rather than its facets (dec. 8–10). This needs meshStep 0.1.2 (§28.2).
+
+### 28.1 Decisions
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Scope | **Solid results and the Voxel method only.** As-printed boxes keep exactly today's §27 reading. A1eq assumes one homogeneous isotropic material inside its fitting patch, and every reference in the programme is a solid part; a printed wall over infill has no validation case. The §27.6 Surface/Both shell modes are unchanged. STL imports are included: crease detection runs on the 10° segmentation patches the app already builds, and dec. 10 covers their facets. |
+| 2 | Reader | **A1eq exactly as frozen in stressbench commit `a4f9781`, with no retuning.** The fit is a cubic u, nodes weighted by (mean adjacent occupancy)⁴, patch radius 0.3·ρ clamped to [2.5, 4.5] cells, Gaussian width radius/1.75, traction weight β = 1 within a 30° normal cone (collocation width 1 cell), and exact traction projection at the point. The ¾-cell tangential ring average applies where ρ ≥ 6 cells. A crease is a vertex where two CAD faces' corner normals differ by more than 20°; the curvature estimate skips samples on faces meeting the evaluation face at a sharp edge, and crease vertices are refitted with a quadratic. It is ported into core as `crates/filasim-core/src/surfrecover.rs`, and the stressbench readers switch to the port. |
+| 3 | What is scored | Every corner of the box's **scored triangles**. These are triangles of the box's surface mesh (the re-tessellated one when dec. 9 applies) that meet four conditions: the centroid is inside the box; the triangle carries no BC; every corner is at least 2 driver cells from every ARTIFICIAL cut face (`plan.open`); and the centroid is outside the run's excluded cells (§27 dec. 12). The headline is the max over corners of the field kind on screen (σ₁ or von Mises), or the min for SF. SF is evaluated from the recovered tensor through `strength::sf_from_stress`. The overlay draws exactly these corner values on the scored triangles, with the rest masked grey, so `max(drawn) ≤ reported` holds by construction. **Amended 2026-10-05, before any validation run (cost, not accuracy):** A1eq is read only in the box's **hot zone**: scored triangles that have, within one cell, a scored cell whose raw value is within ½ of the box's own scored-cell extreme (SF: within 2× its minimum). The rest are drawn grey. The gate (dec. 4) reads a **coarse pass**, one corner per box cell; only the level that becomes the headline is read in full. Measured cost on the groove: a full read of a re-tessellated box made one probe take 325 s in single-threaded wasm; with these two changes it takes 28.6 s, and the readings are the same to the digit. The raw box cells read −1 … +25 % at every measured peak (stressbench §13.5), so the cells at the true peak stay well above half of the box's cell extreme. |
+| 4 | Gate | ρ = A1eq's edge-aware curvature radius at the headline corner, in box cells. **ρ < N = 10 → nest.** N is fixed here, before any validation run. §10 measured A1u within ±2 % at 10 cells per radius and −4 … −9 % at 5. The groove passed at 8 only with fine facets, so 10 is the margin. The signal is purely geometric (no solve enters it): 4.0 / 8.0 on the groove at drivers 0.5 / 0.25, 89–161 on the hook (never fires), ∞ on T12. |
+| 5 | Nested box | The nested box is refine 4 of the first box's cells (h/16 at the default tier) and ±8 first-box cells wide. It is centred on the headline corner and **shifted, never shrunk**, so every face stays at least 3 first-box cells (`DRIVEN_EXCL_CELLS` + 1) inside the first box's artificial cut faces. A nested face that reaches one of those cuts would read the cut as the part's own surface; that is §14's one ⚠ run. Faces the first box shares with the analysis-grid boundary stay closed, as in §27. The nested box is driven by the first box's solution through the unchanged §27 driver, inheriting the first box's material. **At most one nesting.** Its cells are counted against the same cap. |
+| 6 | Under-resolved | If ρ is still under N in the deepest box, or the nested box cannot run (over the cap, or a refusal), the card shows the interval **A1eq → max(A1eq, raw cell max)**. It also says "feature under-resolved: X cells per radius — quote the upper value". On the groove the raw cell max never read more than 1.1 % low (−1.1 … +25 %) where A1eq read −9.8 … +1.2 %, so the upper end is the safe one to quote. |
+| 7 | Card | The headline is A1eq. Under it go: one line "resolved at X cells per radius (ρ ≈ r mm) · box h … · refined once / twice"; the deepest box's raw cell max, labelled as such; and the facet line (dec. 10). Driver slip, face agreement and peak-near-face are shown for the deepest box; the first box's go to the log. The validated band ("−5 … +6 % on the stressbench families") appears only after §28.3 passes, and is removed if it does not. |
+| 8 | Re-tessellation | **STEP imports only.** Before the first box solves, each **curved** CAD face (finite ρ_f) whose working-mesh triangles reach into the box gets a per-face meshStep override: `normalDeviation_f = clamp(h_f / ρ_f, 2°, global)` and `maxEdge_f = min(global, 40·h_f)`. The second term lifts meshStep's `maxEdge/40` floor. ρ_f is the face's smallest curvature radius inside the box, from the same estimator as dec. 4 run on the imported working mesh (geometry only, no solve). h_f is the first box's cell, or **a quarter of it** on faces with ρ_f < N·h_box. Those are the only faces that can trip the gate, so one re-tessellation per probe serves both levels. Planar faces are not touched. The 2° floor bounds the triangle count on large-radius faces: kinks of 2° every few cells. §14's 2° and 5° tessellations read the same on the two placements tried. |
+| 9 | Mesh swap | The re-tessellated part (whole, watertight) **replaces the working mesh for the box only**: voxelization, BC re-application, A1eq and overlay. The global grid and solution are untouched. BCs carry over by CAD face. A BC with triangles inside the box that does not cover whole CAD faces refuses the swap; the box then runs on the imported facets, and the card says so. |
+| 10 | Facet note | When the swap did not happen (STL, a meshStep without the option, or a refused swap), the card says "read on the imported facets — a deep box can over-read a faceted fillet". Over-reading is the measured direction (+5 … +12 % on the groove at 15°). |
+| 11 | Grid-boundary click | `submodel::plan` clamps the click 1e-9·h inside the grid. Today a click on a face lying exactly on the grid's last node plane is refused with `OutsideGrid` (stressbench §12.5; e.g. the hook's top face at h = 0.5). This is a no-op for every interior click. |
+| 12 | Authority | Unchanged (§27 dec. 17): strictly nothing outside the card. |
+| 13 | Cost | **When the gate fires:** one more box (≈ 0.3–0.6 M cells, roughly 20 s in wasm, an estimate) and one meshStep pass over the whole STEP. That pass takes about the import's time, and it is spent whether or not the gate fires. **Every probe:** the A1eq read (≈ 1–4 s). **Measured 2026-10-05** (Node, single-threaded wasm; Stefan's groove, driver h 0.5, 100 MPa pull, gate firing): **13.3 s** for the whole probe on the imported facets, **28.6 s** re-tessellated. The re-tessellation itself took 1.0 s: 3 faces, 401 k triangles, watertight. On that one placement it read +8.0 % on the imported 15° facets against +3.0 % re-tessellated, the direction §14 predicted. One placement is not evidence; §28.3 is. Also seen there: the face-radius estimate read 1.36 mm on a Ø12 cylinder (true 6 mm) that meshStep had meshed as a sliver band. It errs fine, which costs triangles but not accuracy. |
+
+### 28.2 meshStep 0.1.2: per-face overrides
+
+`importStep(src, { faceOverrides })`, with `faceOverrides: Record<stepEntityId, { normalDeviation?, maxEdge?, surfaceDeviation? }>`. Each overridden face's mesher runs with that face's values. The edge pass already samples every B-rep edge once, at the finest target of its adjacent faces (`edgeMaxLen`); it now includes the overrides, so a shared edge stays one polyline and the mesh stays watertight. **Default output must stay bit-identical** (`test/char.ts`).
+
+InFEAll pins `meshstep@0.1.1` from npm, so the app feature-detects the option and falls back to dec. 10 until 0.1.2 is published and the pin is moved. Publishing is Stefan's step.
+
+### 28.3 Validation (pre-registered 2026-10-05, before any run of the production path)
+
+**Entry point.** The core function the wasm probe calls, driven by stressbench. The global solve uses the app's tessellation; the box uses dec. 8's re-tessellation, made with the meshStep source carrying the 0.1.2 option, through the app's `stepConvert` path. The face set and ρ_f come from the production code. Rotated placements rotate the re-tessellated mesh with the part.
+
+**Seen families:**
+
+* **T7/T8 shaft fillets:** 18 cases at their §10.6 configurations, σ₁.
+* **Hook:** 15 placements × drivers 0.5 / 0.25, von Mises against Ansys.
+* **T12:** sharp and chamfer30 sections, LC-A / LC-C, 9 placements × 0.5 / 0.25, σ₁ exact.
+* **Groove:** 15 placements × 2 drivers × 3 load cases, von Mises against the axisymmetric reference.
+
+**Held-out part: a U-notched shaft, new, never run before this entry.**
+
+* **Geometry:** Ø16 × 50 mm along x, with a U-notch at x = 25: depth 2 mm (root Ø12), root radius 0.4 mm, parallel flanks 0.8 mm apart, sharp 90° mouth edges.
+* **Material and support:** steel, E 200 GPa, ν 0.3, fixed at x = 0.
+* **Load cases:**
+  * LC1: 100 N transverse on the x = 50 face;
+  * LC2: 100 MPa axial pull on the x = 50 face;
+  * LC3: 5000 N·mm torque about x on that face.
+* **Reference:** the in-house axisymmetric-harmonic Q9 ladder on an exact-arc block mesh, with GCI reported; von Mises at the root, σ₁ alongside.
+* **Model:** the STEP is written by a script (no CAD kernel is installed) and imported through meshStep like the groove.
+* **Runs:** 15 placements (the 8 sub-cell offsets and 7 rotations of §13.5) × drivers 0.5 / 0.25 × 3 load cases = 90 runs.
+
+**Pass rule.** On **every** run of every family, at the default tier (refine 4, ±8, clicked at that placement's painted max), the deep-probe headline must read within **−5 … +6 %** of the reference, in each family's own field kind as listed above. Reported beside it: how often the gate fired, the cells per radius reached, the cells, and the time.
+
+**Port fidelity.** On the §12 / §13 inputs (same mesh, no re-tessellation, gate off) the core port must reproduce the bench reader within 0.1 points.
+
+**Shipping-path guards.**
+
+* `regbench --check` at +0.000 %.
+* `node scripts/preflight.mjs` green after `npm run wasm`.
+* smoke-wasm gains the deep-probe contract:
+  * the Solid headline is A1eq;
+  * drawn ≤ reported;
+  * the nested box stays inside the first box's cuts;
+  * the gate stays off on a flat bar;
+  * As-printed is unchanged.
+
+**If the held-out part fails, nothing is tuned against it.** The result is reported here, and work stops for Stefan's decision, as it did after §13.
+
+### 28.4 Build order
+
+1. Core port (`surfrecover.rs`) and the port-fidelity check.
+2. Core probe orchestration: the gate, the nested box, the face-ρ request and the BC face mapping.
+3. meshStep `faceOverrides`, in its own repo: local commit, version 0.1.2, not published.
+4. Wasm API, worker, store and card; smoke test.
+5. Validation per §28.3 → `docs/stressbench-results.md` §15, with the measured numbers written back here.
+
+### 28.5 Validation outcome (2026-10-06): the held-out part fails at the coarse driver. STOP.
+
+Run as pre-registered in §28.3 (`stressbench s28`; details in [docs/stressbench-results.md](docs/stressbench-results.md) §15).
+
+**Seen families: 210 of 210 runs pass, −3.3 … +5.5 %.**
+
+* Shaft fillets: −0.8 … +5.0.
+* Hook: −0.7 … +4.8, the gate never fires.
+* T12: −2.6 … +5.5.
+* Stefan's groove: −3.3 … +3.1 at both drivers. This is the case that failed in §13, at −9.8 %.
+
+**Held-out U-notched shaft: driver 0.25 passes all 45 runs (−3.7 … +1.0); driver 0.5 fails 31 of 45, down to −48.9 %.** The reader is not the cause. The 0.8 mm notch gap is 1.6 global cells wide, and at most placements the global voxel model bridges it: the gap cells are kept at 32 % occupancy. The global model is then 6 % too stiff, and the box is driven by the displacements of an almost un-notched shaft.
+
+The failure is **silent**. The cut-face agreement reads 8–9 %, under dec. 14's 15 % limit. Today's §27 card fails the same way (−18 … −23 %), and the deep probe reads 4–12 points lower than it, because nothing over-reads to offset the driver error. So the band in dec. 7 is **not** shown on the card.
+
+Options for Stefan, each needing its own pre-registered test on a new held-out part:
+
+* (a) Detect a bridged gap: compare the box's fine material with the global, or check the CAD for opposite surfaces closer than 2 global cells. Lead the card with "refine the global resolution". An exploratory face-pair detector catches every axis-aligned bridge but misses the diagonal ones.
+* (b) Run the deep probe only where the global model resolves the feature's neighbourhood.
+* (c) Keep the deep probe off by default (`deep: true` opt-in) until (a) or (b) is validated.
+
+Code state: on branch `stressbench` only, nothing pushed. meshStep 0.1.2 (`faceOverrides`) is on meshStep's branch `face-overrides` and unpublished.
+
+**stressbench log (2026-10-06).** §28 built and validated; seen families pass and the held-out U-notch fails at driver 0.5 (driver bridges the notch gap). `docs/stressbench-results.md` §15. STOP for Stefan's decision.
+
+### 28.6 Thin-gap flag (Stefan's decision 2026-10-06; pre-registered before any run)
+
+**Why.** Stefan chose option (a) of §28.5, in this form: **flag the gap, don't fix the simulation.** Bridging sub-cell gaps is wanted: it is how an assembly of touching or nearly touching bodies analyzes as one part. So the voxel model stays as it is. A scan finds gaps the analysis grid cannot resolve, and the card and the result notice say so. The scan only changes what is displayed.
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 14 | Gap scan | Geometry checked against the analysis grid's cell h. The working mesh is sampled at ≤ h spacing: each triangle is split into k² sub-triangles, k = ⌈longest edge / h⌉, with one sample at each centroid carrying its area. From each sample, a segment of length W = 3h is cast both ways along the triangle normal. The first hit on another triangle, at distance w, is a **gap site** when two conditions hold. (i) The generalized winding number at the segment's midpoint is < 0.5, i.e. the segment crosses empty space. (ii) The hit triangle faces the ray: \|n_hit · d\| ≥ 0.5, so the walls are within 60° of facing each other and grazing hits on rims and edges are dropped. Casting both ways and testing the winding number make the scan independent of facet orientation (STL files with flipped facets). A round-bottomed groove, a fillet and a notch opening wider than 60° give no sites, because their walls never face each other across less than W. A small hole does give sites (diameter < W). |
+| 15 | Width rule | **Narrow = fewer than 3 cells across** (w < W = 3h), **whether or not this particular grid bridges it.** Behind the 3: the U-notch, which is seen data and not validation, passes every run at 3.2 cells across its gap and fails 31 of 45 at 1.6. At 1.6 cells, the placements where the grid happened to leave the gap open still read down to −7.9 % (LC1). |
+| 16 | Bodies | A **shell** is a connected component of the welded working mesh (the union-find of `segment::body_count`). A site whose two walls belong to one shell is a **narrow gap in a body**: a notch, slot, slit or small hole. That is the case that misleads, and the only one that is flagged. A site whose walls belong to different shells is a **narrow gap between bodies**: the assembly case. It is information only. |
+| 17 | Bridged | A site is **bridged** when every analysis-grid cell along its open segment is solid; the segment is sampled every h/4. This is reported beside the flag and never decides it (dec. 15). |
+| 18 | Card | A refine result is **flagged** when in-body sites with midpoints inside the first box (`plan.lo … plan.hi`) carry at least h² of wall area. On a flagged card:<br>(i) the number stays, labelled "likely reads low";<br>(ii) the "resolved at X cells per radius" line is dropped, and dec. 7's band is never shown;<br>(iii) the card leads with "The analysis grid has N.N cells across a w mm gap here (and bridges it); the box is driven by a model that does not resolve it", followed by the fix: "voxel size ≤ w/3 mm resolves it", where w is the narrowest in-body gap in the box.<br>This applies to every refine result: Solid, Voxel and As-printed, with or without the deep probe. |
+| 19 | Result notice | After every solve, if in-body sites anywhere in the part carry ≥ h² of wall area, the result notice says: "The analysis grid has fewer than 3 voxels across a gap inside a body (narrowest w mm near x, y, z; bridged / open). Stresses near it read low; voxel size ≤ w/3 mm resolves it." Sites between bodies go to the log only: the area bonded across narrow gaps, and the narrow-gap area that stays open at this voxel size. |
+| 20 | Authority | Display only. No solve, voxelization, BC, optimizer or export path reads the scan. `regbench --check` stays at +0.000 %. |
+| 21 | Cost | One scan per (mesh, grid), cached. The time is measured in smoke-wasm and reported. |
+
+### 28.7 Flag validation (pre-registered 2026-10-06, before any run)
+
+**Held-out part: a V-notched shaft, new, never run before this entry.**
+
+* **Geometry:** Ø20 × 50 mm along x, with a V-notch at x = 25.
+  * Depth 3 mm (root Ø14), root radius 0.5 mm.
+  * The flanks open at 20°, each 10° off the radial plane; sharp mouth edges.
+  * The gap is 0.98 mm across between the root tangent points and 1.90 mm at the mouth.
+  * The flanks are cones and the root is a torus.
+* **Material, support and loads:** as the §28.3 U-notch. Steel, fixed at x = 0. On the x = 50 face:
+  * LC1: 100 N transverse;
+  * LC2: 100 MPa axial pull over πR²;
+  * LC3: 5000 N·mm torque.
+* **Reference:** the axisymmetric Q9 ladder on the U-notch block mesh with tilted flanks. Before the reference runs, the tilted mesher at 0° must reproduce the U-notch reference to the printed digit.
+* **STEP:** written by the U-notch script, extended with the flank angle, and imported through meshStep. At 0°, the script's output must stay byte-identical.
+* **Runs:** 15 placements × drivers **0.5 / 0.3** × 3 LCs = 90 runs. Each uses the deep probe at the default tier, clicked at the placement's painted max, with the flag computed by the production scan on that run's own global mesh, grid and first box.
+* **Expected flags, from geometry alone:** driver 0.5 flagged (the root gap is 2.0 cells across); driver 0.3 not flagged (3.3 cells).
+
+**Pass rule.**
+
+1. **Every unflagged held-out run within −5 … +6 %** of the reference (von Mises). If fewer than 30 held-out runs are unflagged, the test is **inconclusive** and is reported as such.
+2. **Bodies:** a Ø6 pin through the Ø6.4 bore of a Ø20 × 20 mm sleeve (two bodies, 0.2 mm radial clearance) at h 0.5. It must give zero in-body narrow-gap area and a non-empty set of between-body sites.
+
+**Reported, not pass/fail:**
+* the error spread of the flagged runs;
+* the flags on the seen families, from a re-run of `s28` with a flag column. Any flag on a seen family is a false positive. The U-notch is expected to be flagged on all 45 driver-0.5 runs and on none at 0.25;
+* the scan time.
+
+**If it passes,** dec. 7's band ("−5 … +6 % on the stressbench families") appears on unflagged deep-probe cards. **If it fails,** nothing is tuned against it; the result is reported here, and work stops for Stefan's decision.
+
+**Build order.**
+
+1. Core `thingap.rs`, plus a segment query on `WindingBvh`. Unit tests: slot, small hole, round groove, fillet, two bodies, flipped facets.
+2. Bench:
+   * the tilted mesher and its 0° check;
+   * the V-notch profile and STEP;
+   * the reference;
+   * the bodies check;
+   * the flag column in `s28`.
+3. Wasm, worker, store, card and notice; smoke-wasm.
+4. Validation per §28.7 → `docs/stressbench-results.md` §16, with the outcome written back here.
+
+### 28.8 Flag validation outcome (2026-10-06): PASS
+
+Run as pre-registered in §28.7 (`stressbench s28 --fam vnotch`; details in [docs/stressbench-results.md](docs/stressbench-results.md) §16).
+
+* **Reference checks.** The tilted mesher at 0° reproduces the U-notch reference to the printed digit. V-notch reference, von Mises: LC1 / LC2 / LC3 = 25.887 / 705.387 / 34.355 MPa, GCI ≤ 0.024 %. The STEP volume is −0.13 % against the exact value.
+* **Held-out V-notch.** The flags fell exactly as predicted from geometry: 45 of 45 at driver 0.5, 0 of 45 at 0.3.
+  * **Rule 1:** the 45 unflagged runs read −3.6 … +0.8 %, none outside the band. **Pass.**
+  * **Rule 2:** the pin in the bore gives 779.1 mm² between bodies and 0 in a body. **Pass.**
+* **Reported, not graded.** The flagged runs read −5.6 … +0.4 %, so 43 of 45 would have passed. On this 20° V every flagged site is open (not bridged), so the flag is conservative here. Scan cost: 0.02–0.03 s native per run; 67 ms in single-threaded wasm on the smoke bar.
+* **Implementation note, made before any held-out run.** Dec. 14's k² split was replaced by rows along the triangle's two short edges at ≤ h. The spacing is the same, without the quadratic count on sliver facets.
+* **Consequence (as pre-registered).** Dec. 7's band shows on unflagged deep-probe cards. It is restricted to readings made the way the validation made them: resolved, cut faces agreeing, and read on re-tessellated faces or facets already finer than the box.
+* **Seen families with the flag column (results §16.4):**
+  * shafts, hook, T12 and groove: 0 of 210 runs flagged;
+  * U-notch: 45 of 45 flagged at driver 0.5, which includes all 31 of its failures; 0 of 45 at 0.25.
+  * Across both tests, 300 runs are unflagged and none reads outside −5 … +6 %.
+
+**stressbench log (2026-10-06).** §28.6 thin-gap flag built (display only) and validated: the held-out V-notch passes both rules; the result-legend switches "material stress" and "surface recovery" were removed at Stefan's request. `docs/stressbench-results.md` §16.
+
+## 29. Surface shell on STL imports — conditioned elements and a quality gate (pre-registered and run 2026-10-07: no gate exists, see §29.5)
+
+**Why.** The §27.6 surface shell is the only reading that computes stress *on* the outer surface at print resolution: the viewport "Surface" chip (§27.6b) and the refine card's Surface/Both methods. Measured 2–3× closer than the painted cell field at h ≈ 0.5 (roundbar fillet −5 … −11 % against −19 … −36 %). It is gated to STEP imports (§27.6 dec. B) because the triangles ARE the element mesh, and an STL's quality is unknown. Most users bring STLs, so the reading is unavailable to them.
+
+The question (Stefan, 2026-10-07): can an STL be **conditioned** into an acceptable element mesh, and can a **measured quality gate** replace "STEP only"? It is answered by a benchmark before any app change.
+
+**Facts this plan builds on (checked 2026-10-07):**
+- **Normal.** The shell already uses each triangle's OWN plane for the depth direction and the σ·n = 0 closure (`surfshell.rs`, `shell_stress`), on STEP too. meshStep's triangles are flat facets as well. A smoothed vertex normal is *not* an option: a constant-strain element only knows the in-plane strain, and closing on a tilted plane needs ∂u/∂n, the noisy component the shell exists to discard. The normal error is therefore bounded by the faceting angle θ: at most θ/2.
+- **Shape.** The STL working mesh is a 1→4 barycentric split to diag/60 (`subdivided_with_parents`). That keeps every sliver a sliver. STEP gets longest-edge bisection with an aspect cap of 2.5 (`capped_edges`). The shell drops elements above aspect 20 (`MAX_ASPECT`). Its honest size window is edge/h ≈ 0.2–2.5 (§27.6 dec. G).
+- **Jacobian.** Constant per linear triangle (2·area), so it only detects degeneracy. It is not a quality signal here.
+- **Global solve.** STL and STEP agree. The hook with identical loads, `stressbench s28stl`: deep probe and box cells within ≈ 1 % between imports at six hot spots. Facet sag at print h is far below a cell: a 1 mm fillet at 15° sags ≈ 0.009 mm.
+
+### 29.1 Decisions
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Scope | The §27.6 shell only: the whole-model chip and the refine card's **Surface** method. **Both** is excluded, because an h/4 box puts the shell in its known overshoot range (§27.6). An optional, report-only arm runs the §28 deep probe on the same conditioned surface (dec. 8). |
+| 2 | Normal | The facet's own normal, unchanged. Vertex-normal variants are not run (see above). |
+| 3 | Conditioning | A **shell-only element mesh**: longest-edge bisection with aspect cap 2.5 and a target edge of 1·h (floor h/4), `capped_edges` semantics. It is applied to the triangles the shell reads: the whole surface for the chip, the box region for the card. Each child inherits its parent's BC membership and patch. **The working mesh, voxelization and solve are untouched**, so regbench and the STL/3MF paths stay byte-identical (§18 dec. 3). |
+| 4 | Quality metrics | Computed over the elements the reading is taken from (scored, after conditioning). **Q1** fraction with edge/h in [0.2, 2.5]. **Q2** aspect distribution, the shell's own `emax²/((4/√3)·A)`. **Q3** facet angle θ between edge-adjacent elements whose dihedral is under the 30° crease (`CREASE_COS`), i.e. smooth regions only; θ/2 bounds the normal error. **Q4** sag/h ≈ L·θ/(8h) on those edges. **Q5** mesh defects: open and non-manifold edges. All are reported per run, whether or not they enter the gate. |
+| 5 | Gate | Thresholds on Q1–Q5 are **fitted on the seen set (stage A) and frozen in §29.3 with a commit BEFORE stage B runs.** The gate is a per-reading predicate ("this region's elements are fit to read"), not a per-file one. A part can be readable at its fillet and not at a coarse boss. |
+| 6 | Baseline | The **STEP shell** (meshStep auto tessellation, today's gated path) at the same part, load case, h and placement. "No worse than what ships" is the bar. Error against the reference is reported for both. |
+| 7 | BCs on STL arms | STL-like variants are produced from the STEP, so the bench knows their CAD faces. It uses them **only** to place loads and supports and to define the scored scope. The arm under test never sees them; it gets 10° patches like the app. Real exporter STLs get faces by proximity to the STEP (`s28stl::faces_by_proximity`). |
+| 8 | Deep-probe arm (report only) | §28 deep probe on raw STL, on the conditioned STL as the box surface, and on STEP. It feeds the open hook-STL observation (A1eq 12.67 MPa where cells read 20.30 and Ansys 19.8; Stefan's project file still to come). It is not part of the pass rule. |
+| 9 | Sliced arm (**added 2026-10-07, before any run**; Stefan's decision) | Found while building step 1: dec. 3's bisection **cannot remove slivers**. Longest-edge bisection never improves a triangle's smallest angle (Rivara). A needle keeps its apex angle down to the h/4 floor, and a right-triangle sliver, i.e. half of a long quad split on its diagonal (what CAD exports put on cylinders and extrusions), reproduces itself at every level. Measured on a 60 × 1.3 mm strip at h 0.5: median shell aspect 5.1, p95 40, 11 % of elements above `MAX_ASPECT`, 40 % of the area at aspect ≤ 3 (`bisection_keeps_the_smallest_angle`). Stefan: **keep dec. 3 graded** (P1 and the gate stay on it), and **add a reported arm** `surfshell::condition_sliced`. Each facet is cut by lines perpendicular to its longest edge, spaced at the local facet height clamped to [h/4, h]. Each line is divided at about that spacing (never over h), a steep stretch of facet boundary between two lines is divided in proportion to its slope, and neighbouring lines are joined on the shorter diagonal. A facet already within h and aspect 2.5, or under h/4, passes through. On the same strip it gives median aspect 1.76 and 99.9 % of the area at aspect ≤ 3; only acute tips under 0.27 h stay thin (`slicing_removes_slivers`, `conditioners_tile_random_facets`). It shares the conditioned arm's solve, BCs, scope, readers and Q1–Q5, and the frozen gate is evaluated on it for information. It is **not** in the deep-probe arm. |
+
+**Implementation notes, fixed before any run (2026-10-07):**
+
+1. **What is conditioned.** Both conditioners start from the **imported triangles** (`mesh_orig`), not the STL working mesh. The 1→4 barycentric split divides a sliver's short edge by the same n as its long one, so conditioning after it would start from needles n times thinner. `Model::from_import` avoids that split on STEP for the same reason.
+2. **Where Q1–Q5 are measured.** Q1 and Q2 are measured on the elements the reading is taken from. Q3–Q5 are measured on the **imported facets under them**. Every arm's element mesh is bisected (`capped_edges` on STEP, barycentric on STL, both conditioners), so it carries T-junctions that would read as open edges and hide folds. Bisection never changes the geometry, and adjacency is taken over the whole import, so a region's own boundary is not an open edge. `surfshell::mesh_quality_in(tris, keep, h)`.
+3. **Metric definitions.**
+   * **Q1:** the element's longest edge over h.
+   * **Q3:** fold angles over the manifold edges whose dihedral is under the crease, with the same comparison `smooth_to_corners` makes; folds under 0.1° (coplanar) are left out. Reported: p95 and max.
+   * **Q4:** L·θ/(8h), with L the two facets' mean height over the shared edge (2A/e), i.e. the facet width across the fold. It reproduces the polygonal cylinder's exact sagitta within 1 %.
+   * **Q5:** edges with one incident facet (open) or more than two (non-manifold).
+4. **The gate's fit, declared before stage A.**
+   * **Statistics:** one per metric: 1 − Q1, aspect p99 (Q2), θ max (Q3), sag/h max (Q4), open + non-manifold edges (Q5).
+   * **Gate form:** accept when every statistic is at or under its threshold.
+   * **Pass:** a seen reading passes when both its max and its 99.9th percentile are within ±3.0 points of T0.
+   * **Search:** exhaustive over thresholds at the observed values (plus "off").
+   * **Rule:** maximize the accepted passing readings with **no failing reading accepted**. Then tighten every threshold to the worst value among the accepted readings, which leaves the seen partition unchanged and is the conservative end.
+5. **"No max edge"** is `maxEdge` 1000 mm. meshStep's own docs describe a CAD export doing the same; `Infinity` would break its `maxEdge/40` floors.
+6. **Round cantilever.**
+   * **Geometry and load:** Ø10 × 60 mm, clamped at x = 0, pure bending (a moment on the x = 60 cap), so σ₁ = 4M/(πR³) along the whole band.
+   * **Scope:** the cylinder band x ∈ (18, 39).
+   * **T0:** 72 divisions × 0.5 mm stations. That is meshStep auto's own choice for this bar: chord tolerance 0.005 mm gives 5.1°, and max edge 0.5.
+   * **S5 / S15 / S30:** 72 / 24 / 12 divisions, each one full-length strip (no max edge).
+   * **SC:** coincides with S15 on this bar (15° binds at 24 divisions), so it is not run separately.
+7. **Readings.** A reading is (part, load case, h, placement, variant, reader). P1 is graded on all three readers and both statistics:
+   * **chip:** flat shell, max and 99.9th percentile over the scope elements that are not masked (BC triangles plus the §20 exclusion), as `surface_field` masks;
+   * **chipS:** the same over the smoothed corners;
+   * **card:** §27.6's Surface method. Elements whose box reaches the §27 box (refine 4, ±8) are scored by `scored_tris` (no cut faces, the BC exclusion); the 99.9th percentile follows the card's index rule.
+
+   Each reading's gate is evaluated on its own region: the chip's scope, or the card's box. A reading where T0 reads nothing is reported and left out; one where the arm reads nothing and T0 does fails.
+8. **Click and solves.** Each solve clicks its own painted max over the scope. Raw, conditioned and sliced share the STL solve and its click; T0 has its own. In stage B, the offset placements put every arm's grid origin at the STEP's lower bound − d·h, so the STL and STEP grids coincide.
+9. **Field kinds and references.**
+   * σ₁ for the cantilever (closed form) and the shafts (§10.6 axisymmetric references).
+   * von Mises for the hook (Ansys extrapolated 11.556 MPa, throat-wall scope), the groove and the notches (§13 / §28 axisymmetric references, levels 0–3).
+10. **Deep-probe arm.**
+    * **STEP:** its working mesh with CAD faces, not re-tessellated, as in `s28stl`.
+    * **Raw STL:** the STL working mesh with 10° patches.
+    * **Conditioned (dec. 3):** that mesh, with patches and BCs inherited.
+
+    Each reports A1eq's deepest value at the same click rule.
+
+### 29.2 Benchmark (pre-registered 2026-10-07)
+
+**Command.** `stressbench s29`; outputs `docs/stressbench-out/s29_*.md` and results `docs/stressbench-results.md` §17.
+
+**Seen set (stage A; fits the gate):**
+- Round cantilever: synthetic revolve; facet angle set by the division count (72 / 24 / 12 = 5° / 15° / 30°); closed-form σ = M·y/I.
+- Roundbar fillet, `roundbarwithstep.step`: verification-manual §7.12 Ansys, LC1–3.
+- T8 shaft fillets r 0.5 / 1 / 2: E0.1 references.
+- Grooved shaft, `shaftWithGroove.step`: axisymmetric reference, three load cases.
+- Hook, `CNCKTestHook.step`: Ansys extrapolated 11.556 MPa von Mises on the throat wall.
+
+**Held-out (stage B; gate frozen first):**
+- U-notch (`unotchShaft.step`) and V-notch (`vnotch.step`), with their §28 axisymmetric references. The shell has never been run on them.
+- **Real-exporter STLs:** `hook5 v3.stl` (Ansys SpaceClaim export) plus default exports of two or three reference parts from Stefan's CAD. Their tessellations are new even where the geometry is seen. **Fixed 2026-10-07, before any run** (Stefan's exports in `testparts/`, all closed and manifold, in the STEP's frame):
+  * the 0.5 mm groove at three export settings: `roudnbarwithnotchcoarse.stl` (410 triangles), `roundbarwithnotch_medium.stl` (1 396) and `roundBarWithNotch.stl` (21 600). T0 is `shaftWithGroove.step`; `testparts/roundBarwithNotch.step` is the same file but for its timestamp. Three load cases, as the groove.
+  * the hook at two settings: `CNCKTestHook_coarse.stl` (1 006) and `CNCKTestHook_fine.stl` (4 168). T0 is the repo's `CNCKTestHook.step`, whose entity ids the bench binds; the STLs share its frame. The Ansys load case, as the hook.
+  * **a new part:** `shaftWithGroove (1).stl` (12 096) with its STEP. It is Ø12 × 50 with a U-notch at x = 25: 0.4 mm wide, 2 mm deep, root radius 0.2. Fixed at x = 0, the U-notch's three load cases on x = 50. The reference is the axisymmetric ladder (`UNotch { r 6, rg 0.2, depth 2 }`), and faces are found by geometry. The slot is 0.8 / 1.6 cells wide at h 0.5 / 0.25, so the global model bridges it (§28.6). P1 is relative to T0, which reads the same field, so the run still counts.
+
+  Every real export is read at both h and all three placements, against T0.
+
+**Tessellation variants per STEP** (`scripts/stressbench/tess-variants.mjs`, cached under `target/s29/geom`):
+- **T0:** meshStep auto, the STEP arm.
+- **S5, S15, S30:** normalDeviation 5° / 15° / 30°, no max edge, surfaceDeviation 0.01 mm.
+- **SC:** "CAD default": normalDeviation 15°, surfaceDeviation 0.1 mm, no max edge, giving long slivers on developable faces.
+
+**Arms per variant:**
+- **raw:** the app's STL working mesh, i.e. barycentric split to diag/60 and 10° patches.
+- **conditioned:** dec. 3.
+- **sliced:** dec. 9 (added before any run). Reported, not graded.
+- **T0:** the baseline.
+
+**Resolution:** h 0.5 and 0.25 at the app grid. Stage B adds the offsets (0.5, 0, 0)·h and (0.25, 0.25, 0.25)·h.
+
+**Readers:**
+- Chip: shell max and 99.9th percentile over the scored scope, as on the card; smoothed shellS as with the chip's smooth toggle.
+- Card: Surface method in a §27 box (refine 4, ±8) clicked at the painted max.
+
+**Pass rule (stage B):**
+- **P1.** On every held-out run the frozen gate **accepts**, the conditioned STL shell reads within **±3.0 points** of the T0 shell, for both the max and the 99.9th percentile.
+- **P2.** No failure is tuned against. If P1 fails, the result is reported in §17 and work stops for Stefan's decision, as after §13 and §28.5.
+
+**Reported, not graded:**
+- The gate's acceptance rate per variant and on the real exports. If it rejects every realistic export, the feature is useless whatever P1 says, and that is Stefan's call.
+- The raw arm, expected to fail on slivers: it shows why conditioning is needed.
+- The deep-probe arm.
+
+### 29.3 Gate thresholds: fitted on stage A and frozen (2026-10-07). The fit accepts nothing.
+
+**Stage A** (`stressbench s29 --stage A`; tables in [docs/stressbench-out/s29_seen.md](docs/stressbench-out/s29_seen.md)).
+
+* **Parts:** five seen parts: the round cantilever, the T7 fillet, T8 r 0.5 / 1 / 2, the groove and the hook.
+* **Runs:** h 0.5 and 0.25 at the app grid; variants S5 / S15 / S30 / SC (the cantilever has no SC).
+* **Readers:** chip, chipS and card, giving 330 graded readings per arm.
+
+| arm | within ±3.0 points of T0, max and 99.9th | worst Δ max |
+|---|---|---|
+| raw (the STL working mesh) | 110 of 330; 18 read nothing (the cantilever's strips, all above `MAX_ASPECT`) | +26.2 |
+| **cond** (dec. 3, graded) | **64 of 330** | +95.7 |
+| sliced (dec. 9, reported) | 55 of 330 | +29.8 |
+
+**The fit (implementation note 4) returns the empty gate.**
+* Every one of the 64 passing cond readings has a failing reading at or below it on all five statistics. This was checked exactly, not only on the search grid. So no thresholds on 1 − Q1, aspect p99, θ max, sag/h max and open + non-manifold accept a passing seen reading without also accepting a failing one.
+* Example: T7 LC1, h 0.5, S15, chip. It fails at −14.2 points, yet its statistics are as clean as any pass: Q1 = 1, aspect p99 3.0, θ max 15.4°, sag/h 0.07, no defects.
+
+**Frozen: `s29::GATE = [−∞; 5]`, accept nothing.**
+* Stage B cannot accept a reading. P1 is therefore **vacuous** there, and the acceptance rate is 0 % by construction.
+* Stage B still runs as pre-registered, for the reported numbers.
+
+**Why, measured after the fit and not used by it** (exploratory; `s29_seen_decomp.md`).
+
+Each Δ splits into two shares:
+* the **solve's** share, T0x − T0: T0's own elements read on the STL solve's field, against T0's own reading;
+* the **element mesh's** share, arm − T0x: an arm's elements against T0's elements on that same field.
+
+| share (points of the reference, chip and card max; median per part and variant) | medians | within ±3 |
+|---|---|---|
+| solve, T0x − T0 | −1.0 … +1.9 on S5 / S15 / S30, except the groove's S30 (−7.8) and the 30° cantilever (+12.5); SC +2.7 … +17.1 | 145 of 220 |
+| element mesh, raw − T0x | −6.7 … +15.5 | 96 of 208 |
+| element mesh, cond − T0x | −3.0 … **+65.1** (T8 r 0.5 S5) | **60 of 220** |
+| element mesh, sliced − T0x | −2.5 … +26.4 | 54 of 220 |
+
+* **The element mesh at the hot spot dominates, in both directions.** It does not vary monotonically with anything Q1–Q5 measures. Medians over the non-synthetic parts:
+  * **At h 0.5,** S15 and S30 read 5 … 10 points *below* T0's elements, the same in all three arms. At a 1 mm fillet the 15–30° STL facets are already under h, so every conditioner passes them through unchanged: the facets themselves are the elements, and they read the peak lower.
+  * **At h 0.25,** splitting those facets reads *higher*: sliced +14 … +16 on S5 / S15 / S30, cond +3 … +20, raw −1 … +5.
+  * The slivers dec. 3 leaves add noise on top: cond S5 at h 0.25 reads +19.6, with 0 of 26 within ±3.
+* **It is not a size offset against T0.** In the scored regions T0's own elements are the smallest: median region max edge 0.56 h at h 0.5, against 0.76–0.87 h for the arms.
+* **The solve** contributes little, except where the facets are coarse:
+  * SC at a fillet voxelizes differently, +12 … +30;
+  * the 30° cantilever is a 12-gon prism, whose own bending stress is about 13 % above the round bar's.
+* **The obstacle is not a recognisable bad STL.** At a concentration, the shell's peak is **not invariant to the element mesh at the ±3-point level**, even for well-shaped elements on an identical field. T0 is one tessellation among several that read differently, and Q1–Q5 cannot tell them apart because all of them are "good" meshes.
+
+**Determinism.** A rerun reproduces every pre-registered reading. 17 of 1 074 rows differ in the 6th–7th significant digit (the hook at h 0.25, at most 0.0003 points); no pass flag or gate statistic moves.
+
+Committed before any stage-B run: **`17d2889`** (gate and §29.3). The amendment, core and bench were committed in `84c9aa1`, the pre-registration in `7839f56`.
+
+### 29.4 Build order
+
+1. **Core:** `surfshell::condition(tris, h) -> (tris, parent)`, and `surfshell::mesh_quality(tris, h) -> MeshQuality` (Q1–Q5). Unit tests: a sliver is split to aspect ≤ 2.5; a planar patch keeps its area exactly; Q3/Q4 on a known polygonal cylinder; open and non-manifold counts on a cut mesh. No change to `shell_stress`. **Built 2026-10-07**, plus `mesh_quality_in` (a kept region, adjacency from the whole mesh) and dec. 9's `condition_sliced`. "Split to aspect ≤ 2.5" holds in `capped_edges`' own terms (edge ratio, or under the h/4 floor); `bisection_keeps_the_smallest_angle` pins what that leaves. Both conditioners tile 3 000 random facets (area, plane, winding). `regbench --check` +0.000 %.
+2. **Bench:** `stressbench s29` per §29.2. Reuse `readers.rs` "shell" / "shellS", `s28stl.rs` (face mapping, STL working mesh) and the §28 reference loaders. **Built 2026-10-07** (`stressbench/s29.rs`, `--stage A|B`, `--no-deep`). It was committed with dec. 9 and the implementation notes before any run. Readings go to `target/s29/<out>.tsv`.
+3. **Stage A** on the seen set. Fit the gate, write §29.3, commit. **Done** (`17d2889`): the fit accepts nothing.
+4. **Stage B** on the held-out set. Write `docs/stressbench-results.md` §17 and §29.5 here. **Done** (§29.5).
+5. **Stop for Stefan's decision.** ← here.
+6. **Only if approved, app integration (M3):** the shell reads the conditioned mesh; the STEP-only predicate (`surfaceRefinable`, `surfaceResultBlockedReason` in `web/src/store.ts`) becomes the gate, evaluated in wasm per reading and with a reason string. Overlay mapping from conditioned elements to drawn triangles is decided then. Guards: `regbench --check` at +0.000 %, smoke-wasm gains the STL shell contract, and `node scripts/preflight.mjs` green after `npm run wasm`.
+
+### 29.5 Outcome (2026-10-07): no gate exists; P1 is vacuous. STOP.
+
+Run as pre-registered (`stressbench s29 --stage A` and `--stage B`). Details are in [docs/stressbench-results.md](docs/stressbench-results.md) §17.
+
+* **Stage A (seen, 330 graded readings per arm), within ±3.0 points of T0:**
+  * raw: 110;
+  * cond (dec. 3): 64;
+  * sliced (dec. 9): 55.
+
+  The pre-declared fit finds **no** thresholds on Q1–Q5 that accept a passing reading without a failing one: every pass has a failure at or below it on all five statistics. Frozen gate: accept nothing (§29.3).
+* **Stage B (held out: U-notch, V-notch and seven real exports, both h, three placements; 702 graded readings per arm):**
+  * **P1 is vacuous.** The gate accepts 0 of 702 readings, so the acceptance rate is 0 % on every variant and every real export.
+  * Without a gate, within ±3 of T0: raw 237, cond 131, sliced 136.
+  * cond reads far above T0 on the real exports: median +4.6 (`hook5 v3.stl`) … +65.5 points (the groove's fine export), up to +202.
+* **Why** (exploratory decomposition, after the fit and not used by it). T0's own elements were read on each STL solve's field.
+  * The **solve** share is small except on coarse facets: within ±3 on 145 of 220 seen pairs.
+  * The **element-mesh** share is not small: cond within ±3 on 60 of 220, sliced on 54.
+  * On one identical displacement field, well-shaped element meshes of the same surface read a concentration 5 … 65 points apart, in both directions. It is not a size offset (T0's elements are the smallest), and not something Q1–Q5 can see, because every one of these meshes is "good".
+  * T0 is one of those meshes, not a reference.
+  * A grid origin shared between the STL and STEP solves does not shrink the solve share either.
+* **Reported, not graded:**
+  * **The raw STL working mesh** is the arm closest to T0: 34 % within ±3 held out, against 19 % for each conditioner. Conditioning makes the STL reading worse.
+  * **The deep probe** on `hook5 v3.stl` reads the throat wall within about a point of STEP at every h and placement. The open hook-STL under-read does not reproduce with the bench's click rule; it needs Stefan's project file. On coarse STL facets the probe scatters −33 … +27 % on the raw working mesh the app uses (−33 … +46 % with dec. 3 conditioning): §28 dec. 10's facet note, measured, in both directions.
+
+**Consequence (as pre-registered):** the feature is useless whatever P1 says, and that is Stefan's call. Step 6 is not started; `web/` and `filasim-wasm` are untouched. The core additions (`condition`, `condition_sliced`, `mesh_quality_in`) are additive and unused outside the bench.
+
+**Decision (Stefan, 2026-10-07): step 6 is not built.** The surface shell stays STEP-only, and the app instead tells users that STEP is recommended for stress analysis:
+* the Model step's subtitle says so before a file is chosen. It is always visible, because the app boots with the sample part. The drop hint and the empty-viewport drop card say it too;
+* after an STL/3MF import, the Model step shows a note: the Surface stress reading needs the exact CAD surface, and Local refinement is only validated on it;
+* the Surface buttons' blocked reason now gives §29's reason (the reading depends on how the file was triangulated, and no check of the triangles can tell when it is right) and points to STEP;
+* the deep probe's facet note on a mesh file replaces §28 dec. 10's "can over-read" with the measured spread (−33 … +27 % on coarse facets) and the same pointer. STEP imports keep dec. 10's wording.
+
+**stressbench log (2026-10-07).** §29 run as pre-registered, with the sliced arm added before any run at Stefan's decision. No Q1–Q5 gate separates good from bad STL shell readings on the seen set; the frozen gate accepts nothing, and P1 is vacuous on the held-out set. `docs/stressbench-results.md` §17. STOP.

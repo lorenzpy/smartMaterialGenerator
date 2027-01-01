@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-19 for smartMaterialGenerator, see NOTICE.md
 
 //! Variable-density infill optimization (DESIGN.md decision #8):
 //! compliance minimization under a mass budget, using the PHYSICAL infill
@@ -14,7 +15,6 @@
 //! density filter (radius ~1.6 cells) against checkerboards and slivers.
 
 use crate::eps::EMIN_REL;
-use crate::fem::ke_hex;
 use crate::mg::Level;
 use crate::selfsupport::SelfSupportFilter;
 use crate::solve::{solve_cached, solve_cached_rhs, NodeProblem, SolverCache, SolveSettings};
@@ -70,7 +70,7 @@ impl FreqSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct OptimizeParams {
     /// What to optimize. See [`Objective`].
     pub objective: Objective,
@@ -93,6 +93,13 @@ pub struct OptimizeParams {
     /// stay design cells with a blended stiffness, instead of rounding the
     /// band to whole cell layers (legacy).
     pub composite_skin: bool,
+    /// Cylinders printed solid (infill modes only).
+    pub solid_rods: Vec<SolidRod>,
+    /// Solid mode: cells that stay whatever the optimizer finds, besides those under loads and supports, so that the
+    /// layout knows the material its surroundings really have. Cells outside the part are ignored.
+    pub solid_cells: Vec<u32>,
+    /// Solid mode: the budget is the share of the whole part, cells that stay included, not of the free cells.
+    pub budget_of_part: bool,
     /// Planar symmetry constraint: [nx, ny, nz, c] of the plane n·p = c
     /// (world mm, n need not be unit). Mirror-paired design cells are
     /// averaged each iteration (field and sensitivities), so the optimized
@@ -122,6 +129,15 @@ pub struct OptimizeParams {
     pub self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
     pub overhang_deg: f64,
+    /// Weight of the layer direction while the layout forms (`fem::layered_stiffness`); 1 = off.
+    pub layer_weight: f64,
+    /// Heaviside projection of the filtered field (three-field scheme: design →
+    /// filter → projection), sharpened step by step. The solve then sees members
+    /// that are solid to their edge instead of a grey fringe that the threshold
+    /// cuts away afterwards. The result carries the field BEFORE the projection:
+    /// its 0.5 level is the same surface, but without the steps of the cells.
+    /// Solid mode only.
+    pub projection: bool,
     pub max_iter: usize,
 }
 
@@ -138,12 +154,17 @@ impl Default for OptimizeParams {
             top_mm: 1.0, // 5 layers x 0.2 mm
             bottom_mm: 1.0,
             composite_skin: false,
+            solid_rods: Vec::new(),
+            solid_cells: Vec::new(),
+            budget_of_part: false,
             symmetry: None,
             min_member_mm: 0.0,
             solid_mode: false,
             retain_bc: true,
             self_support: false,
             overhang_deg: 45.0,
+            layer_weight: 1.0,
+            projection: false,
             max_iter: 40,
         }
     }
@@ -350,6 +371,62 @@ pub struct SkinSplit {
     pub skin_frac: Vec<f32>,
 }
 
+/// A cylinder the slicer fills completely, e.g. the material clamped under a
+/// tightened screw (world mm, `axis` of length 1, `height` along it from `base`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolidRod {
+    pub base: [f64; 3],
+    pub axis: [f64; 3],
+    pub radius: f64,
+    pub height: f64,
+}
+
+impl SolidRod {
+    fn holds(&self, p: [f64; 3]) -> bool {
+        let v: [f64; 3] = std::array::from_fn(|a| p[a] - self.base[a]);
+        let s: f64 = (0..3).map(|a| v[a] * self.axis[a]).sum();
+        let d2: f64 = (0..3).map(|a| (v[a] - s * self.axis[a]).powi(2)).sum();
+        (0.0..=self.height).contains(&s) && d2 <= self.radius * self.radius
+    }
+
+    /// Share of a cell inside one of `rods`, from 4×4×4 points.
+    fn share(rods: &[SolidRod], grid: &VoxelGrid, ci: usize) -> f64 {
+        const N: usize = 4;
+        let c = [ci % grid.nx, (ci / grid.nx) % grid.ny, ci / (grid.nx * grid.ny)];
+        let inside = (0..N * N * N).filter(|i| {
+            let k = [i % N, (i / N) % N, i / (N * N)];
+            let p = std::array::from_fn(|a| {
+                grid.origin[a] + grid.h * (c[a] as f64 + (k[a] as f64 + 0.5) / N as f64)
+            });
+            rods.iter().any(|r| r.holds(p))
+        });
+        inside.count() as f64 / (N * N * N) as f64
+    }
+}
+
+impl SkinSplit {
+    /// Counts the material of `rods` as solid like the walls: whole cells become
+    /// skin, partly covered ones keep their share whatever the skin mode, so the
+    /// stiffness there does not jump with the position of the grid.
+    pub fn with_solid(mut self, grid: &VoxelGrid, rods: &[SolidRod]) -> Self {
+        if rods.is_empty() {
+            return self;
+        }
+        let (mut design, mut skin_frac) = (Vec::new(), Vec::new());
+        for (&ci, &f) in self.design.iter().zip(&self.skin_frac) {
+            let all = 1.0 - (1.0 - f as f64) * (1.0 - SolidRod::share(rods, grid, ci as usize));
+            if all >= 1.0 - 1e-6 {
+                self.skin.push(ci);
+            } else {
+                design.push(ci);
+                skin_frac.push(all as f32);
+            }
+        }
+        self.skin.sort_unstable();
+        Self { skin: self.skin, design, skin_frac }
+    }
+}
+
 /// Split solid cells into skin and design cells, with per-design-cell skin
 /// fractions, modeling the printed shell structure DIRECTIONALLY the way a
 /// slicer builds it:
@@ -373,6 +450,47 @@ pub fn classify_cells(
     top_mm: f64,
     bottom_mm: f64,
     composite: bool,
+) -> SkinSplit {
+    classify_cells_open(grid, wall_mm, top_mm, bottom_mm, composite, CLOSED)
+}
+
+/// Which of the six grid faces are artificial cuts, in the order
+/// `[-x, +x, -y, +y, -z, +z]`. See [`classify_cells_open`].
+pub type OpenFaces = [bool; 6];
+
+/// Every face is a real part boundary — the shipping path.
+pub const CLOSED: OpenFaces = [false; 6];
+
+/// [`classify_cells`] on a grid some of whose faces are an artificial cut
+/// rather than the end of the part — the sub-box of a local refinement
+/// (DESIGN §27).
+///
+/// The classifier reads "outside the grid" as void, so across an artificial cut
+/// face it would grow a wall band and a top/bottom shell: a solid skin straight
+/// through the middle of the part, exactly where the driving displacements are
+/// imposed. A face marked open is assumed to have material continuing past it —
+/// no lateral band is seeded from it, and a vertical solid run reaching an open
+/// z end gets no shell there.
+///
+/// The flags are PER FACE and must be, because a refinement box is clamped to
+/// the analysis grid: a box at the bottom of the part shares the grid's own
+/// z = 0 plane, which is where `voxelize` snaps the part's bottom face. Marking
+/// that face open would delete the part's real bottom shells — the printed
+/// layers flush on the build plate — from the material the submodel solves
+/// with. Where an open face is genuinely outside the part no solid cell touches
+/// it and the flag has no effect either way.
+///
+/// The grid's extent must BE the box: pass the unpadded sub grid, because
+/// multigrid padding appends void cells on the high side and a run would then
+/// stop short of the open face (fake shell) while the padding itself reads as
+/// void next to the last real column (fake wall).
+pub fn classify_cells_open(
+    grid: &VoxelGrid,
+    wall_mm: f64,
+    top_mm: f64,
+    bottom_mm: f64,
+    composite: bool,
+    open: OpenFaces,
 ) -> SkinSplit {
     let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
     let h = grid.h;
@@ -398,7 +516,18 @@ pub fn classify_cells(
                 let void_at = |dx: i64, dy: i64| -> bool {
                     let (x, y) = (cx as i64 + dx, cy as i64 + dy);
                     if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
-                        return true; // outside the grid counts as void
+                        // Outside the grid counts as void — unless THAT face is
+                        // an artificial cut and the part continues past it.
+                        let face = if x < 0 {
+                            0
+                        } else if x >= nx as i64 {
+                            1
+                        } else if y < 0 {
+                            2
+                        } else {
+                            3
+                        };
+                        return !open[face];
                     }
                     grid.scale[base + (y as usize) * nx + x as usize] <= 0.0
                 };
@@ -476,10 +605,15 @@ pub fn classify_cells(
                         z += 1;
                     }
                     let z1 = z - 1;
+                    // A run that reaches an OPEN grid end is cut, not capped:
+                    // the part continues past it and there is no shell there.
+                    let cap_top = !(open[5] && z1 + 1 == nz);
+                    let cap_bot = !(open[4] && z0 == 0);
                     for zz in z0..=z1 {
                         let dt = (z1 - zz) as f64; // cells below the run's top
                         let db = (zz - z0) as f64;
-                        let f = (t_top - dt).clamp(0.0, 1.0) + (t_bot - db).clamp(0.0, 1.0);
+                        let f = if cap_top { (t_top - dt).clamp(0.0, 1.0) } else { 0.0 }
+                            + if cap_bot { (t_bot - db).clamp(0.0, 1.0) } else { 0.0 };
                         f_vert[at(zz)] = f.min(1.0) as f32;
                     }
                 }
@@ -666,7 +800,10 @@ struct DensityFilter {
 }
 
 impl DensityFilter {
-    fn build(grid: &VoxelGrid, design_cells: &[u32], radius_cells: f64) -> Self {
+    /// `empty_outside`: the space around the part counts as empty cells. Otherwise the average
+    /// runs over the part alone, and a sheet one cell thick on its boundary passes for a member
+    /// of full size (Clausen & Andreassen 2017, filter boundary conditions).
+    fn build(grid: &VoxelGrid, design_cells: &[u32], radius_cells: f64, empty_outside: bool) -> Self {
         let (nx, ny) = (grid.nx, grid.ny);
         // Dense cell→slot lookup (sentinel u32::MAX): O(1) indexing instead of
         // hashing keeps the (2r+1)³ neighbour sweep affordable at large radii.
@@ -691,18 +828,20 @@ impl DensityFilter {
                         if d > r {
                             continue;
                         }
+                        let w = (1.0 - d / r) as f32;
                         let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-                        if x < 0 || y < 0 || z < 0 {
+                        let inside = |v: i64, n: usize| (0..n as i64).contains(&v);
+                        let cell = (inside(x, nx) && inside(y, ny) && inside(z, grid.nz))
+                            .then(|| (z as usize * ny + y as usize) * nx + x as usize)
+                            .filter(|&c| grid.scale[c] > 0.0);
+                        let Some(cell) = cell else {
+                            if empty_outside {
+                                row_sum[i] += w;
+                            }
                             continue;
-                        }
-                        let (x, y, z) = (x as usize, y as usize, z as usize);
-                        if x >= nx || y >= ny || z >= grid.nz {
-                            continue;
-                        }
-                        let nc = (z * ny + y) * nx + x;
-                        let slot = slot_of[nc];
+                        };
+                        let slot = slot_of[cell];
                         if slot != u32::MAX {
-                            let w = (1.0 - d / r) as f32;
                             neighbors[i].push((slot, w));
                             row_sum[i] += w;
                         }
@@ -736,6 +875,26 @@ impl DensityFilter {
     }
 }
 
+/// Sharpness of the Heaviside projection, step by step (0 = off). Every step
+/// lasts until the design rests or [`PROJECTION_HOLD`] iterations have passed.
+const PROJECTION_STEPS: [f64; 5] = [0.0, 2.0, 4.0, 8.0, 16.0];
+const PROJECTION_HOLD: usize = 25;
+/// A sharpened design rests when its compliance stayed within `STILL_BAND` this many iterations. Members on their way out
+/// carry little: with a wider band their stubs would stay.
+const STILL: usize = 6;
+const STILL_BAND: f64 = 0.0015;
+/// Level of the projection for the stiffness, while the mass is measured at 0.5: every member has to carry with a little
+/// taken off all around. One that is thinner than the minimum size then carries nothing and is not built in the first place
+/// (robust formulation, Wang, Lazarov & Sigmund 2011; for compliance the eroded design alone decides, Lazarov et al. 2016).
+const ERODED: f64 = 0.65;
+
+/// Smoothed Heaviside step at `eta` and its derivative.
+#[inline]
+fn heaviside(x: f64, beta: f64, eta: f64) -> (f64, f64) {
+    let (low, all, t) = ((beta * eta).tanh(), (beta * eta).tanh() + (beta * (1.0 - eta)).tanh(), (beta * (x - eta)).tanh());
+    ((low + t) / all, beta * (1.0 - t * t) / all)
+}
+
 /// Forward density projection: design variables → PRINTED densities. The
 /// linear density filter (min-member / anti-checkerboard) runs first into
 /// `x_tilde` (the filtered "blueprint", clamped to the printable band), then
@@ -749,9 +908,14 @@ fn project(
     x_phys: &mut [f64],
     floor: f64,
     cap: f64,
+    (beta, eta): (f64, f64),
+    slope: &mut [f64],
 ) {
     filter.apply(x, x_tilde);
-    for v in x_tilde.iter_mut() {
+    for (v, d) in x_tilde.iter_mut().zip(slope) {
+        if beta > 0.0 {
+            (*v, *d) = heaviside(*v, beta, eta);
+        }
         *v = v.clamp(floor, cap);
     }
     match ss {
@@ -774,10 +938,17 @@ fn project_t(
     sens_phys: &[f64],
     sens_tilde: &mut [f64],
     sens: &mut [f64],
+    beta: f64,
+    slope: &[f64],
 ) {
     match ss {
         Some(s) => s.apply_t(x_tilde, sens_phys, sens_tilde),
         None => sens_tilde.copy_from_slice(sens_phys),
+    }
+    if beta > 0.0 {
+        for (s, d) in sens_tilde.iter_mut().zip(slope) {
+            *s *= d;
+        }
     }
     filter.apply_t(sens_tilde, sens);
 }
@@ -848,7 +1019,7 @@ pub fn design_split(
     loads: &LoadSet,
 ) -> SkinSplit {
     if params.solid_mode {
-        let frozen = if !params.retain_bc {
+        let mut frozen = if !params.retain_bc {
             Vec::new()
         } else if loads.extra.is_empty() {
             frozen_cells_from_problem(grid, problem)
@@ -861,6 +1032,7 @@ pub fn design_split(
             f.dedup();
             f
         };
+        frozen.extend(&params.solid_cells);
         build_solid_split(grid, &frozen)
     } else {
         classify_cells(
@@ -870,6 +1042,7 @@ pub fn design_split(
             params.bottom_mm,
             params.composite_skin,
         )
+        .with_solid(grid, &params.solid_rods)
     }
 }
 
@@ -985,11 +1158,16 @@ pub fn optimize_cached(
 
     // The budget IS the target interior mean (infill %), so the result is
     // directly comparable to a uniform print at the same slicer percentage.
-    let target_mean = params.budget.clamp(params.floor, params.cap);
+    let budget = if params.solid_mode && params.budget_of_part {
+        ((params.budget * n_solid - vol_skin) / w_sum.max(1e-12)).max(0.005)
+    } else {
+        params.budget
+    };
+    let target_mean = budget.clamp(params.floor, params.cap);
     let effective_budget = target_mean;
 
     let filter =
-        DensityFilter::build(grid, &design_cells, filter_radius_cells(params.min_member_mm, grid.h));
+        DensityFilter::build(grid, &design_cells, filter_radius_cells(params.min_member_mm, grid.h), params.solid_mode && params.projection);
     // Self-supporting (AM) projection — the always-solid `skin` cells are full
     // supporters. Off unless requested (UI exposes it only in solid mode).
     let ss: Option<SelfSupportFilter> = if params.self_support {
@@ -997,7 +1175,11 @@ pub fn optimize_cached(
     } else {
         None
     };
-    let ke64 = ke_hex(settings.e0, settings.nu, grid.h);
+    let settings = &SolveSettings { layer_weight: params.layer_weight, ..*settings };
+    let ke64 = crate::fem::ke_hex_c(
+        &crate::fem::layered_stiffness(settings.e0, settings.nu, params.layer_weight),
+        [grid.h; 3],
+    );
 
     let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
     let ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1);
@@ -1013,6 +1195,11 @@ pub fn optimize_cached(
             x.copy_from_slice(w);
             for v in x.iter_mut() {
                 *v = v.clamp(params.floor, params.cap);
+            }
+        } else if w.len() == grid.cell_count() {
+            // Full-grid field (coarse-to-fine): pick the design cells.
+            for (k, &c) in design_cells.iter().enumerate() {
+                x[k] = w[c as usize].clamp(params.floor, params.cap);
             }
         }
     }
@@ -1121,18 +1308,30 @@ pub fn optimize_cached(
     let (ks_modes, ks_kappa) = freq_spec.resolved();
     let mut f1_hz = 0f64;
     let mut mode1: Vec<f64> = Vec::new();
+    let sharpen = params.projection && params.solid_mode;
+    // A warm start brings its layout along, so the grey steps can be skipped.
+    let mut step = if x0.is_some() { 2 } else { 0 };
+    let mut held = 0usize;
+    let mut beta = if sharpen { PROJECTION_STEPS[step] } else { 0.0 };
+    let mut past: Vec<f64> = Vec::new();
+    // Slope of the projection at this iteration's filtered field, for the transpose.
+    let mut slope = vec![1f64; x.len()];
+    let mut volume = vec![1f64; x.len()];
+    let eroded = if sharpen { ERODED } else { 0.5 };
+    // A light design moves less material per step, so its share of cells at rest counts.
+    let rest = if sharpen { 0.0015 } else { 0.005 * (target_mean / 0.3).min(1.0) };
     for it in 0..params.max_iter {
         iterations = it + 1;
-        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+        held += 1;
+        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, eroded), &mut slope);
         let eps =
             build_eps(grid, &skin, &design_cells, &skin_frac, &x_phys, params.exponent, params.coeff);
         // Multi-load: the same stiffness goes into every group's hierarchy.
         for c in extra_caches.iter_mut() {
             c.solver.update_eps(eps.clone());
         }
-        // Unconditional refresh every iteration (the prepare inside
-        // solve_cached then sees eps unchanged and skips its own update).
-        slot.as_mut().unwrap().solver.update_eps(eps.clone());
+        // Compliance passes eps to solve_cached[_rhs], which refreshes the
+        // primary hierarchy in prepare. Only the modal path bypasses prepare.
         // Inner-solver effort of this iteration, for the progress readout —
         // MGCG iterations for compliance, multigrid V-cycles for the frequency
         // arm (the same unit of work, one level up).
@@ -1153,6 +1352,9 @@ pub fn optimize_cached(
             let vfrac = crate::freq::build_modal_vfrac(grid, &design_cells, &skin_frac, &x_phys);
             let cfg = crate::modal::ModalConfig::new(ks_modes);
             let solver = &mut slot.as_mut().unwrap().solver;
+            if solver.eps_exact() != eps.as_slice() {
+                solver.update_eps(eps);
+            }
             let (res, block) = match crate::modal::analyze_warm(
                 solver,
                 &vfrac,
@@ -1206,7 +1408,10 @@ pub fn optimize_cached(
         // spend real solve effort — otherwise u (and the sensitivities)
         // keep creeping toward the true solution for tens of iterations and
         // the design never becomes stationary.
-        let (tol_i, cap_i) = if last_mean_change < 0.012 { (2e-4, 60) } else { (5e-4, 15) };
+        // The cap must be high enough to reach the tolerance: a slender design
+        // that is cut off early is judged by displacements that are far too small.
+        let forming = last_mean_change >= 2.0 * rest || sharpen && step + 1 < PROJECTION_STEPS.len();
+        let (tol_i, cap_i) = if forming { (1e-2, 60) } else { (1e-3, 100) };
         // DESIGN §16 dec. 4: recompute the design-dependent self-weight from THIS
         // iteration's live density and inject it on top of the density-
         // independent RHS. `vfrac` is empty (and the whole body path skipped)
@@ -1323,9 +1528,20 @@ pub fn optimize_cached(
         inner_iters = inner.iterations;
         inner_residual = inner.rel_residual;
         } // end compliance arm
-        project_t(&filter, ss.as_ref(), &x_tilde, &sens_phys, &mut sens_tilde, &mut sens);
+        project_t(&filter, ss.as_ref(), &x_tilde, &sens_phys, &mut sens_tilde, &mut sens, beta, &slope);
         if !sym_partner.is_empty() {
             symmetrize(&mut sens, &sym_partner, &mut sym_buf);
+        }
+
+        // What a step of each design variable changes in the volume. Under the projection that is far from equal: inside
+        // a member and far outside it nothing changes any more, neither stiffness nor volume, and only their ratio says
+        // whether the cell earns its material.
+        if sharpen {
+            project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, 0.5), &mut slope);
+            project_t(&filter, ss.as_ref(), &x_tilde, &w, &mut sens_tilde, &mut volume, beta, &slope);
+            for (s, v) in sens.iter_mut().zip(&volume) {
+                *s /= v.max(1e-12);
+            }
         }
 
         // OC update with bisection on the volume multiplier.
@@ -1366,7 +1582,7 @@ pub fn optimize_cached(
             }
             // Volume measured on the PRINTED densities (filter + self-support)
             // for consistency with what the solve and the export will see.
-            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, 0.5), &mut slope);
             for k in 0..x.len() {
                 mean_phys += w[k] * x_phys[k];
             }
@@ -1428,17 +1644,30 @@ pub fn optimize_cached(
         // cells oscillate), and the compliance estimate from inexact
         // warm-started solves creeps for many iterations, so the field
         // itself is the only honest signal. The iteration cap is a safety net.
-        small_streak = if mean_change < 0.005 { small_streak + 1 } else { 0 };
-        if small_streak >= 2 && it >= 6 {
+        small_streak = if mean_change < rest { small_streak + 1 } else { 0 };
+        // Sharp edges keep a few boundary cells flipping for ever, so a sharpened
+        // design also rests once its compliance has stopped moving.
+        past.push(compliance);
+        let still = sharpen
+            && held >= STILL
+            && past[past.len() - STILL..].iter().all(|c| (c / compliance - 1.0).abs() < STILL_BAND);
+        let rests = still || small_streak >= 2 && it >= 6;
+        if sharpen && step + 1 < PROJECTION_STEPS.len() {
+            if rests || held >= PROJECTION_HOLD {
+                step += 1;
+                (beta, held, small_streak) = (PROJECTION_STEPS[step], 0, 0);
+            }
+        } else if rests {
             converged = true;
             break;
         }
     }
+    beta = 0.0;
 
     // Final physical field — symmetrized AFTER the projection so the output
     // (and the bins/regions built from it) is exactly mirror-symmetric even
     // when the filter stencil isn't.
-    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap);
+    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, eroded), &mut slope);
     if !sym_partner.is_empty() {
         symmetrize(&mut x_phys, &sym_partner, &mut sym_buf);
     }
@@ -1622,6 +1851,7 @@ pub fn solve_with_eps_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fem::ke_hex;
 
     #[test]
     fn radius_off_is_the_floor() {
@@ -1661,7 +1891,7 @@ mod tests {
         let (nx, ny, nz, h) = (25usize, 5usize, 5usize, 0.5);
         let grid = VoxelGrid::solid_box(nx, ny, nz, h);
         let design: Vec<u32> = (0..grid.cell_count() as u32).collect();
-        let filter = DensityFilter::build(&grid, &design, filter_radius_cells(min_member_mm, h));
+        let filter = DensityFilter::build(&grid, &design, filter_radius_cells(min_member_mm, h), false);
         // Floor 0.1 everywhere; a single x-plane (cx = 12) at 1.0 — a thin wall.
         let wall_cx = 12usize;
         let mut x = vec![0.1f64; design.len()];
@@ -1694,7 +1924,7 @@ mod tests {
         // the transpose with the exact adjoint identity <W x, g> == <x, Wᵀ g>.
         let grid = VoxelGrid::solid_box(6, 5, 4, 1.0);
         let design: Vec<u32> = (0..grid.cell_count() as u32).collect();
-        let filter = DensityFilter::build(&grid, &design, 2.3);
+        let filter = DensityFilter::build(&grid, &design, 2.3, true);
         let n = design.len();
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut rng = || {

@@ -1,19 +1,25 @@
 {
-  "name": "filasim-web",
+  "name": "smartmaterialgenerator-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "wasm": "node scripts/build-wasm.mjs",
     "wasm:st": "node scripts/build-wasm.mjs st",
     "wasm:mt": "node scripts/build-wasm.mjs mt",
+    "bench:browser": "node scripts/bench-browser.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "check:units": "node scripts/check-units.mjs",
     "check:step": "node scripts/check-step-selection.mjs",
     "sample:mesh": "node scripts/build-sample-mesh.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "dev:st": "vite --config vite.st.config.ts",
+    "e2e:mm": "node scripts/e2e-mm.mjs",
+    "check:sdz": "node --experimental-strip-types scripts/check-sdz.mjs",
+    "e2e:sdz": "node scripts/e2e-sdz.mjs",
+    "build:st": "tsc -b && vite build --config vite.st.config.ts"
   },
   "dependencies": {
     "meshstep": "0.1.1",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 //! WASM API for the filaSim web app.
 //!
@@ -7,6 +8,7 @@
 //! voxel grid, boundary conditions, and the last solution. Bulk data crosses
 //! the boundary as typed arrays; small results as JSON strings.
 
+use filasim_core::onesided::{OneSided, MAX_ROUNDS};
 use filasim_core::attach::{assemble, check_problem, BcKind, BcSpec, BodyLoad};
 use filasim_core::bins::{extract_iso, extract_region_smooth, taubin_smooth, RegionMesh};
 use filasim_core::mesh::TriMesh;
@@ -14,11 +16,11 @@ use filasim_core::pipeline::{smooth_regions, solid_keep_bins};
 use filasim_core::segment::{body_count, segment, Segmentation};
 use filasim_core::simp::OptimizeParams;
 use filasim_core::solve::{
-    active_nodes, pad_for_levels, solve_nodes_cached, SolveSettings, Solution, SolverCache,
+    active_nodes, pad_for_levels, solve_cached, SolveSettings, Solution, SolverCache,
 };
 use filasim_core::stress::{
     cell_field_cut, cell_field_eigen, cut_normals, material_factor, recover_nodal,
-    recover_nodal_where, recover_surface, surface_band,
+    recover_nodal_where, recover_surface_material, surface_band,
     FieldKind,
 };
 use filasim_core::threemf::{export_orca_3mf, export_stl_zip, import_3mf, weld};
@@ -248,10 +250,19 @@ struct OptimizeOpts {
     /// Solid mode: keep the cells under loads/supports solid (default true).
     /// Off ⇒ pure topology optimization that may carve those regions too.
     retain_bc: bool,
+    /// Re-solve the binned design (default true). Off: report the optimizer's
+    /// own numbers, marked unverified. Always on for match/strength/frequency.
+    verify_design: bool,
+    /// Solve the uniform + solid baselines for the comparison card (default true).
+    baselines: bool,
+    /// Looser residual tolerances for the check solves (default false).
+    fast_check: bool,
     /// Self-supporting (AM) overhang filter — only used in solid mode.
     self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
     overhang_deg: f64,
+    /// Turn members out of the weak direction across the layers, as far as the two strengths of the material differ.
+    layer_strength: bool,
     /// Solid-fill pattern for the export in binary mode.
     solid_pattern: Option<String>,
     /// "budget" = stiffest design at the given mean infill (one pass);
@@ -270,6 +281,8 @@ struct OptimizeOpts {
     /// Strength goal SF measure (§17 dec. 2): "material" (von Mises vs
     /// in-plane strength) | "layer" (§15 adhesion interaction) | "both".
     sf_measure: String,
+    /// Strength goal: aim at the stress averaged over a fixed length (`sfLocal`) instead of the peak.
+    sf_local: bool,
     /// Planar symmetry constraint: [nx, ny, nz, c] of the plane n·p = c
     /// (world mm). None = unconstrained.
     symmetry: Option<Vec<f64>>,
@@ -280,6 +293,12 @@ struct OptimizeOpts {
     /// density-filter radius; 0 = off (numerical floor only). Resolved on the
     /// JS side (defaults to 2× line width when the user leaves it on "auto").
     min_member_mm: f64,
+    /// Solid mode: the budget is the share of the whole part (`OptimizeParams::budget_of_part`).
+    budget_of_part: bool,
+    /// Solid mode: sharpen the field step by step (`OptimizeParams::projection`).
+    projection: bool,
+    /// Iteration cap.
+    max_iter: usize,
 }
 
 impl Default for OptimizeOpts {
@@ -298,16 +317,24 @@ impl Default for OptimizeOpts {
             binary: false,
             solid: false,
             retain_bc: true,
+            verify_design: true,
+            baselines: true,
+            fast_check: false,
             self_support: false,
             overhang_deg: 45.0,
+            layer_strength: false,
             solid_pattern: None,
             goal: "budget".into(),
             sf_target: 2.0,
             sf_measure: "both".into(),
+            sf_local: false,
             symmetry: None,
             top_bottom_layers: 5,
             layer_height: 0.2,
             min_member_mm: 0.0,
+            budget_of_part: false,
+            projection: false,
+            max_iter: 80,
         }
     }
 }
@@ -575,8 +602,21 @@ fn map_displacements(mesh: &TriMesh, sol: &Solution) -> Vec<f32> {
     out
 }
 
+/// Precision of the rounds in which a one-sided support finds the nodes that press: while many of them still change,
+/// and at the end.
+const ROUND_TOL: [f64; 2] = [2e-2, 1e-3];
+/// More changing nodes than this share are many.
+const MANY: f64 = 0.02;
+/// Fewer than this share do not matter: a node changes sides at the end only because it carries next to nothing.
+const FEW: f64 = 0.002;
+
 #[wasm_bindgen]
 pub struct Model {
+    /// Multi-material fork: result of the last `mm_run` (region meshes per
+    /// material, ready for the viewport).
+    mm_regions: Vec<(u8, RegionMesh)>,
+    /// Material id per cell of the last multi-material run's grid (Mesh view).
+    mm_field: Option<MmField>,
     /// Working mesh: display + segmentation + BC attachment + voxelization.
     /// Subdivided at load so deformed shapes can actually bend (a coarse STL
     /// face has no vertices to carry the curve).
@@ -642,17 +682,41 @@ pub struct Model {
     /// blended (skin-fraction) stiffness instead of rounding the band to
     /// whole cell layers — thin walls stay representable on coarse grids.
     composite_skin: bool,
+    /// Cylinders printed solid whatever the infill, see `set_solid_rods`.
+    solid_rods: Vec<filasim_core::simp::SolidRod>,
+    /// Body whose material stays in solid mode, see `set_solid_body`.
+    solid_body: Option<TriMesh>,
+    /// Solid solves integrate the cells at the surface over the material really inside them (`cutcell`), see
+    /// `set_exact_boundary`.
+    exact_boundary: bool,
+    /// Shape of the cut cells of the current grid with `exact_boundary`.
+    cut_geometry: Option<filasim_core::cutcell::CutGeometry>,
     /// Smoothed stress display: result fields are recovered to the nodes
     /// (volume-averaged) and sampled at the true surface, instead of painting
     /// each cell's center value flat. Removes the staircase checkerboard.
     /// Display-side only — the solution is untouched.
     smooth_stress: bool,
-    /// Surface recovery on/off (default ON). The peak of a voxel stress field
-    /// sits on the cells the staircase runs through, and that maximum does not
-    /// converge — it scatters with where the steps happen to land. With this
-    /// on, every boundary cell's displayed value is a linear patch fit of the
-    /// clean interior around it (`stress::recover_surface`) instead of its own
-    /// polluted reading. Interior cells are untouched either way.
+    /// Surface recovery on/off (default **OFF** — see below). The peak of a
+    /// voxel stress field sits on the cells the staircase runs through, and that
+    /// maximum does not converge — it scatters with where the steps happen to
+    /// land. With this on, every boundary cell's displayed value is a linear
+    /// patch fit of the clean interior around it
+    /// (`stress::recover_surface_material`) instead of its own polluted reading.
+    /// Interior cells are untouched either way.
+    ///
+    /// **Why it does not paint by default.** A degree-1 fit cannot see the
+    /// curvature of a stress concentration, so it extrapolates from cells two
+    /// deep and reads the peak LOW — the documented downward bias (Verification
+    /// Manual §6b: −13.6 % on Kirsch at 10 cells per radius, where the raw
+    /// reading is −7.6 %). On an as-printed part it is worse: the clean
+    /// same-material interior is a 3-cell skin, and measured on the hook sample
+    /// the bore peak came back 38.4 MPa against the raw reading's 52.6 — turning
+    /// the hottest place on the part into a local minimum, with the residual
+    /// patch-to-patch scatter left visible on top of it. So the picture shows
+    /// the CONSERVATIVE field, and the recovered value stays where it is
+    /// reported as a number with its band beside it (`field_uncertainty`,
+    /// `sfStable`, the refinement card). Turn this on to paint the mesh-stable
+    /// estimate instead.
     surface_recovery: bool,
     /// Material (occupancy-decoupled) stress display. The reported stress and
     /// the SF allowable are evaluated with the cell's MATERIAL density factor
@@ -666,6 +730,11 @@ pub struct Model {
     /// Reused solver hierarchy + warm start across solves (self-validating:
     /// falls back to a cold rebuild when grid/material/BCs/topology change).
     solver_cache: Option<SolverCache>,
+    /// Coarse-to-fine warm start: density per grid cell, consumed by the next optimize.
+    warm_field: Option<Vec<f64>>,
+    /// One-shot handoff from check() to the next plain solid solve. Invalidated
+    /// on BC, body load, material or grid changes. Never used for other designs.
+    checked_solid: Option<filasim_core::solve::NodeProblem>,
     solution: Option<Solution>,
     /// Per-cell stiffness factors the CURRENT solution was computed with:
     /// None = plain solid solve (grid.scale), Some = binned-infill field.
@@ -683,6 +752,8 @@ pub struct Model {
     /// on the geometry, so it stays valid until the GRID rebuilds (cleared in
     /// `ensure_grid`) or the skin classification changes (`set_composite_skin`).
     opt_eps: Option<Vec<f32>>,
+    /// Mass per cell of a design taken over from another grid ([`Model::take_design`]).
+    taken_mass: Option<Vec<f32>>,
     /// Finished solutions kept for the Results view's instant result switcher,
     /// keyed by a stable id (e.g. "optimized", "uniform", "solid", "asprinted").
     /// `activate_result` swaps one back into `solution`/`solution_eps`; all
@@ -720,7 +791,183 @@ pub struct Model {
     /// stale with the results it was built from; the frontend runs
     /// begin→rows→end as one operation. Dropped on `transform`.
     sweep: Option<SweepCtx>,
+    /// Live LOCAL REFINEMENT (DESIGN §27), one at a time. Transient by design:
+    /// never stashed, never saved, dropped whenever the grid or the results are.
+    refine: Option<RefineState>,
+    /// A re-tessellation of the part for the NEXT deep probe (DESIGN §28 dec.
+    /// 8–9), handed over by the front end after meshStep refined the faces the
+    /// box touches. Consumed by `local_refine`; dropped with the geometry.
+    refine_pending_surface: Option<BoxSurfaceMesh>,
+    /// DESIGN §28.6 thin-gap scan of the working mesh against the analysis
+    /// grid: where the grid has fewer than three cells across a gap. Built on
+    /// first use (the result notice, a refine card) and dropped with the grid.
+    /// Display-only: nothing that solves reads it.
+    gap_scan: Option<filasim_core::thingap::GapScan>,
 }
+
+/// The §28.6 card / notice block for one summary.
+fn gap_summary_json(s: &filasim_core::thingap::GapSummary, h: f64) -> serde_json::Value {
+    serde_json::json!({
+        "flagged": s.flagged(h),
+        "h": h,
+        "widthMm": s.narrowest.map(|n| n.0),
+        "at": s.narrowest.map(|n| serde_json::json!({ "x": n.1[0], "y": n.1[1], "z": n.1[2] })),
+        "cellsAcross": s.cells_across(h),
+        "resolvingH": s.resolving_h(),
+        "bridged": s.mostly_bridged(),
+        "inBodyArea": s.in_body_area,
+        "inBodyBridgedArea": s.in_body_bridged_area,
+        "betweenArea": s.between_area,
+        "betweenBridgedArea": s.between_bridged_area,
+    })
+}
+
+/// A whole, watertight tessellation of the part with a dense CAD face id per
+/// triangle — the surface a §28 deep-probe box voxelizes and reads.
+struct BoxSurfaceMesh {
+    mesh: TriMesh,
+    face: Vec<u32>,
+}
+
+/// The §28 deep-probe reading kept for the overlay: the A1eq tensors at the
+/// corners of the deepest box's scored triangles.
+struct DeepState {
+    /// The re-tessellated surface the box was read on; `None` = the working
+    /// mesh.
+    surface: Option<BoxSurfaceMesh>,
+    /// Scored triangles of the deepest level (indices into that surface).
+    tris: Vec<u32>,
+    corners: Vec<[Option<filasim_core::surfrecover::Corner>; 3]>,
+    spec: filasim_core::strength::StrengthSpec,
+}
+
+/// A finished LOCAL REFINEMENT (DESIGN §27) — one at a time, session-only,
+/// dropped on any input change. Only the walls-resolved (headline) run is kept:
+/// it is what the viewport draws. The attribution run's contribution is already
+/// reduced into the report, so holding its grid would be megabytes for nothing.
+struct RefineState {
+    /// The box, kept so the part surface can be clipped to it (`refine_surface`).
+    plan: filasim_core::submodel::BoxPlan,
+    /// The voxel re-solve. `None` in [`RefineMode::Surface`], which does not
+    /// solve anything.
+    head: Option<filasim_core::submodel::RefineRun>,
+    /// The surface-shell reading (§27.6). `None` in [`RefineMode::Voxel`].
+    shell: Option<ShellState>,
+    /// The §28 deep-probe reading (Solid results, Voxel method). `plan` and
+    /// `head` are then the DEEPEST box's.
+    deep: Option<DeepState>,
+}
+
+/// A finished SURFACE-SHELL reading: the stress computed on the part's own
+/// triangles, in the box.
+struct ShellState {
+    /// Indices into `self.mesh.tris` the shell was computed on — whole
+    /// triangles, never clipped fragments.
+    sel: Vec<u32>,
+    field: filasim_core::surfshell::ShellField,
+    /// Per-element: may the reading come from here (`surfshell::scored_tris`)?
+    scored: Vec<bool>,
+    opts: filasim_core::surfshell::ShellOpts,
+    /// Was it read off the refined sub grid, or off the global one?
+    on_submodel: bool,
+}
+
+/// Which reading a local refinement produces (§27.6 dec. A).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefineMode {
+    /// The shipping path: re-voxelize the box at h/N and re-solve it.
+    Voxel,
+    /// No solve at all — read the EXISTING global displacement field on the
+    /// part's own CAD triangles, traction-free. Instant.
+    Surface,
+    /// Both, composed: re-solve the box, then read ITS field on the triangles.
+    Both,
+}
+
+impl RefineMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "surface" => Self::Surface,
+            "both" => Self::Both,
+            _ => Self::Voxel,
+        }
+    }
+    fn solves(self) -> bool {
+        !matches!(self, Self::Surface)
+    }
+    fn shells(self) -> bool {
+        !matches!(self, Self::Voxel)
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Voxel => "voxel",
+            Self::Surface => "surface",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// `local_refine` request. `printed` absent = a solid (CAD-ideal) result.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefineOpts {
+    x: f64,
+    y: f64,
+    z: f64,
+    /// Box half-width in GLOBAL cells.
+    half_cells: u32,
+    /// 2 | 4 | 8.
+    refine: u32,
+    cell_cap: u32,
+    /// The field the viewport is showing — decides which quantity is the
+    /// headline and which one the attribution split is computed on.
+    #[serde(default)]
+    kind: String,
+    /// "voxel" (default) | "surface" | "both" — see [`RefineMode`].
+    #[serde(default)]
+    mode: String,
+    printed: Option<PrintedOpts>,
+    /// §28: read a Solid voxel box with A1eq and gate a nested box (default
+    /// on). `false` keeps the plain §27 reading.
+    #[serde(default)]
+    deep: Option<bool>,
+}
+
+/// Map a display field kind onto the three quantities a refinement reports.
+/// Anything that is not a safety factor or a von Mises reads as σ₁ — the
+/// quantity a textbook Kt and a max-normal-stress check are defined on.
+fn normalize_refine_kind(kind: &str) -> &'static str {
+    match kind {
+        "sf" | "sfm" | "sfz" | "sfx" | "sfmx" | "sfzx" => "sf",
+        "vm" | "svm" => "vm",
+        _ => "s1",
+    }
+}
+
+/// Which quantity the whole-model SURFACE reading (§27.6) plots for a given
+/// display field. Only the stress family has a surface analogue: a displacement
+/// or a density is not a traction-free surface state, and the criterion fields
+/// (`sfx`/`sfmx`/`sfzx`) are a cell-scored quantity by definition. The front end
+/// gates the chip on the same list — this is the backstop.
+fn normalize_surface_kind(kind: &str) -> &'static str {
+    match kind {
+        "sf" | "sfm" | "sfz" => "sf",
+        "vm" => "vm",
+        "svm" => "svm",
+        "sxx" => "sxx",
+        "syy" => "syy",
+        "szz" => "szz",
+        "sxy" => "sxy",
+        "syz" => "syz",
+        "szx" => "szx",
+        "s2" => "s2",
+        "s3" => "s3",
+        _ => "s1",
+    }
+}
+
+/// Share of the scored surface that may stay unread before the grid counts as too coarse.
+const UNREAD_LIMIT: f64 = 0.05;
 
 /// See [`Model::sweep`]. Pixel layout (n per axis, roll fastest) is reported
 /// by `orientation_sweep_begin`'s meta JSON; here only the flat dir list.
@@ -752,8 +999,29 @@ struct PeelField {
     falloff: f64,
 }
 
+#[cfg(target_arch = "wasm32")]
 fn err(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+// Native builds (the `filasim-native` driver) have no JS runtime: creating a
+// real JsValue would abort. Keep the message in a thread-local instead and
+// return the inert UNDEFINED constant; callers read it via `take_last_error`.
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn err(e: impl std::fmt::Display) -> JsValue {
+    LAST_ERROR.with(|l| *l.borrow_mut() = e.to_string());
+    JsValue::UNDEFINED
+}
+
+/// Message of the most recent error on this thread (native builds only).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn take_last_error() -> String {
+    LAST_ERROR.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
 /// Patch ids computed on the original mesh, carried onto the subdivided
@@ -855,7 +1123,7 @@ impl<'a> Reader<'a> {
     fn tag(&mut self, expect: &[u8; 4]) -> Result<(), JsValue> {
         self.need(4)?;
         if &self.b[self.p..self.p + 4] != expect {
-            return Err(err("not a valid filaSim project (bad design magic)"));
+            return Err(err("not a valid project file (bad design magic)"));
         }
         self.p += 4;
         Ok(())
@@ -897,7 +1165,7 @@ pub fn project_manifest(bytes: &[u8]) -> Result<String, JsValue> {
             return String::from_utf8(data).map_err(err);
         }
     }
-    Err(err("not a filaSim project (no project.json)"))
+    Err(err("not a project file (no project.json)"))
 }
 
 /// Extract the embedded original model bytes from a project file.
@@ -955,6 +1223,8 @@ impl Model {
         };
         let bodies = body_count(&mesh_orig);
         Model {
+            mm_regions: Vec::new(),
+            mm_field: None,
             mesh,
             mesh_orig,
             parents,
@@ -976,21 +1246,31 @@ impl Model {
             fixed_h: None,
             snap_wall: 0.0,
             composite_skin: false,
+            solid_rods: Vec::new(),
+            solid_body: None,
+            exact_boundary: false,
+            cut_geometry: None,
             smooth_stress: false,
             material_stress: true,
-            surface_recovery: true,
+            surface_recovery: false,
             grid: None,
             solver_cache: None,
+            warm_field: None,
+            checked_solid: None,
             solution: None,
             solution_eps: None,
             solution_ti: None,
             opt_eps: None,
+            taken_mass: None,
             results: std::collections::HashMap::new(),
             opt: None,
             build_bonded: None,
             build_released: None,
             build_peel: None,
             sweep: None,
+            refine: None,
+            refine_pending_surface: None,
+            gap_scan: None,
             build_grid: None,
             build_eps: None,
             build_eigen: [0.0; 3],
@@ -1150,6 +1430,7 @@ impl Model {
             na[9 + r] = m[3 * r] * a[9] + m[3 * r + 1] * a[10] + m[3 * r + 2] * a[11] + m[9 + r];
         }
         self.transform_accum = na;
+        self.checked_solid = None;
         self.grid = None;
         self.solver_cache = None;
         self.solution = None;
@@ -1158,6 +1439,8 @@ impl Model {
         self.opt = None;
         self.results.clear(); // geometry moved — stashed results no longer align
         self.sweep = None;
+        self.refine = None;
+        self.refine_pending_surface = None;
         Ok(())
     }
 
@@ -1207,6 +1490,7 @@ impl Model {
         strength_z_mpa: f64,
         shear_strength_z_mpa: Option<f64>,
     ) {
+        self.checked_solid = None;
         self.settings.e0 = e0;
         self.settings.nu = nu;
         self.density = density_g_cm3 * 1e-9;
@@ -1239,6 +1523,7 @@ impl Model {
     /// entities to ONE summed vector and sets it here before solving; `[0,0,0]`
     /// clears the inertial load. Invalidates the cached solution/design.
     pub fn set_accel(&mut self, ax: f64, ay: f64, az: f64) {
+        self.checked_solid = None;
         self.accel = [ax, ay, az];
         self.solution = None;
         self.opt = None;
@@ -1249,6 +1534,7 @@ impl Model {
         if clamped != self.target_cells || self.fixed_h.is_some() {
             self.target_cells = clamped;
             self.fixed_h = None; // back to auto (part-volume) sizing
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.opt = None;
@@ -1262,6 +1548,7 @@ impl Model {
         let h = h.clamp(0.02, 50.0);
         if self.fixed_h != Some(h) {
             self.fixed_h = Some(h);
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.opt = None;
@@ -1275,12 +1562,63 @@ impl Model {
         let w = if wall_mm > 0.0 { wall_mm.clamp(WALL_MM.0, WALL_MM.1) } else { 0.0 };
         if (w - self.snap_wall).abs() > 1e-9 {
             self.snap_wall = w;
+            self.checked_solid = None;
             self.grid = None;
             self.solution = None;
             self.solution_eps = None;
         self.solution_ti = None;
             self.opt = None;
         }
+    }
+
+    /// Exact boundary cells for the plain solid solve on/off. Without it a cell cut by the surface counts as evenly
+    /// filled with a share of the material, which puts it too far outside: thin walls that are no multiple of the
+    /// cell come out too stiff in bending. Costs time per grid, so it is meant for displacements that must be right.
+    pub fn set_exact_boundary(&mut self, on: bool) {
+        if on != self.exact_boundary {
+            self.exact_boundary = on;
+            self.settings.consistent_loads = on;
+            self.checked_solid = None;
+            self.grid = None;
+            self.solver_cache = None;
+            self.solution = None;
+            self.opt = None;
+        }
+    }
+
+    /// Cylinders the slicer fills completely (material clamped by screws), 8 numbers
+    /// each: base point, axis, radius, height in mm. Infill modes only.
+    pub fn set_solid_rods(&mut self, rods: &[f64]) -> Result<(), JsValue> {
+        let mut list = Vec::new();
+        for r in rods.chunks(8) {
+            let &[x, y, z, a, b, c, radius, height] = r else {
+                return Err(err("solid rods: 8 numbers each"));
+            };
+            let size = (a * a + b * b + c * c).sqrt();
+            if !(size > 1e-9 && radius > 0.0 && height > 0.0) {
+                return Err(err("solid rods: axis, radius and height must not be zero"));
+            }
+            let axis = [a / size, b / size, c / size];
+            list.push(filasim_core::simp::SolidRod { base: [x, y, z], axis, radius, height });
+        }
+        if list != self.solid_rods {
+            self.solid_rods = list;
+            self.solution = None;
+            self.solution_eps = None;
+            self.solution_ti = None;
+            self.opt = None;
+            self.opt_eps = None;
+        }
+        Ok(())
+    }
+
+    /// Solid mode: the material inside this closed body (STL, coordinates of the part) stays, e.g. the eye of a hook that
+    /// is added to the shape afterwards in any case. Without it the layout would not know that mass and stiffness.
+    pub fn set_solid_body(&mut self, stl: &[u8]) -> Result<(), JsValue> {
+        self.solid_body = Some(TriMesh::from_stl(stl).map_err(err)?);
+        self.opt = None;
+        self.opt_eps = None;
+        Ok(())
     }
 
     /// Composite skin on/off (see the `composite_skin` field). The grid
@@ -1321,6 +1659,7 @@ impl Model {
     }
 
     pub fn clear_bcs(&mut self) {
+        self.checked_solid = None;
         self.bcs.clear();
         self.solution = None;
         self.opt = None;
@@ -1342,16 +1681,19 @@ impl Model {
         self.load_cases.push((self.bcs.clone(), weight.max(0.0), self.accel));
     }
 
-    pub fn add_fixed(&mut self, tris: &[u32]) {
-        self.bcs.push(BcSpec { kind: BcKind::Fixed, tris: tris.to_vec() });
+    fn push_bc(&mut self, bc: BcSpec) {
+        self.checked_solid = None;
+        self.bcs.push(bc);
         self.solution = None;
         self.opt = None;
     }
 
+    pub fn add_fixed(&mut self, tris: &[u32]) {
+        self.push_bc(BcSpec { kind: BcKind::Fixed, tris: tris.to_vec() });
+    }
+
     pub fn add_frictionless(&mut self, tris: &[u32]) {
-        self.bcs.push(BcSpec { kind: BcKind::Frictionless, tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Frictionless, tris: tris.to_vec() });
     }
 
     /// Displacement support: prescribe the selected global axes (x/y/z) to a
@@ -1367,12 +1709,10 @@ impl Model {
         vy: f64,
         vz: f64,
     ) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Displacement([fx, fy, fz], [vx, vy, vz]),
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Cylindrical support: lock any subset of the LOCAL cylinder directions of
@@ -1381,47 +1721,40 @@ impl Model {
     /// penalty springs per node. Radial+axial with tangential free = a journal
     /// bearing (the part can still turn about the axis).
     pub fn add_cylindrical(&mut self, tris: &[u32], radial: bool, tangential: bool, axial: bool) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Cylindrical([radial, tangential, axial]),
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Elastic ("soft") support: Winkler foundation, bedding modulus k in
     /// N/mm³ (surface pressure per unit displacement, σ = k·u).
     pub fn add_elastic(&mut self, tris: &[u32], k: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Elastic(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Elastic(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
+    }
+
+    /// Support that only pushes, like a wall; bedding modulus in N/mm³. Only [`Model::solve`] knows it.
+    pub fn add_press_only(&mut self, tris: &[u32], k: f64) {
+        self.push_bc(BcSpec { kind: BcKind::PressOnly(k.clamp(1e-4, 1e7)), tris: tris.to_vec() });
     }
 
     pub fn add_force(&mut self, tris: &[u32], fx: f64, fy: f64, fz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Force([fx, fy, fz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Force([fx, fy, fz]), tris: tris.to_vec() });
     }
 
     pub fn add_pressure(&mut self, tris: &[u32], mpa: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Pressure(mpa), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Pressure(mpa), tris: tris.to_vec() });
     }
 
     /// Bearing load (N): radial force on a cylindrical bore, cosine-distributed
     /// over the loaded half (Ansys-style). Axial component is rejected.
     pub fn add_bearing(&mut self, tris: &[u32], fx: f64, fy: f64, fz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Bearing([fx, fy, fz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Bearing([fx, fy, fz]), tris: tris.to_vec() });
     }
 
     /// Moment (N·mm): deformable distributed couple over the selection.
     pub fn add_moment(&mut self, tris: &[u32], mx: f64, my: f64, mz: f64) {
-        self.bcs.push(BcSpec { kind: BcKind::Moment([mx, my, mz]), tris: tris.to_vec() });
-        self.solution = None;
-        self.opt = None;
+        self.push_bc(BcSpec { kind: BcKind::Moment([mx, my, mz]), tris: tris.to_vec() });
     }
 
     /// Remote point mass (DESIGN §16): a component of `mass` TONNE with its CG at
@@ -1432,12 +1765,10 @@ impl Model {
     /// distributes by the rigidity kinematics). Inert (load-wise) with no accel;
     /// the rigid stiffness is present regardless.
     pub fn add_mass(&mut self, tris: &[u32], px: f64, py: f64, pz: f64, mass: f64, rigid: bool) {
-        self.bcs.push(BcSpec {
+        self.push_bc(BcSpec {
             kind: BcKind::Mass { point: [px, py, pz], mass, rigid },
             tris: tris.to_vec(),
         });
-        self.solution = None;
-        self.opt = None;
     }
 
     /// Fit a triangle selection to a cylinder and return the result as JSON:
@@ -1474,6 +1805,8 @@ impl Model {
         self.build_peel = None;
         self.build_grid = None;
         self.build_eps = None;
+        // Any live refinement was driven by a solution on the OLD grid.
+        self.refine = None;
         // Voxelize the ORIGINAL import, not `self.mesh`. `self.mesh` is the
         // display-refined tessellation (each face split into coplanar
         // sub-triangles so deflection curves render smoothly) — that subdivision
@@ -1485,9 +1818,68 @@ impl Model {
         if grid.solid_count() == 0 {
             return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
         }
-        let (padded, levels) = pad_for_levels(&grid, self.settings.max_levels);
+        let (mut padded, levels) = pad_for_levels(&grid, self.settings.max_levels);
+        self.cut_geometry = self.exact_boundary.then(|| {
+            let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh_orig);
+            let inside = |q: [f64; 3]| bvh.winding_number(q).abs() >= 0.5;
+            filasim_core::cutcell::CutGeometry::of_mesh(&mut padded, &self.mesh_orig, &inside)
+        });
         self.grid = Some((padded, levels));
+        self.gap_scan = None; // §28.6: scanned against the grid it was made for
         Ok(())
+    }
+
+    /// DESIGN §28.6: build the thin-gap scan for the current grid if needed.
+    fn ensure_gap_scan(&mut self) -> Result<(), JsValue> {
+        if self.gap_scan.is_some() {
+            return Ok(());
+        }
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let bvh = filasim_core::bvh::WindingBvh::build(&self.mesh);
+        self.gap_scan = Some(filasim_core::thingap::scan(&self.mesh, &bvh, grid));
+        Ok(())
+    }
+
+    /// The §28.6 block of a refine card: the scan summed over the FIRST box.
+    fn gap_box_json(&self, lo: [f64; 3], hi: [f64; 3]) -> serde_json::Value {
+        match &self.gap_scan {
+            Some(scan) => gap_summary_json(&scan.summary_in(lo, hi), scan.h),
+            None => serde_json::Value::Null,
+        }
+    }
+
+    /// DESIGN §28.6, shown on request: the centres of the analysis cells that
+    /// leave the in-body gaps unresolved (`thingap::critical_cells`), xyz per
+    /// cell, for the Mesh view to paint red. At most 200 000 cells.
+    pub fn gap_cells(&mut self) -> Result<Vec<f32>, JsValue> {
+        self.ensure_gap_scan()?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let scan = self.gap_scan.as_ref().ok_or_else(|| err("no gap scan"))?;
+        let cells = filasim_core::thingap::critical_cells(scan, grid, 200_000);
+        let mut out = Vec::with_capacity(3 * cells.len());
+        for ci in cells {
+            let (x, y, z) = (ci % grid.nx, (ci / grid.nx) % grid.ny, ci / (grid.nx * grid.ny));
+            for (d, i) in [x, y, z].into_iter().enumerate() {
+                out.push((grid.origin[d] + (i as f64 + 0.5) * grid.h) as f32);
+            }
+        }
+        Ok(out)
+    }
+
+    /// DESIGN §28.6 dec. 19: the thin-gap summary over the whole part for the
+    /// result notice — in-body gaps the analysis grid has fewer than three
+    /// cells across (flagged), and gaps between bodies (information: what the
+    /// grid bonds, what it leaves open). Needs a grid (any solve builds one).
+    /// `ms` is the scan's own time (0 when it was cached).
+    pub fn gap_report(&mut self) -> Result<String, JsValue> {
+        let t0 = js_sys::Date::now();
+        self.ensure_gap_scan()?;
+        let ms = js_sys::Date::now() - t0;
+        let scan = self.gap_scan.as_ref().ok_or_else(|| err("no gap scan"))?;
+        let mut j = gap_summary_json(&scan.summary(), scan.h);
+        j["ms"] = serde_json::json!(ms);
+        j["sites"] = serde_json::json!(scan.sites.len());
+        Ok(j.to_string())
     }
 
     /// The analysis cell size `h` (mm) for the current resolution setting.
@@ -1497,10 +1889,28 @@ impl Model {
     /// from exploding the cell count. Shared by `ensure_grid` and the build sim
     /// (which scales it up for a coarser grid).
     fn analysis_h(&self) -> Result<f64, JsValue> {
+        self.analysis_h_for(self.target_cells as f64, self.fixed_h)
+    }
+
+    /// [`analysis_h`] for an explicit cell target / fixed size (the
+    /// multi-material run uses its own coarse grid without touching the
+    /// model's analysis grid).
+    /// Cell size for a multi-material run: hits `target_cells` solid cells.
+    /// Unlike the analysis grid it is NOT snapped to the wall thickness (that
+    /// snap forced ~0.9 mm cells and ignored the target).
+    fn mm_h_for(&self, target_cells: f64) -> Result<f64, JsValue> {
+        let (lo, hi) = self.mesh.bounds().ok_or_else(|| err("empty mesh"))?;
+        let bbox_vol = (hi[0] - lo[0]).max(1e-6) * (hi[1] - lo[1]).max(1e-6) * (hi[2] - lo[2]).max(1e-6);
+        let part_vol = self.mesh.volume().abs();
+        let fill_vol = if part_vol.is_finite() && part_vol > 1e-9 { part_vol.clamp(bbox_vol * 0.02, bbox_vol) } else { bbox_vol };
+        Ok(filasim_core::voxel::pick_voxel_size(fill_vol, bbox_vol, target_cells, 0.0))
+    }
+
+    fn analysis_h_for(&self, target_cells: f64, fixed_h: Option<f64>) -> Result<f64, JsValue> {
         let (lo, hi) = self.mesh.bounds().ok_or_else(|| err("empty mesh"))?;
         let bbox_vol =
             (hi[0] - lo[0]).max(1e-6) * (hi[1] - lo[1]).max(1e-6) * (hi[2] - lo[2]).max(1e-6);
-        let h = if let Some(fh) = self.fixed_h {
+        let h = if let Some(fh) = fixed_h {
             // Custom mode: the user's exact cell size, snapped to the wall when
             // snapping is on, floored so it can't blow the cell budget.
             let h = if self.snap_wall > 0.0 {
@@ -1520,7 +1930,7 @@ impl Model {
             filasim_core::voxel::pick_voxel_size(
                 fill_vol,
                 bbox_vol,
-                self.target_cells as f64,
+                target_cells,
                 self.snap_wall,
             )
         };
@@ -1581,6 +1991,7 @@ impl Model {
         let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
             .map_err(err)?;
         let report = check_problem(grid, &asm);
+        self.checked_solid = report.ok.then_some(asm.problem);
         let comps: Vec<serde_json::Value> = report
             .components
             .iter()
@@ -1604,25 +2015,110 @@ impl Model {
         .to_string())
     }
 
+    /// Take out pieces that neither carry a load nor are held, if all of them together are at most `share` of the solid
+    /// cells: a shred that hangs on a neck thinner than a cell says nothing about the part. Returns the cells taken out.
+    /// For the command line; the editor shows such islands instead.
+    pub fn drop_idle_islands(&mut self, share: f64) -> Result<usize, JsValue> {
+        self.ensure_grid()?;
+        let (grid, _) = self.grid.as_ref().unwrap();
+        let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+        let idle: Vec<bool> =
+            check_problem(grid, &asm).components.iter().map(|c| !c.constrained && !c.has_loads).collect();
+        let component = filasim_core::check::islands(grid).cell_component;
+        let gone: Vec<usize> =
+            (0..component.len()).filter(|c| component[*c] != u32::MAX && idle[component[*c] as usize]).collect();
+        if gone.len() as f64 > share * grid.solid_count() as f64 {
+            return Ok(0);
+        }
+        let grid = &mut self.grid.as_mut().unwrap().0;
+        gone.iter().for_each(|c| grid.scale[*c] = 0.0);
+        self.checked_solid = None;
+        Ok(gone.len())
+    }
+
     /// Run the static solve. JSON: { iterations, relResidual, maxDisplacement }.
     pub fn solve(&mut self) -> Result<String, JsValue> {
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
-        // Plain solid solve: eps = grid occupancy, so self-weight uses the same
-        // occupancy field for its per-cell material volume fraction.
-        let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
-            .map_err(err)?;
-        let report = check_problem(grid, &asm);
-        if !report.ok {
-            return Err(err("model is under-constrained — run check() for details"));
+        let mut problem = match self.checked_solid.take() {
+            Some(problem) => problem,
+            None => {
+                // Direct callers still get the full constraint check.
+                let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
+                    .map_err(err)?;
+                if !check_problem(grid, &asm).ok {
+                    return Err(err("model is under-constrained — run check() for details"));
+                }
+                asm.problem
+            }
+        };
+        // Supports that only push: solve, take out what would pull, solve again
+        let mut one_sided = None;
+        if self.has_one_sided_support() {
+            let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+            one_sided = OneSided::new(&self.bcs, &asm);
         }
-        let sol = solve_nodes_cached(&mut self.solver_cache, grid, *levels, &asm.problem, &self.settings)
-            .map_err(err)?;
+        let s = &self.settings;
+        let mut round = 0;
+        let mut settled = one_sided.is_none();
+        let mut many_change = true;
+        let lifted = || err("the part lifts off its press-only support: it needs a support that also holds it");
+        // A part without hold flies off; no real displacement is as large as the grid
+        let size = ((grid.nx * grid.nx + grid.ny * grid.ny + grid.nz * grid.nz) as f64).sqrt() * grid.h;
+        let sol = loop {
+            round += 1;
+            if let Some(o) = &one_sided {
+                problem.springs = o.springs();
+            }
+            if !self.solver_cache.as_ref().is_some_and(|c| c.same_constraints(&problem)) {
+                // In the rounds of a one-sided support the last displacement is a good start for the next
+                let before = self.solver_cache.take().filter(|_| round > 1).map(|c| c.last_u);
+                if self.cut_geometry.is_some() || before.is_some() {
+                    let mut cache =
+                        SolverCache::build(grid, *levels, &problem, s, filasim_core::solve::grid_eps(grid));
+                    if let Some(geometry) = &self.cut_geometry {
+                        cache.set_cut(geometry.stiffness(grid, s));
+                    }
+                    if let Some(u) = before {
+                        cache.last_u = u;
+                    }
+                    self.solver_cache = Some(cache);
+                }
+            }
+            // Which nodes let go shows long before the last digit; only the settled set is solved to the end
+            let tol = if settled { s.tol } else { s.tol.max(if many_change { ROUND_TOL[0] } else { ROUND_TOL[1] }) };
+            let eps = filasim_core::solve::grid_eps(grid);
+            let sol = solve_cached(&mut self.solver_cache, grid, *levels, &problem, s, eps, tol, s.max_iter);
+            let sol = match sol {
+                Err(filasim_core::solve::SolveError::Diverged { .. }) if one_sided.is_some() => {
+                    return Err(lifted())
+                }
+                other => other.map_err(err)?,
+            };
+            let Some(o) = &mut one_sided else { break sol };
+            let changed = o.update(&sol.u);
+            if o.share() == 0.0 || sol.u.iter().any(|x| x.abs() > size) {
+                return Err(lifted());
+            }
+            let still = changed as f64 <= FEW * o.len() as f64;
+            if (still && settled) || round >= MAX_ROUNDS {
+                settled = still && settled;
+                break sol;
+            }
+            // A set found with little precision counts only after a more precise round
+            settled = still && !many_change;
+            many_change = changed as f64 > MANY * o.len() as f64;
+        };
+        let mut sol = sol.into_solution(grid);
+        sol.converged &= settled;
         let out = serde_json::json!({
             "iterations": sol.iterations,
             "relResidual": sol.rel_residual,
             "converged": sol.converged,
             "maxDisplacement": sol.max_displacement(),
+            // Share of the press-only supports that really presses, and how many rounds it took to find it.
+            "pressing": one_sided.as_ref().map(OneSided::share),
+            "rounds": round,
             // MGCG relative-residual convergence target — the live plot's limit.
             "tol": self.settings.tol,
             // Per-MGCG-iteration relative residual (element 0 = initial) —
@@ -1652,6 +2148,7 @@ impl Model {
         opts_json: &str,
         on_layer: &js_sys::Function,
     ) -> Result<String, JsValue> {
+        self.checked_solid = None;
         let opts: BuildSimOpts = serde_json::from_str(opts_json).map_err(err)?;
         let eigen = [opts.shrink, opts.shrink, opts.shrink_z.unwrap_or(opts.shrink)];
         let exag = opts.exaggeration;
@@ -1934,6 +2431,8 @@ impl Model {
     /// JSON: solve() fields + massGrams/massSolidGrams/skinCells/
     /// interiorCells/skinLayers for the results dock.
     pub fn solve_printed(&mut self, opts_json: &str) -> Result<String, JsValue> {
+        self.checked_solid = None;
+        self.refuse_one_sided()?;
         let opts: PrintedOpts = serde_json::from_str(opts_json).map_err(err)?;
         self.ensure_grid()?;
         let (grid, levels) = self.grid.as_ref().unwrap();
@@ -1946,7 +2445,8 @@ impl Model {
         // A part thinner than the wall everywhere simply prints solid —
         // design is empty and the solve degenerates to the solid case.
         let split =
-            filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin);
+            filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods);
         let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
         let x = vec![infill; design.len()];
         // Self-weight (DESIGN §16 dec. 3) needs the MATERIAL volume fraction of
@@ -2083,6 +2583,7 @@ impl Model {
         opts_json: &str,
         on_progress: &js_sys::Function,
     ) -> Result<String, JsValue> {
+        self.checked_solid = None;
         let opts: ModalOpts = serde_json::from_str(opts_json).map_err(err)?;
         let free = opts.free;
         let num_modes = (opts.num_modes.clamp(1, 20)) as usize;
@@ -2120,7 +2621,8 @@ impl Model {
                 .min(5.0);
                 let infill = (opts.infill_pct / 100.0).clamp(0.01, 1.0);
                 let split =
-                    filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin);
+                    filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods);
                 let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
                 let x = vec![infill; design.len()];
                 let eps = filasim_core::simp::build_eps(
@@ -2252,6 +2754,8 @@ impl Model {
     /// solution + eps are left on this step so stash_result snapshots it. JSON
     /// matches solve().
     pub fn solve_optimized(&mut self) -> Result<String, JsValue> {
+        self.checked_solid = None;
+        self.refuse_one_sided()?;
         // ensure_grid first: a stale grid rebuilds here and clears opt_eps, so a
         // design that predates a resolution change falls through to a clean error.
         self.ensure_grid()?;
@@ -2271,18 +2775,11 @@ impl Model {
         // the stored design and current grid ever disagree.
         let vfrac: Vec<f32> = if self.accel != [0.0; 3] {
             match &self.opt {
-                Some(opt) => {
-                    let split = filasim_core::simp::classify_cells(
-                        grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin,
-                    );
-                    let x: Vec<f64> = opt.x_binned.iter().map(|&v| v as f64).collect();
-                    if split.design.len() == x.len() {
-                        filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x)
-                    } else {
-                        grid.scale.clone()
-                    }
-                }
-                None => grid.scale.clone(),
+                Some(opt) => self.design_mass(grid, opt),
+                None => match &self.taken_mass {
+                    Some(mass) if mass.len() == grid.cell_count() => mass.clone(),
+                    _ => grid.scale.clone(),
+                },
             }
         } else {
             Vec::new()
@@ -2323,6 +2820,66 @@ impl Model {
         Ok(map_displacements(&self.mesh, sol))
     }
 
+    /// Largest displacement (mm) on the surface of the part, not at the corners of the grid around it: these lie partly
+    /// outside the material, and one that holds on to next to nothing says nothing about the part.
+    pub fn max_surface_displacement(&self) -> Result<f64, JsValue> {
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution — call solve() first"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let size = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let mut largest: f64 = 0.0;
+        for t in &self.mesh.tris {
+            let normal = filasim_core::attach::unit_normal(t);
+            let middle: [f64; 3] = std::array::from_fn(|d| (0..3).map(|v| t[3 * v + d] as f64).sum::<f64>() / 3.0);
+            for v in 0..3 {
+                // A little inside the triangle, so that the cell below belongs to this face also at an edge of the part
+                let p = std::array::from_fn(|d| t[3 * v + d] as f64 + 0.01 * (middle[d] - t[3 * v + d] as f64));
+                let u = match filasim_core::attach::corner_shares(grid, p, normal).filter(|_| self.exact_boundary) {
+                    Some(corners) => std::array::from_fn(|d| {
+                        corners.iter().map(|&(n, share)| share * sol.u[3 * n as usize + d] as f64).sum()
+                    }),
+                    None => sol.sample_displacement(p),
+                };
+                largest = largest.max(size(u));
+            }
+        }
+        Ok(largest)
+    }
+
+    /// The live solution at every corner of the working mesh (order of [`Model::positions`]): displacement in mm and
+    /// safety factor just below the surface, 4 floats per corner. Where the criterion does not score (beside rigid
+    /// supports) the factor is NaN.
+    pub fn surface_result(&self) -> Result<Vec<f32>, JsValue> {
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution — call solve() first"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let eps = self.solution_eps.as_deref().unwrap_or(&grid.scale);
+        let both = filasim_core::strength::SfMeasure::Both;
+        let (_, sf, mask, ..) = self.criterion_of(grid, &sol.u, eps, both, &self.bc_exclusion_live());
+        let mut out = Vec::with_capacity(12 * self.mesh.tris.len());
+        for t in &self.mesh.tris {
+            let normal = filasim_core::attach::unit_normal(t);
+            let middle: [f64; 3] = std::array::from_fn(|d| (0..3).map(|v| t[3 * v + d] as f64).sum::<f64>() / 3.0);
+            for v in 0..3 {
+                let p = std::array::from_fn(|d| t[3 * v + d] as f64 + 0.01 * (middle[d] - t[3 * v + d] as f64));
+                let corners = filasim_core::attach::corner_shares(grid, p, normal);
+                let u: [f64; 3] = match &corners {
+                    Some(c) if self.exact_boundary => std::array::from_fn(|d| {
+                        c.iter().map(|&(n, share)| share * sol.u[3 * n as usize + d] as f64).sum()
+                    }),
+                    _ => sol.sample_displacement(p),
+                };
+                out.extend(u.map(|x| x as f32));
+                // The first corner of a cell is its lowest node, which has the place of the cell
+                out.push(corners.map_or(f32::NAN, |c| {
+                    let n = c[0].0 as usize;
+                    let (x, rest) = (n % (grid.nx + 1), n / (grid.nx + 1));
+                    let cell = (rest / (grid.ny + 1) * grid.ny + rest % (grid.ny + 1)) * grid.nx + x;
+                    if mask[cell] { sf[cell] } else { f32::NAN }
+                }));
+            }
+        }
+        Ok(out)
+    }
+
     /// Snapshot the CURRENT live solution under `id` so the Results view can
     /// recall it instantly later. Re-stashing the same id replaces it.
     pub fn stash_result(&mut self, id: &str) -> Result<(), JsValue> {
@@ -2357,6 +2914,8 @@ impl Model {
     /// node grid they sample no longer matches the part).
     pub fn clear_results(&mut self) {
         self.results.clear();
+        // A local refinement belongs to the result it was read off (§27 dec. 16).
+        self.refine = None;
         self.build_bonded = None;
         self.build_released = None;
         self.build_peel = None;
@@ -2420,6 +2979,7 @@ impl Model {
         let split = {
             let (grid, _) = self.grid.as_ref().unwrap();
             filasim_core::simp::classify_cells(grid, wall_mm, tb_mm, tb_mm, self.composite_skin)
+                .with_solid(grid, &self.solid_rods)
         };
         let (skin, design, skin_frac) = (split.skin, split.design, split.skin_frac);
         if design.len() != x_binned.len()
@@ -2628,527 +3188,7 @@ impl Model {
         opts_json: &str,
         progress: &js_sys::Function,
     ) -> Result<String, JsValue> {
-        self.ensure_grid()?;
-        let opts: OptimizeOpts = serde_json::from_str(opts_json).map_err(err)?;
-        // Phase pushes ride the SAME JS progress callback, as a single
-        // `{"phase": ...}` JSON argument with no buffers — the worker forwards
-        // them so the busy chip can narrate the otherwise-silent stages
-        // (assembly, verification, baselines, region extraction).
-        let emit_phase = |v: serde_json::Value| {
-            let _ = progress.call1(&JsValue::NULL, &JsValue::from_str(&v.to_string()));
-        };
-        emit_phase(serde_json::json!({"phase": "assemble"}));
-        let solid = opts.solid;
-        // Calibrated pattern law: every stiffness EVALUATION uses this. In SOLID
-        // topology mode the kept material is plain solid plastic, so the eval
-        // law is LINEAR E = ρ — exact at the {void, solid} endpoints.
-        let (eval_exp, eval_coeff) = if solid {
-            (1.0, 1.0)
-        } else {
-            (opts.exponent.clamp(1.0, 3.5), opts.coeff.clamp(0.05, 2.0))
-        };
-        // Optimizer law: binary AND solid modes swap in SIMP penalization p=3 so
-        // the continuous field converges toward the extremes ({floor, solid} for
-        // binary, {void, solid} for topology) before quantization — quantizing a
-        // physically-graded (n≈1.5) field straight to two levels throws away far
-        // more.
-        let (opt_exp, opt_coeff) =
-            if opts.binary || solid { (3.0, 1.0) } else { (eval_exp, eval_coeff) };
-        // SOLID mode lower bound is ersatz VOID (material removed), not a
-        // printability floor; everything else uses the printable band.
-        let floor = if solid { 1e-3 } else { (opts.floor_pct / 100.0).clamp(0.01, 0.5) };
-        let cap = if solid { 1.0 } else { (opts.cap_pct / 100.0).clamp(floor + 0.05, 1.0) };
-        let budget_pct = opts.budget_pct;
-        let (perimeters, wall_mm) = resolve_wall(opts.perimeters, opts.line_width);
-        let smooth_iters = (opts.smooth_iters as usize).min(60);
-        let n_bins = (opts.n_bins as usize).clamp(2, 4);
-
-        // Assemble + check before burning time. MULTI-LOAD (DESIGN §13): when
-        // load cases are registered, the FIRST is the primary (drives the cache
-        // + skin classification) and the rest are weighted extras; the optimizer
-        // minimizes the weighted-sum compliance. No cases ⇒ single-load via
-        // `self.bcs` (the byte-identical path).
-        let (grid, levels) = self.grid.as_ref().unwrap();
-        let primary_bcs: &[BcSpec] =
-            if self.load_cases.is_empty() { &self.bcs } else { &self.load_cases[0].0 };
-        // DESIGN §16 dec. 4: acceleration steps ARE optimized now. Each case's
-        // summed accel drives a MASS-ONLY assemble — remote masses (F = m·a) and
-        // the RBM load flag are realized, but the distributed self-weight FORCE
-        // is left out (empty vfrac) and recomputed from the LIVE density every
-        // SIMP iteration via `LoadSet::{primary,extra}_body`. No accel ⇒
-        // `mass_only_body` is None ⇒ the plain surface-load assembly, byte-
-        // identical to the pre-accel path.
-        let primary_accel =
-            if self.load_cases.is_empty() { self.accel } else { self.load_cases[0].2 };
-        let asm = assemble(
-            &self.mesh,
-            grid,
-            primary_bcs,
-            Self::mass_only_body(primary_accel, self.density),
-            &self.settings,
-        )
-        .map_err(err)?;
-        let report = check_problem(grid, &asm);
-        if !report.ok {
-            return Err(err("model is under-constrained — fix the setup first (run Check)"));
-        }
-        let mut load_set = filasim_core::simp::LoadSet {
-            primary_body: Self::opt_body_accel(primary_accel, self.density),
-            ..Default::default()
-        };
-        if !self.load_cases.is_empty() {
-            load_set.primary_weight = self.load_cases[0].1;
-            for (case_bcs, w, case_accel) in &self.load_cases[1..] {
-                let a = assemble(
-                    &self.mesh,
-                    grid,
-                    case_bcs,
-                    Self::mass_only_body(*case_accel, self.density),
-                    &self.settings,
-                )
-                .map_err(err)?;
-                if !check_problem(grid, &a).ok {
-                    return Err(err("a load case is under-constrained — fix the setup first (run Check)"));
-                }
-                load_set.extra.push((a.problem, *w));
-                load_set.extra_body.push(Self::opt_body_accel(*case_accel, self.density));
-            }
-        }
-        // DESIGN §16 dec. 10: a self-weight-loaded optimization compares designs
-        // that each carry their OWN true weight — surfaced with a fine-print note.
-        let has_self_weight = load_set.has_self_weight();
-        // DESIGN §20 dec. 5/7: the BC singularity exclusion, unioned over EVERY
-        // included step so the envelope scores one consistent cell set. Only the
-        // strength goal reads it (budget/match never build a criterion mask), so
-        // those paths stay byte-identical.
-        let bc_excl = if opts.goal == "strength" {
-            let sets: Vec<&[BcSpec]> = if self.load_cases.is_empty() {
-                vec![&self.bcs]
-            } else {
-                self.load_cases.iter().map(|(b, _, _)| b.as_slice()).collect()
-            };
-            self.bc_exclusion(grid, &sets)?
-        } else {
-            Vec::new()
-        };
-        let bc_excl_cells = bc_excl.iter().filter(|&&e| e).count();
-
-        let params = OptimizeParams {
-            // Budget = target mean INFILL density of the interior — the
-            // engine clamps it to the printable [floor, cap] band.
-            // §26: the frequency goal swaps the OBJECTIVE, not the budget — the
-            // mass constraint stays exactly what the user asked for.
-            objective: if opts.goal == "frequency" {
-                filasim_core::simp::Objective::MaxFundamental
-            } else {
-                filasim_core::simp::Objective::Compliance
-            },
-            budget: (budget_pct / 100.0).clamp(0.01, 1.0),
-            exponent: opt_exp,
-            coeff: opt_coeff,
-            floor,
-            cap,
-            wall_mm,
-            top_mm: (opts.top_bottom_layers.min(20) as f64
-                * opts.layer_height.clamp(0.04, 0.6))
-            .min(5.0),
-            bottom_mm: (opts.top_bottom_layers.min(20) as f64
-                * opts.layer_height.clamp(0.04, 0.6))
-            .min(5.0),
-            composite_skin: self.composite_skin,
-            symmetry: opts.symmetry.as_ref().and_then(|v| {
-                if v.len() == 4 && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) > 1e-12 {
-                    Some([v[0], v[1], v[2], v[3]])
-                } else {
-                    None
-                }
-            }),
-            // Minimum member size: clamp to a sane mm range; the core maps it
-            // to a filter radius and applies its own cell-radius bounds.
-            min_member_mm: opts.min_member_mm.clamp(0.0, 10.0),
-            // SOLID topology mode: material removal (no skin). The
-            // self-supporting overhang filter is available in every mode (in
-            // infill modes it shapes the dense regions; unsupported cells fall
-            // to the floor density instead of void).
-            solid_mode: solid,
-            retain_bc: opts.retain_bc,
-            self_support: opts.self_support,
-            overhang_deg: opts.overhang_deg.clamp(0.0, 90.0),
-            // Cap is a safety net; the change-based convergence criterion
-            // normally stops the loop earlier. Raised from 40 — complex parts
-            // can still be moving at 40.
-            max_iter: 80,
-            ..Default::default()
-        };
-
-        // ---- pipeline (core) ----
-        // The orchestration — goal-match budget secant, binning, the binned
-        // verification + uniform/solid reference solves, and region extraction —
-        // lives in filasim_core::pipeline::run_optimization. This adapter resolves
-        // params (above), marshals the per-iteration callback to JS, and
-        // serializes the outcome. The grid/mesh borrows are disjoint fields from
-        // the &mut solver_cache the pipeline takes.
-        let goal_match = opts.goal == "match" && !solid;
-        // Strength goal (§17): all three modes (dec. 7). Allowables are the
-        // material's solid strengths; graded knockdown happens per cell in the
-        // core (same Gibson–Ashby factor as the SF display, so "optimizer says
-        // SF 2.0" matches the plot). Target clamped inside the meaningful band
-        // (≥ SF_CAP would always be infeasible by construction).
-        let strength_goal = (opts.goal == "strength").then(|| filasim_core::pipeline::StrengthGoal {
-            target: opts.sf_target.clamp(1.0, 9.5),
-            spec: filasim_core::strength::StrengthSpec {
-                measure: filasim_core::strength::SfMeasure::parse(&opts.sf_measure)
-                    .unwrap_or(filasim_core::strength::SfMeasure::Both),
-                strength: self.strength,
-                strength_z: self.strength_z,
-                shear_z: self.shear_strength_z_eff(),
-            },
-        });
-        // Frequency goal (§26): maximize f1 at the user's budget. Force-free —
-        // only the PRIMARY case's supports enter (the modal design note §3 rule,
-        // reused verbatim), so extra load cases are silently irrelevant here and
-        // the UI says so. Remote point masses DO matter and are lumped from the
-        // BCs exactly as `modal_analysis` does, so a motor/battery mount drags
-        // the design the way it drags the real part.
-        let freq_spec = (opts.goal == "frequency").then(|| filasim_core::simp::FreqSpec {
-            density: self.density,
-            extra_mass: filasim_core::attach::point_mass_lumping(&self.mesh, grid, primary_bcs),
-            num_modes: 0, // module default
-            kappa: 0.0,   // module default
-        });
-        let ref_frac = (budget_pct / 100.0).clamp(params.floor, params.cap);
-        // Manual level override (binary {floor,1} or user densities): clamp,
-        // sort, dedup once here; the pipeline takes the list verbatim.
-        let levels_clean: Option<Vec<f64>> = opts.levels_pct.as_ref().and_then(|user| {
-            if user.is_empty() {
-                None
-            } else {
-                let mut l: Vec<f64> = user.iter().map(|&p| (p / 100.0).clamp(0.01, 1.0)).collect();
-                l.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                l.dedup_by(|a, b| (*a - *b).abs() < 0.005);
-                Some(l)
-            }
-        });
-        let cfg = filasim_core::pipeline::PipelineCfg {
-            eval: filasim_core::pipeline::EvalLaw { exp: eval_exp, coeff: eval_coeff },
-            goal_match,
-            strength: strength_goal,
-            freq: freq_spec.as_ref(),
-            ref_frac,
-            n_bins,
-            levels_pct: levels_clean.as_deref(),
-            smooth_iters,
-            bc_excl: &bc_excl,
-        };
-        let tris = &self.mesh.tris;
-        let max_iter = params.max_iter;
-        // Isosurface threshold for the live "shape emerging" preview.
-        const SKEL_DENSITY: f64 = 0.4;
-        let oc = filasim_core::pipeline::run_optimization(
-            &mut self.solver_cache,
-            grid,
-            *levels,
-            &asm.problem,
-            &self.settings,
-            &params,
-            &cfg,
-            &load_set,
-            |upd, x_phys, design_cells| {
-                let mut field: std::collections::HashMap<u32, f64> =
-                    std::collections::HashMap::with_capacity(design_cells.len());
-                for (k, &c) in design_cells.iter().enumerate() {
-                    field.insert(c, x_phys[k]);
-                }
-                // Inline vertex sampling (cannot call &self methods here).
-                let vd = sample_field_static(tris, grid, &field);
-                // Evolving dense-core isosurface on the CONTINUOUS filtered field
-                // (smooth level set; a per-cell binary indicator grows tent spikes
-                // wherever a single cell crosses the threshold).
-                let value = |ci: usize| field.get(&(ci as u32)).copied().unwrap_or(0.0);
-                let mut skel = extract_iso(grid, &value, SKEL_DENSITY);
-                taubin_smooth(&mut skel.positions, &skel.indices, 3);
-                let skel_density = sample_points_static(&skel.positions, grid, &field);
-                let json = serde_json::json!({
-                    "iteration": upd.progress.iteration,
-                    "maxIter": max_iter,
-                    "pass": upd.pass,
-                    "passes": upd.passes,
-                    "budgetNow": upd.budget,
-                    "compliance": upd.progress.compliance,
-                    // §26: the frequency arm solves no static case, so
-                    // `compliance` is 0 there and this is the live headline.
-                    "f1Hz": upd.progress.f1_hz,
-                    "massFrac": upd.progress.mass_frac,
-                    "meanInfill": upd.progress.mean_infill,
-                    "change": upd.progress.change,
-                    "meanChange": upd.progress.mean_change,
-                    "innerIters": upd.progress.inner_iters,
-                    "innerRes": upd.progress.inner_residual,
-                })
-                .to_string();
-                let args = js_sys::Array::of5(
-                    &JsValue::from_str(&json),
-                    &js_sys::Float32Array::from(vd.as_slice()),
-                    &js_sys::Float32Array::from(skel.positions.as_slice()),
-                    &js_sys::Uint32Array::from(skel.indices.as_slice()),
-                    &js_sys::Float32Array::from(skel_density.as_slice()),
-                );
-                let _ = progress.apply(&JsValue::NULL, &args);
-            },
-            |phase| {
-                use filasim_core::pipeline::PipelinePhase as P;
-                emit_phase(match phase {
-                    P::ReferenceSolve => serde_json::json!({"phase": "reference"}),
-                    P::Preflight => serde_json::json!({"phase": "preflight"}),
-                    P::SfEval => serde_json::json!({"phase": "sf_eval"}),
-                    P::OptimizePass { pass, passes } => {
-                        serde_json::json!({"phase": "optimize_pass", "pass": pass, "passes": passes})
-                    }
-                    P::Binning => serde_json::json!({"phase": "binning"}),
-                    P::VerifySolve => serde_json::json!({"phase": "verify"}),
-                    P::UniformSolve => serde_json::json!({"phase": "uniform"}),
-                    P::SolidSolve => serde_json::json!({"phase": "solid_ref"}),
-                    P::StressRecovery => serde_json::json!({"phase": "stress"}),
-                    P::Regions => serde_json::json!({"phase": "regions"}),
-                    P::Smoothing => serde_json::json!({"phase": "smoothing"}),
-                });
-            },
-        )
-        .map_err(err)?;
-        // Everything after the pipeline (summary, stress eps, baseline stashes,
-        // and the worker's region/vertex-buffer collection once this returns).
-        emit_phase(serde_json::json!({"phase": "finalize"}));
-
-        // ---- mass + summary (gram conversion needs the material density) ----
-        let cell_vol = grid.h * grid.h * grid.h;
-        let grams =
-            |infill_vol: f64| (oc.vol_skin + oc.sum_f + infill_vol) * cell_vol * self.density * 1e6;
-        let mass_part = grams(oc.infill_vol_binned);
-        let mass_solid = grams(oc.w_sum);
-        let n_solid = oc.vol_skin + oc.sum_f + oc.w_sum;
-        let mass_frac = (oc.vol_skin + oc.sum_f + oc.infill_vol_binned) / n_solid;
-
-        let bin_counts: Vec<usize> = (0..oc.centers.len())
-            .map(|c| oc.bins.iter().filter(|&&b| b as usize == c).count())
-            .collect();
-        let mut summary_v = serde_json::json!({
-            "iterations": oc.total_iters,
-            "converged": oc.design_converged,
-            "bins": oc.centers.iter().zip(&bin_counts).map(|(&d, &n)| serde_json::json!({
-                "density": d, "cells": n,
-            })).collect::<Vec<_>>(),
-            "baseDensity": oc.centers[0],
-            "regionCount": oc.regions.len(),
-            "massGrams": mass_part,
-            "massSolidGrams": mass_solid,
-            "massFrac": mass_frac,
-            // Achieved mean infill of the binned layout — the uniform-print
-            // percentage the comparison card references ("vs X% uniform").
-            "meanInfill": oc.mean_binned,
-            // Requested budget after printable-floor/cap clamping.
-            "targetInfill": oc.effective_budget,
-            "stiffnessVsSolid": oc.c_solid / oc.c_binned,
-            "gainVsUniform": oc.c_uniform / oc.c_binned - 1.0,
-            "maxDisplacement": oc.max_disp,
-            // Max |u| of the equal-mass uniform + fully-solid baseline solves,
-            // for the Results-view provenance card. Baselines are stashed (and
-            // selectable) for infill modes only — see the stash block below.
-            "uniformMaxDisp": oc.max_disp_uniform,
-            "solidMaxDisp": oc.max_disp_solid,
-            "hasBaselines": !solid,
-            // DESIGN §16 dec. 10: with acceleration active every design carries
-            // its OWN self-weight (the fully-solid baseline is heavier and sags
-            // more) — the comparison card shows a fine-print note.
-            "selfWeight": has_self_weight,
-            "binary": opts.binary,
-            "solid": solid,
-            "goal": if goal_match {
-                "match"
-            } else if strength_goal.is_some() {
-                "strength"
-            } else if freq_spec.is_some() {
-                "frequency"
-            } else {
-                "budget"
-            },
-            "passes": oc.pass_trace.len(),
-        });
-        if freq_spec.is_some() {
-            // Frequency summary (§26). `f1Hz` is the DELIVERED (binned) number —
-            // the continuous field it came from is not printable, so reporting
-            // that one would overstate the result. `f1UniformHz` is the same
-            // mass spent as plain uniform infill: the only honest way to read
-            // the gain, and it is quoted even when negative.
-            let o = summary_v.as_object_mut().unwrap();
-            o.insert("f1Hz".into(), serde_json::json!(oc.f1_binned));
-            o.insert("f1UniformHz".into(), serde_json::json!(oc.f1_uniform));
-            o.insert("f1DesignHz".into(), serde_json::json!(oc.f1_design));
-            o.insert(
-                "f1GainVsUniform".into(),
-                serde_json::json!(if oc.f1_uniform > 0.0 {
-                    oc.f1_binned / oc.f1_uniform - 1.0
-                } else {
-                    0.0
-                }),
-            );
-            // Quantization loss: how much of the optimizer's gain binning gave
-            // back. Large ⇒ the design wanted a grading the level count can't
-            // express, and more bins would help.
-            o.insert(
-                "f1BinningLoss".into(),
-                serde_json::json!(if oc.f1_design > 0.0 {
-                    1.0 - oc.f1_binned / oc.f1_design
-                } else {
-                    0.0
-                }),
-            );
-            // §26 / modal design note §3: the eigenproblem is force-free and
-            // takes ONE support set. Extra load cases contributed nothing, and
-            // silently ignoring them would be the wrong kind of quiet.
-            o.insert(
-                "f1IgnoredLoadCases".into(),
-                serde_json::json!(self.load_cases.len().saturating_sub(1)),
-            );
-        }
-        if let Some(sg) = &strength_goal {
-            // Strength summary (§17): target vs achieved, the pre-flight's
-            // best-achievable ceiling, and the binding-region diagnosis the
-            // infeasibility banner narrates (dec. 6).
-            let o = summary_v.as_object_mut().unwrap();
-            o.insert("sfTarget".into(), serde_json::json!(sg.target));
-            o.insert("sfAchieved".into(), serde_json::json!(oc.sf_crit));
-            o.insert("sfBest".into(), serde_json::json!(oc.sf_crit_cap));
-            o.insert("sfFeasible".into(), serde_json::json!(oc.sf_feasible));
-            o.insert(
-                "sfMeasure".into(),
-                serde_json::json!(match sg.spec.measure {
-                    filasim_core::strength::SfMeasure::Material => "material",
-                    filasim_core::strength::SfMeasure::Layer => "layer",
-                    filasim_core::strength::SfMeasure::Both => "both",
-                }),
-            );
-            o.insert("sfPerStep".into(), serde_json::json!(oc.sf_per_step));
-            o.insert("bindingCellCount".into(), serde_json::json!(oc.binding_cells.len()));
-            o.insert("bindingSkinShare".into(), serde_json::json!(oc.binding_skin_share));
-            // §20 dec. 5/7: how much the criterion stopped scoring, so the
-            // exclusion is never silent.
-            o.insert("bcExcludedCells".into(), serde_json::json!(bc_excl_cells));
-            o.insert(
-                "sfTrace".into(),
-                serde_json::json!(oc.sf_trace
-                    .iter()
-                    .map(|&(b, sf)| serde_json::json!({"budget": b, "sf": sf}))
-                    .collect::<Vec<_>>()),
-            );
-        }
-        if goal_match {
-            let o = summary_v.as_object_mut().unwrap();
-            o.insert("refUniformPct".into(), serde_json::json!(ref_frac * 100.0));
-            o.insert("targetCompliance".into(), serde_json::json!(oc.c_target));
-            o.insert("achievedCompliance".into(), serde_json::json!(oc.c_binned));
-            o.insert("matchDeviation".into(), serde_json::json!(oc.c_binned / oc.c_target - 1.0));
-            // Mass of the uniform reference print (same skin, ref% interior).
-            o.insert(
-                "massUniformRefGrams".into(),
-                serde_json::json!(grams(ref_frac * oc.design_cells.len() as f64)),
-            );
-            o.insert(
-                "passTrace".into(),
-                serde_json::json!(oc.pass_trace
-                    .iter()
-                    .map(|&(b, c)| serde_json::json!({"budget": b, "compliance": c}))
-                    .collect::<Vec<_>>()),
-            );
-        }
-        let summary = summary_v.to_string();
-
-        // ---- deformed-view Solution + stress eps ----
-        let (mx, my, mz) = (grid.nx + 1, grid.ny + 1, grid.nz + 1);
-        self.solution_eps = Some(oc.solution_eps);
-        // Keep the optimized stiffness field for the per-step Results roster: it
-        // survives load-step changes so solve_optimized can re-evaluate this one
-        // design under every load step (DESIGN §13).
-        self.opt_eps = self.solution_eps.clone();
-        self.solution = Some(Solution {
-            u: oc.u_binned.iter().map(|&v| v as f32).collect(),
-            mx,
-            my,
-            mz,
-            h: grid.h,
-            origin: grid.origin,
-            active: active_nodes(grid),
-            // The optimizer's outer count of the final pass (what the progress UI
-            // reports); residual/converged are the binned verification solve's.
-            iterations: oc.design_iters,
-            rel_residual: oc.verify_residual,
-            converged: oc.verify_converged,
-            residuals: Vec::new(),
-        });
-
-        // ---- stash the equal-mass uniform + solid baseline solutions ----
-        // The pipeline already solved these for the comparison card and we now
-        // keep their displacement fields (otherwise discarded). Stashing them
-        // here lets the Results view switch to them instantly (same grid, so a
-        // stash is just the u vector + its eps). Infill modes only: in solid
-        // (Part Topo) mode the baselines live on the full envelope, not the
-        // carved body, so they would be misleading — drop any stale ones.
-        // The optimized solution itself is stashed by the caller (stash_result).
-        if !solid {
-            let active = active_nodes(grid);
-            let (gh, gorigin) = (grid.h, grid.origin);
-            let mk = |u: &[f64], eps: &[f32]| StashedResult {
-                sol: Solution {
-                    u: u.iter().map(|&v| v as f32).collect(),
-                    mx,
-                    my,
-                    mz,
-                    h: gh,
-                    origin: gorigin,
-                    active: active.clone(),
-                    iterations: 0,
-                    rel_residual: 0.0,
-                    converged: true,
-                    residuals: Vec::new(),
-                },
-                eps: Some(eps.to_vec()),
-            };
-            self.results.insert("uniform".into(), mk(&oc.u_uniform, &oc.eps_uniform));
-            self.results.insert("solid".into(), mk(&oc.u_solid, &oc.eps_solid));
-        } else {
-            self.results.remove("uniform");
-            self.results.remove("solid");
-        }
-
-        // ---- store the optimization result ----
-        let mut field: std::collections::HashMap<u32, f64> = Default::default();
-        for (i, &c) in oc.design_cells.iter().enumerate() {
-            field.insert(c, oc.x_binned[i]);
-        }
-        self.opt = Some(OptOutput {
-            regions: oc.regions,
-            regions_raw: oc.regions_raw,
-            base_density: oc.centers[0],
-            cell_density: field,
-            design_cells: oc.design_cells,
-            x_cont: oc.x_cont,
-            perimeters,
-            top_bottom_layers: opts.top_bottom_layers.min(20),
-            solid_pattern: opts.solid_pattern.clone(),
-            summary: summary.clone(),
-            solid,
-            anchor_cells: oc.skin_cells,
-            iso_threshold: 0.5,
-            bins: oc.bins,
-            centers: oc.centers,
-            x_binned: oc.x_binned.iter().map(|&x| x as f32).collect(),
-            wall_mm,
-            tb_mm: params.top_mm,
-            eval_exp,
-            eval_coeff,
-            smooth_iters: smooth_iters as u32,
-            binary: opts.binary,
-        });
-        Ok(summary)
+        self.optimize_with(opts_json, &JsSink(progress))
     }
 
     /// Re-apply constrained smoothing to the extracted regions (live preview
@@ -3341,6 +3381,12 @@ impl Model {
                 None => (factor, None),
             };
         let mat: &[f32] = factor;
+        // WHICH MATERIAL each cell is, for the surface-recovery patch gate.
+        // Always the occupancy-free share, whatever the `material_stress`
+        // display toggle says: a half-covered cut cell is the same material as
+        // the full cell beside it, and gating on the occupancy-scaled eps would
+        // cut every cut cell off from its own interior.
+        let mat_id = material_factor(grid, eps);
         // DESIGN §21 / F1: the occupancy decoupling is DIRECTIONAL — the
         // in-plane block of a cut cell keeps the 1/occ, the traction on the
         // cut face does not (see `stress::decouple_traction`). Needs the cut
@@ -3410,30 +3456,56 @@ impl Model {
         // reported number would disagree for a display reason, which is exactly
         // the confusion these kinds exist to remove. The plain `sf`/`sfm`/`sfz`
         // fields stay raw and unmasked: they keep showing the clamp hotspot.
-        let criterion = |cells: Vec<f32>, this: &Self| -> Vec<f32> {
+        let criterion = |cells: Vec<f32>, measure: filasim_core::strength::SfMeasure, this: &Self| -> Vec<f32> {
             let excl = this.bc_exclusion_live();
             let excl = if excl.len() == cells.len() { excl } else { Vec::new() };
             let mask = filasim_core::strength::criterion_mask(grid, &[], &[], false, &excl);
-            filasim_core::strength::smooth_masked(grid, &cells, &mask)
+            let mut sm = filasim_core::strength::smooth_masked(grid, &cells, &mask);
+            let spec = filasim_core::strength::StrengthSpec {
+                measure,
+                strength: this.strength,
+                strength_z: this.strength_z,
+                shear_z: this.shear_strength_z_eff(),
+            };
+            this.lower_to_surface(grid, &sol.u, &mask, &spec, &mut sm);
+            sm
         };
         // F3 / surface recovery: the `…x` CRITERION fields are excluded on
         // purpose — they must stay exactly the field the reported number is
         // computed from (§20 dec. 7), and that number comes from the core
-        // `sf_cells` path, which does its own masked smoothing.
+        // `sf_cells` path, which does its own masked smoothing and surface reading.
+        // The patch is restricted to cells of the same MATERIAL as the boundary
+        // cell (`mat` = the per-cell stiffness share). On an as-printed part the
+        // skin→infill step is a real discontinuity — extrapolating a degree-1
+        // fit across it paints plateaus instead of a gradient and inflates the
+        // peak. A homogeneous (solid) field is unaffected: every cell matches.
         let recover = |c: Vec<f32>, _this: &Self| -> Vec<f32> {
-            if recover_on && !matches!(kind, "sfx" | "sfmx" | "sfzx") {
-                recover_surface(grid, &c)
+            let mut c = if recover_on && !matches!(kind, "sfx" | "sfmx" | "sfzx") {
+                recover_surface_material(grid, &c, Some(&mat_id))
             } else {
                 c
+            };
+            // A safety factor is capped at SF_CAP before any of this; the fit
+            // and the nodal average that follow can carry a cell a float hair
+            // past it (measured: 10.000116 on 168 of 88 428 vertices). Put it
+            // back inside its own documented range — the cap is a contract the
+            // legend and the readouts are written against.
+            if kind.starts_with("sf") {
+                for v in c.iter_mut() {
+                    if v.is_finite() {
+                        *v = v.min(SF_CAP).max(0.0);
+                    }
+                }
             }
+            c
         };
         Ok(recover(match kind {
             "sfm" => sf_material(),
             "sfz" => sf_layer()?,
             "sf" => sf_worst()?,
-            "sfmx" => criterion(sf_material(), self),
-            "sfzx" => criterion(sf_layer()?, self),
-            "sfx" => criterion(sf_worst()?, self),
+            "sfmx" => criterion(sf_material(), filasim_core::strength::SfMeasure::Material, self),
+            "sfzx" => criterion(sf_layer()?, filasim_core::strength::SfMeasure::Layer, self),
+            "sfx" => criterion(sf_worst()?, filasim_core::strength::SfMeasure::Both, self),
             _ => {
                 let k = FieldKind::parse(kind).ok_or_else(|| err("unknown result field"))?;
                 cell_field_cut(
@@ -3521,6 +3593,116 @@ impl Model {
         Ok(out)
     }
 
+    /// DESIGN §27.6 — the WHOLE-MODEL surface reading: stress computed on the
+    /// part's own CAD triangles with `σ·n = 0` imposed, one value per soup
+    /// vertex (3 per triangle), exactly the layout `result_field` returns so the
+    /// renderer needs no new path.
+    ///
+    /// Where it is BLANK, and why each case has to be:
+    ///
+    /// * elements the shell could not read (slivers, no fully-active support at
+    ///   depth) — a renormalized guess there is how the whole method goes wrong;
+    /// * every triangle attached to a load or support, plus the §17/§20 BC
+    ///   singularity zone around a rigid one. The closure is `σ·n = 0`, which is
+    ///   exactly false where a traction or a reaction is applied. A pressure
+    ///   face could in principle be projected onto its known traction, but a
+    ///   support's is a REACTION, not an input, so there is no honest value —
+    ///   one rule for both, and it is the mask-grey the criterion fields already
+    ///   use.
+    ///
+    /// Smoothing follows the global `smooth_stress` toggle, through
+    /// `surfshell::smooth_to_corners`: area-weighted at shared vertices, but
+    /// never across a CAD feature edge, where the stress genuinely jumps.
+    ///
+    /// Recomputed per call rather than cached — the same discipline
+    /// `result_field` follows (it re-derives its cell field every time), and the
+    /// element TENSOR is what costs, so all three quantities come from one pass.
+    pub fn surface_field(&self, kind: &str) -> Result<Vec<f32>, JsValue> {
+        use filasim_core::surfshell as sh;
+        let (grid, _eps, _eigen) = self.solution_grid()?;
+        let sol = self
+            .solution
+            .as_ref()
+            .ok_or_else(|| err("no solution — run Solve first"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("the live result is not on the analysis grid"));
+        }
+        let opts = sh::ShellOpts::new(
+            self.settings.e0,
+            self.settings.nu,
+            Some(filasim_core::strength::StrengthSpec {
+                measure: filasim_core::strength::SfMeasure::Both,
+                strength: self.strength,
+                strength_z: self.strength_z,
+                shear_z: self.shear_strength_z_eff(),
+            }),
+        );
+        let active = filasim_core::solve::active_nodes(grid);
+        let mut field = sh::shell_stress(grid, &sol.u, &active, &self.mesh.tris, &opts);
+
+        // Triangles carrying a BC, plus the singularity zone around the rigid
+        // ones. `bcs[i].tris` index the working mesh directly, so membership is
+        // exact — no geometric radius needed for the patch itself.
+        let mut masked = vec![false; self.mesh.tris.len()];
+        for bc in &self.bcs {
+            for &t in &bc.tris {
+                if let Some(m) = masked.get_mut(t as usize) {
+                    *m = true;
+                }
+            }
+        }
+        let excl = self.bc_exclusion(grid, &[&self.bcs]).unwrap_or_default();
+        if !excl.is_empty() {
+            for (i, t) in self.mesh.tris.iter().enumerate() {
+                if masked[i] {
+                    continue;
+                }
+                let c = [
+                    ((t[0] + t[3] + t[6]) as f64) / 3.0,
+                    ((t[1] + t[4] + t[7]) as f64) / 3.0,
+                    ((t[2] + t[5] + t[8]) as f64) / 3.0,
+                ];
+                let idx = |d: usize, n: usize| -> Option<usize> {
+                    let f = ((c[d] - grid.origin[d]) / grid.h).floor();
+                    (f >= 0.0 && (f as usize) < n).then_some(f as usize)
+                };
+                if let (Some(cx), Some(cy), Some(cz)) =
+                    (idx(0, grid.nx), idx(1, grid.ny), idx(2, grid.nz))
+                {
+                    masked[i] = excl[(cz * grid.ny + cy) * grid.nx + cx];
+                }
+            }
+        }
+
+        // Retire the masked elements BEFORE anything averages, not after. A
+        // support carries a singular stress; leaving it in the smoothing pool
+        // and blanking it afterwards lets it drag its neighbours up while
+        // itself vanishing — the peak then grows under smoothing, which is
+        // impossible for an average (σ₁ is convex, so σ₁(mean) ≤ max σ₁) and is
+        // therefore a reliable tell. `refine_field` states the same invariant
+        // for cells; this is it on the surface.
+        for (i, &m) in masked.iter().enumerate() {
+            if m {
+                field.tris[i] = sh::ShellTri {
+                    sigma: [f32::NAN; 6],
+                    area: 0.0,
+                    normal: [0.0; 3],
+                    ok: false,
+                };
+            }
+        }
+
+        let k = normalize_surface_kind(kind);
+        Ok(if self.smooth_stress {
+            let corners = sh::smooth_to_corners(&self.mesh.tris, &field, sh::CREASE_COS);
+            sh::corner_values(&corners, k, &opts)
+        } else {
+            // Flat: one constant-strain element, one value, repeated per corner.
+            let per = field.values(k, &opts);
+            per.iter().flat_map(|&v| [v, v, v]).collect()
+        })
+    }
+
     /// Support reaction forces + moments of the current ANALYSIS solution:
     /// a JSON array with one entry per current BC, in `bcs` order — `null`
     /// for loads, else `{ force:[N;3], moment:[N·mm;3], centroid:[mm;3],
@@ -3534,41 +3716,10 @@ impl Model {
     /// difference only shifts the self-weight share of the cells touching a
     /// fixed patch.
     pub fn reaction_forces(&self) -> Result<String, JsValue> {
-        let sol =
-            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
-        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
-        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
-            return Err(err("reaction forces need an analysis solve on the current grid"));
-        }
-        let asm =
-            assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
-                .map_err(err)?;
-        // `solution_eps` stores the TOTAL material share (see solve_printed);
-        // recover the solid share by subtracting the TI infill weights, the
-        // same split the stress readback does.
-        let total: &[f32] = self.solution_eps.as_deref().unwrap_or(&grid.scale);
-        let solid_owned;
-        let (eps_solid, ti): (&[f32], Option<(&[f32], &filasim_core::ti::TiRatios)>) =
-            match &self.solution_ti {
-                Some((ti_eps, ratios)) if ti_eps.len() == grid.cell_count() => {
-                    solid_owned = total
-                        .iter()
-                        .zip(ti_eps)
-                        .map(|(t, i)| (t - i).max(0.0))
-                        .collect::<Vec<f32>>();
-                    (&solid_owned, Some((ti_eps.as_slice(), ratios)))
-                }
-                _ => (total, None),
-            };
-        let reactions = filasim_core::reaction::support_reactions(
-            grid,
-            &self.bcs,
-            &asm,
-            &sol.u,
-            eps_solid,
-            ti,
-            &self.settings,
-        );
+        let reactions = self.with_solved_material(|grid, u, eps, ti, cut| {
+            let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+            Ok(filasim_core::reaction::support_reactions(grid, &self.bcs, &asm, u, eps, ti, cut, &self.settings))
+        })?;
         let items: Vec<serde_json::Value> = reactions
             .iter()
             .map(|r| match r {
@@ -3582,6 +3733,121 @@ impl Model {
             })
             .collect();
         Ok(serde_json::Value::Array(items).to_string())
+    }
+
+    /// Stiffness of the current ANALYSIS solution as seen by each applied load:
+    /// a JSON object `{ complianceNmm, strainEnergyNmm, loads: [...] }`. One
+    /// `loads` entry per current BC in `bcs` order — `null` for supports.
+    /// For a load: its resultant force (N) and moment about the mean node
+    /// (N·mm), the WORK it does on the solution `w = Σ f·u` (N·mm), the
+    /// force-weighted mean displacement (mm), the peak displacement among its
+    /// nodes, and the equivalent stiffness `k = |F|² / w` (N/mm; for a pure
+    /// couple `|M|² / w`, N·mm/rad). For a single load `w = F·δ`, so `k` is the
+    /// familiar F/δ along the load. `compliance` is the work of ALL forces
+    /// (loads + self-weight): 2 × strain energy.
+    pub fn load_stiffness(&self) -> Result<String, JsValue> {
+        let sol =
+            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("load stiffness needs an analysis solve on the current grid"));
+        }
+        let asm =
+            assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
+                .map_err(err)?;
+        let (mx, my) = (grid.nx + 1, grid.ny + 1);
+        let h = grid.h;
+        let node_pos = |n: u32| -> [f64; 3] {
+            let n = n as usize;
+            [
+                grid.origin[0] + (n % mx) as f64 * h,
+                grid.origin[1] + ((n / mx) % my) as f64 * h,
+                grid.origin[2] + (n / (mx * my)) as f64 * h,
+            ]
+        };
+        let un = |n: u32| -> [f64; 3] {
+            let i = 3 * n as usize;
+            [sol.u[i] as f64, sol.u[i + 1] as f64, sol.u[i + 2] as f64]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let norm = |a: [f64; 3]| dot(a, a).sqrt();
+
+        let mut compliance = 0.0f64;
+        for &(n, f) in &asm.problem.forces {
+            compliance += dot(f, un(n));
+        }
+        let mut loads: Vec<serde_json::Value> = Vec::with_capacity(self.bcs.len());
+        for (bi, bc) in self.bcs.iter().enumerate() {
+            if filasim_core::reaction::is_support(&bc.kind) {
+                loads.push(serde_json::Value::Null);
+                continue;
+            }
+            let fs = &asm.problem.forces[asm.bc_forces[bi].clone()];
+            if fs.is_empty() {
+                loads.push(serde_json::Value::Null);
+                continue;
+            }
+            let (mut f_sum, mut work, mut umax) = ([0.0f64; 3], 0.0f64, 0.0f64);
+            let mut c = [0.0f64; 3];
+            let mut wsum_u = [0.0f64; 3];
+            let mut wabs = 0.0f64;
+            for &(n, f) in fs {
+                let u = un(n);
+                work += dot(f, u);
+                umax = umax.max(norm(u));
+                let a = norm(f);
+                for d in 0..3 {
+                    f_sum[d] += f[d];
+                    c[d] += node_pos(n)[d];
+                    wsum_u[d] += a * u[d];
+                }
+                wabs += a;
+            }
+            c = [c[0] / fs.len() as f64, c[1] / fs.len() as f64, c[2] / fs.len() as f64];
+            let mut m = [0.0f64; 3];
+            for &(n, f) in fs {
+                let r = {
+                    let p = node_pos(n);
+                    [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+                };
+                m[0] += r[1] * f[2] - r[2] * f[1];
+                m[1] += r[2] * f[0] - r[0] * f[2];
+                m[2] += r[0] * f[1] - r[1] * f[0];
+            }
+            let (fm, mm) = (norm(f_sum), norm(m));
+            let mean_u = if wabs > 0.0 {
+                [wsum_u[0] / wabs, wsum_u[1] / wabs, wsum_u[2] / wabs]
+            } else {
+                [0.0; 3]
+            };
+            // A pure couple has ~no resultant force; judge "force" against the
+            // largest nodal force so rounding noise doesn't select it.
+            let force_like = fm > 1e-6 * (wabs.max(1e-300));
+            let (k, k_kind) = if work > 0.0 && force_like {
+                (fm * fm / work, "N/mm")
+            } else if work > 0.0 && mm > 0.0 {
+                (mm * mm / work, "N·mm/rad")
+            } else {
+                (f64::NAN, "n/a")
+            };
+            loads.push(serde_json::json!({
+                "forceN": f_sum,
+                "forceMagnitudeN": fm,
+                "momentNmm": m,
+                "momentMagnitudeNmm": mm,
+                "workNmm": work,
+                "meanDisplacementMm": mean_u,
+                "maxDisplacementMm": umax,
+                "stiffness": k,
+                "stiffnessUnit": k_kind,
+            }));
+        }
+        Ok(serde_json::json!({
+            "complianceNmm": compliance,
+            "strainEnergyNmm": 0.5 * compliance,
+            "loads": loads,
+        })
+        .to_string())
     }
 
     /// The exclusion a `…x` criterion field greys, or empty for every other
@@ -3717,6 +3983,1256 @@ impl Model {
         Ok(out)
     }
 
+    // ---- DESIGN §27: local refinement (voxel submodeling at a picked point) ----
+
+    /// Plan a refinement box WITHOUT touching the mesh — the live cell estimate
+    /// the card shows before anything is voxelized, so an over-cap request is
+    /// refused with the two fixes named instead of being attempted.
+    /// JSON: `{ lo, hi, h, cells, overCap }`.
+    pub fn refine_plan(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        half_cells: u32,
+        refine: u32,
+        cell_cap: u32,
+    ) -> Result<String, JsValue> {
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid — run Solve first"))?;
+        let p = filasim_core::submodel::plan(
+            grid,
+            [x, y, z],
+            half_cells.max(1) as usize,
+            refine.max(1) as usize,
+        )
+        .map_err(err)?;
+        Ok(serde_json::json!({
+            "lo": p.lo,
+            "hi": p.hi,
+            "h": p.h,
+            "cells": p.cells,
+            "overCap": p.cells > cell_cap as usize,
+            "cellCap": cell_cap,
+        })
+        .to_string())
+    }
+
+    /// Run a local refinement around a picked point (DESIGN §27).
+    ///
+    /// Two solves on one sub grid — walls re-derived (the headline) and the
+    /// parent's material inherited (the attribution + the face diagnostic) —
+    /// except on a solid model, where the two coincide and only one runs.
+    /// The result is kept for `refine_hull`/`refine_field` until anything
+    /// invalidates it; it is a READING, never a stashed result.
+    pub fn local_refine(&mut self, opts_json: &str) -> Result<String, JsValue> {
+        use filasim_core::submodel as sm;
+        let o: RefineOpts = serde_json::from_str(opts_json).map_err(err)?;
+        // §28.6: every refine card says whether the grid resolves the gaps in
+        // its box (cached per grid after the first call).
+        if self.solution.is_some() {
+            self.ensure_gap_scan()?;
+        }
+        let sol = self
+            .solution
+            .as_ref()
+            .ok_or_else(|| err("no solution — run Solve first"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("the live result is not on the analysis grid"));
+        }
+        // §27 dec. 5: the print structure the re-derive run rebuilds. Absent =
+        // a solid (CAD-ideal) result, where both modes coincide.
+        let printed = o.printed.as_ref().map(|p| {
+            let (_, wall_mm) = resolve_wall(p.perimeters, p.line_width);
+            sm::PrintedSpec {
+                wall_mm,
+                tb_mm: (p.top_bottom_layers.min(20) as f64
+                    * p.layer_height.clamp(0.04, 0.6))
+                .min(5.0),
+                infill: (p.infill_pct / 100.0).clamp(0.01, 1.0),
+                exponent: p.exponent.clamp(1.0, 3.5),
+                coeff: p.coeff.clamp(0.05, 2.0),
+                composite_skin: self.composite_skin,
+                ti: p.anisotropic.then(|| {
+                    p.ti_ratios.map_or(filasim_core::ti::CUBIC, Into::into)
+                }),
+            }
+        });
+        let mode = RefineMode::parse(&o.mode);
+        let half_cells = o.half_cells.max(1) as usize;
+        let refine = o.refine.max(1) as usize;
+        let center = [o.x, o.y, o.z];
+
+        // The box is decided identically in every mode, so two readings of the
+        // same click cover the same region of space and stay comparable.
+        let plan = sm::plan(grid, center, half_cells, refine).map_err(err)?;
+
+        // §28: a Solid result read by the voxel method goes through the deep
+        // probe — A1eq on the box surface, the resolution gate, one nested box.
+        if mode == RefineMode::Voxel && printed.is_none() && o.deep.unwrap_or(true) {
+            let pending = self.refine_pending_surface.take();
+            return self.deep_refine(&o, plan, pending);
+        }
+        self.refine_pending_surface = None;
+
+        let (head, inherit) = if mode.solves() {
+            let req = sm::RefineRequest {
+                mesh: &self.mesh,
+                global: grid,
+                u_global: &sol.u,
+                eps_global: self.solution_eps.as_deref(),
+                bcs: &self.bcs,
+                settings: &self.settings,
+                accel: self.accel,
+                density: self.density,
+                printed,
+                center,
+                half_cells,
+                refine,
+                cell_cap: o.cell_cap as usize,
+            };
+            let (_, head, inherit) = sm::refine(&req).map_err(err)?;
+            (Some(head), inherit)
+        } else {
+            (None, None)
+        };
+
+        let shell = mode.shells().then(|| self.build_shell(&plan, head.as_ref())).transpose()?;
+        let report =
+            self.refine_report(mode, &plan, head.as_ref(), inherit.as_ref(), shell.as_ref(), &o.kind)?;
+        self.refine = Some(RefineState { plan, head, shell, deep: None });
+        Ok(report)
+    }
+
+    /// CAD face (dense id) of every working-mesh triangle for a STEP import —
+    /// the face ids meshStep's `faceOfTri` densifies to — or the segmentation
+    /// patches of a mesh import (crease detection only).
+    fn work_faces(&self) -> Vec<u32> {
+        match &self.cad_face_of_orig {
+            Some(fot) => self.parents.iter().map(|&p| fot[p as usize]).collect(),
+            None => self.seg.patch_of_tri.clone(),
+        }
+    }
+
+    fn refine_strength_spec(&self) -> filasim_core::strength::StrengthSpec {
+        filasim_core::strength::StrengthSpec {
+            measure: filasim_core::strength::SfMeasure::Both,
+            strength: self.strength,
+            strength_z: self.strength_z,
+            shear_z: self.shear_strength_z_eff(),
+        }
+    }
+
+    /// Hand over a re-tessellation of the part for the next deep probe
+    /// (DESIGN §28 dec. 9): indexed positions in the ANALYSIS frame, and a
+    /// dense CAD face id per triangle (the import's numbering). Must cover the
+    /// whole part — the box voxelizes it with the same winding-number test as
+    /// the global grid.
+    pub fn set_refine_surface(
+        &mut self,
+        positions: &[f32],
+        indices: &[u32],
+        face_of_tri: &[u32],
+    ) -> Result<(), JsValue> {
+        if self.cad_face_of_orig.is_none() {
+            return Err(err("re-tessellation needs a STEP import"));
+        }
+        let nv = positions.len() / 3;
+        let nt = indices.len() / 3;
+        if positions.len() % 3 != 0 || indices.len() % 3 != 0 || nt == 0 {
+            return Err(err("positions/indices must be xyz / triangle triples"));
+        }
+        if face_of_tri.len() != nt {
+            return Err(err("face_of_tri length must equal the triangle count"));
+        }
+        let nf = self.cad_face_of_orig.as_ref().map_or(0, |f| f.iter().copied().max().map_or(0, |m| m as usize + 1));
+        if face_of_tri.iter().any(|&f| f as usize >= nf) {
+            return Err(err("face ids do not belong to this import"));
+        }
+        let mut tris = Vec::with_capacity(nt);
+        for t in indices.chunks_exact(3) {
+            let mut tri = [0f32; 9];
+            for (k, &v) in t.iter().enumerate() {
+                let v = v as usize;
+                if v >= nv {
+                    return Err(err("index out of range"));
+                }
+                tri[3 * k..3 * k + 3].copy_from_slice(&positions[3 * v..3 * v + 3]);
+            }
+            tris.push(tri);
+        }
+        self.refine_pending_surface = Some(BoxSurfaceMesh {
+            mesh: TriMesh::from_triangles(tris),
+            face: face_of_tri.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// Drop a pending re-tessellation without probing.
+    pub fn clear_refine_surface(&mut self) {
+        self.refine_pending_surface = None;
+    }
+
+    /// DESIGN §28 dec. 8: the per-face meshStep overrides a probe at this
+    /// point needs, priced from the working mesh alone (no solve). JSON array
+    /// of `{ face, rhoMm, hTarget, normalDev, maxEdge }` — `face` the dense
+    /// CAD face id; empty for a mesh import or when no face needs it.
+    pub fn refine_retess_request(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        half_cells: u32,
+        refine: u32,
+        normal_dev_deg: f64,
+        max_edge: f64,
+    ) -> Result<String, JsValue> {
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid — run Solve first"))?;
+        if self.cad_face_of_orig.is_none() {
+            return Ok("[]".into());
+        }
+        let plan = filasim_core::submodel::plan(
+            grid,
+            [x, y, z],
+            half_cells.max(1) as usize,
+            refine.max(1) as usize,
+        )
+        .map_err(err)?;
+        let faces = self.work_faces();
+        let req = filasim_core::deepprobe::retess_request(
+            &self.mesh,
+            &faces,
+            &plan,
+            filasim_core::deepprobe::GATE_CELLS,
+            normal_dev_deg,
+            max_edge,
+        );
+        Ok(serde_json::Value::Array(
+            req.iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "face": o.face,
+                        "rhoMm": o.rho_mm,
+                        "hTarget": o.h_target,
+                        "normalDev": o.normal_dev_deg,
+                        "maxEdge": o.max_edge,
+                    })
+                })
+                .collect(),
+        )
+        .to_string())
+    }
+
+    /// The §28 deep probe: first box, A1eq, gate, nested box, A1eq — on the
+    /// re-tessellated surface when one was handed over and its BCs carry over.
+    fn deep_refine(
+        &mut self,
+        o: &RefineOpts,
+        plan0: filasim_core::submodel::BoxPlan,
+        pending: Option<BoxSurfaceMesh>,
+    ) -> Result<String, JsValue> {
+        use filasim_core::deepprobe as dp;
+        use filasim_core::submodel as sm;
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let work_faces = self.work_faces();
+        // §28 dec. 9: the re-tessellated surface, if its BCs carry over.
+        let (surface, surface_note, mapped) = match pending {
+            Some(bs) => match dp::map_bcs_by_face(&self.bcs, &self.mesh, &work_faces, &bs.face, plan0.lo, plan0.hi) {
+                Ok(b) => (Some(bs), None, Some(b)),
+                Err(e) => (None, Some(e), None),
+            },
+            None => (None, None, None),
+        };
+        let (mesh, faces, bcs): (&TriMesh, &[u32], &[filasim_core::attach::BcSpec]) = match (&surface, &mapped) {
+            (Some(bs), Some(b)) => (&bs.mesh, &bs.face, b),
+            _ => (&self.mesh, &work_faces, &self.bcs),
+        };
+        let live = normalize_refine_kind(&o.kind);
+        let spec = self.refine_strength_spec();
+        let kind = match live {
+            "vm" => dp::PeakKind::VonMises,
+            "sf" => dp::PeakKind::Sf(spec),
+            _ => dp::PeakKind::S1,
+        };
+        let req = dp::DeepRequest {
+            refine: sm::RefineRequest {
+                mesh,
+                global: grid,
+                u_global: &sol.u,
+                eps_global: self.solution_eps.as_deref(),
+                bcs,
+                settings: &self.settings,
+                accel: self.accel,
+                density: self.density,
+                printed: None,
+                center: [o.x, o.y, o.z],
+                half_cells: o.half_cells.max(1) as usize,
+                refine: o.refine.max(1) as usize,
+                cell_cap: o.cell_cap as usize,
+            },
+            face: faces,
+            kind,
+            gate: Some(dp::GATE_CELLS),
+        };
+        let res = dp::deep_probe(&req).map_err(err)?;
+        let deepest = res.deepest();
+        let plan = deepest.plan;
+        // The cell readings (raw convention, as §27) of the deepest box.
+        let mut fields = Vec::new();
+        let mut cells_of: std::collections::HashMap<&str, (f64, f64)> = Default::default();
+        for k in ["s1", "vm", "sf"] {
+            if let Ok((v, g, j)) = self.refine_one_field(&plan, &deepest.run, k) {
+                cells_of.insert(k, (v, g));
+                fields.push(j);
+            }
+        }
+        let kinds: [(&str, dp::PeakKind); 3] =
+            [("s1", dp::PeakKind::S1), ("vm", dp::PeakKind::VonMises), ("sf", dp::PeakKind::Sf(spec))];
+        let resolved = res.resolved();
+        let level_json = |l: &dp::Level| {
+            let r = &l.reading;
+            let peak = r.peak.map(|(_, _, v, p)| serde_json::json!({ "value": v, "x": p[0], "y": p[1], "z": p[2] }));
+            serde_json::json!({
+                "h": l.plan.h,
+                "driverH": l.driver_h,
+                "cells": l.plan.cells,
+                "lo": l.plan.lo,
+                "hi": l.plan.hi,
+                "scoredTris": r.scored,
+                "readTris": r.tris.len(),
+                "depth": match r.depth { dp::ReadDepth::Coarse => "coarse", dp::ReadDepth::Full => "full" },
+                "rhoCells": r.rho_cells,
+                "rhoMm": r.rho_cells * l.plan.h,
+                "peak": peak,
+                "peakCrease": r.peak_crease,
+                "driverSlip": l.run.diag.driver_slip,
+                "faceStress": l.run.diag.face_stress,
+                "faceOk": l.run.diag.face_ok(),
+                "iterations": l.run.iterations,
+                "converged": l.run.converged,
+            })
+        };
+        let mut deep_fields = Vec::new();
+        for (k, pk) in kinds {
+            let is_sf = k == "sf";
+            let mut best: Option<(f64, [f64; 3])> = None;
+            let r = &deepest.reading;
+            for (j, c) in r.corners.iter().enumerate() {
+                for kk in 0..3 {
+                    let Some(cc) = c[kk] else { continue };
+                    let v = pk.value(cc.sigma);
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    if best.map_or(true, |b| if is_sf { v < b.0 } else { v > b.0 }) {
+                        let t = &mesh.tris[r.tris[j] as usize];
+                        best = Some((v, [t[3 * kk] as f64, t[3 * kk + 1] as f64, t[3 * kk + 2] as f64]));
+                    }
+                }
+            }
+            let Some((value, at)) = best else { continue };
+            let (cell, global) = cells_of.get(k).copied().unwrap_or((f64::NAN, f64::NAN));
+            // §28 dec. 6: under-resolved → the interval to the cell extreme,
+            // whose error ran the other way on every measured notch.
+            let interval = (!resolved).then(|| {
+                if is_sf {
+                    [if cell.is_finite() { value.min(cell) } else { value }, value]
+                } else {
+                    [value, if cell.is_finite() { value.max(cell) } else { value }]
+                }
+            });
+            deep_fields.push(serde_json::json!({
+                "kind": k,
+                "value": value,
+                "at": { "x": at[0], "y": at[1], "z": at[2] },
+                "cell": cell,
+                "global": global,
+                "deltaPct": if global.is_finite() && global.abs() > 1e-12 {
+                    (value - global) / global.abs() * 100.0
+                } else {
+                    f64::NAN
+                },
+                "interval": interval,
+            }));
+        }
+        let mut levels = vec![level_json(&res.first)];
+        if let Some(n) = &res.nested {
+            levels.push(level_json(n));
+        }
+        let d = &deepest.run.diag;
+        let report = serde_json::json!({
+            "mode": "voxel",
+            "box": { "lo": plan.lo, "hi": plan.hi, "h": plan.h, "cells": plan.cells },
+            "fields": fields,
+            "shell": serde_json::Value::Null,
+            "headline": cells_of.get(live).map(|(a, b)| serde_json::json!({ "refined": a, "global": b })),
+            "attribution": serde_json::Value::Null,
+            "diag": {
+                "drivenNodes": d.driven_nodes,
+                "undrivenNodes": d.undriven_nodes,
+                "driverSlip": d.driver_slip,
+                "faceStress": d.face_stress,
+                "faceOk": d.face_ok(),
+                "excludedCells": d.excluded_cells,
+                "scoredCells": d.scored_cells,
+                "peakNearFace": self.refine_peak_near_face(&deepest.run, live)?,
+            },
+            "solve": { "iterations": deepest.run.iterations, "converged": deepest.run.converged },
+            "surfaceRecovery": self.surface_recovery,
+            "faceDisagreeLimit": sm::FACE_DISAGREE,
+            "deep": {
+                "reader": "A1eq",
+                "kind": live,
+                "gateCells": dp::GATE_CELLS,
+                "gateFired": res.gate_fired,
+                "nested": res.nested.is_some(),
+                "nestError": res.nest_error.as_ref().map(|e| e.to_string()),
+                "resolved": resolved,
+                "surface": if surface.is_some() { "retessellated" } else { "imported" },
+                "surfaceNote": surface_note,
+                "stepImport": self.cad_face_of_orig.is_some(),
+                "levels": levels,
+                "fields": deep_fields,
+            },
+            "gap": self.gap_box_json(res.first.plan.lo, res.first.plan.hi),
+        })
+        .to_string();
+        // Keep the deepest box for the overlay and the hull.
+        let (head, reading) = match res.nested {
+            Some(n) => (n.run, n.reading),
+            None => (res.first.run, res.first.reading),
+        };
+        self.refine = Some(RefineState {
+            plan,
+            head: Some(head),
+            shell: None,
+            deep: Some(DeepState { surface, tris: reading.tris, corners: reading.corners, spec }),
+        });
+        Ok(report)
+    }
+
+    /// Compute the SURFACE-SHELL reading (§27.6) over the box.
+    ///
+    /// Two deliberate choices, both about which mesh the physics runs on:
+    ///
+    /// * the elements are the WHOLE original triangles that reach into the box,
+    ///   never the clipped fragments — clipping makes slivers whose
+    ///   constant-strain gradient is noise, and `refine_surface` re-attaches
+    ///   each fragment to its parent's reading for the picture;
+    /// * the material is SOLID (`settings.e0`), not the cell's effective
+    ///   modulus, on every result kind. The surface of a printed part is wall,
+    ///   and in-plane the wall shares the tangential strain with the infill
+    ///   under it, so `E_solid · ε` is the stress in the actual extrusion. It
+    ///   therefore reads HIGHER than the cell field on an as-printed result and
+    ///   the two are not interchangeable — the card says so.
+    fn build_shell(
+        &self,
+        plan: &filasim_core::submodel::BoxPlan,
+        head: Option<&filasim_core::submodel::RefineRun>,
+    ) -> Result<ShellState, JsValue> {
+        use filasim_core::surfshell as sh;
+        let (global, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution"))?;
+        // Read off the sub grid when there is one, off the global otherwise.
+        let (grid, u) = match head {
+            Some(h) => (&h.grid, &h.u),
+            None => (global, &sol.u),
+        };
+        // Every original triangle whose bounding box reaches the refinement box.
+        let sel: Vec<u32> = self
+            .mesh
+            .tris
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                (0..3).all(|d| {
+                    let lo = (t[d] as f64).min(t[3 + d] as f64).min(t[6 + d] as f64);
+                    let hi = (t[d] as f64).max(t[3 + d] as f64).max(t[6 + d] as f64);
+                    hi >= plan.lo[d] && lo <= plan.hi[d]
+                })
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        if sel.is_empty() {
+            return Err(err(
+                "no part surface inside the refinement box — a surface reading needs the part's \
+                 own skin, so move the box onto the surface or use the voxel mode",
+            ));
+        }
+        let tris: Vec<[f32; 9]> = sel.iter().map(|&i| self.mesh.tris[i as usize]).collect();
+        let opts = sh::ShellOpts::new(
+            self.settings.e0,
+            self.settings.nu,
+            Some(filasim_core::strength::StrengthSpec {
+                measure: filasim_core::strength::SfMeasure::Both,
+                strength: self.strength,
+                strength_z: self.strength_z,
+                shear_z: self.shear_strength_z_eff(),
+            }),
+        );
+        let active = filasim_core::solve::active_nodes(grid);
+        let field = sh::shell_stress(grid, u, &active, &tris, &opts);
+        // §27 dec. 12, on the surface. With no submodel there are no driven
+        // faces to keep away from — the global field is valid right up to the
+        // box wall — but the BC singularity exclusion applies either way: a
+        // support concentrates without bound, and a reading that walks into one
+        // is reporting the mesh, not the part.
+        //
+        // Where that exclusion COMES FROM differs by grid, and it has to. On the
+        // sub grid it is the submodel's own `score`, which already knows which
+        // supports were re-applied inside the box. Re-deriving it would mean
+        // assembling the whole part's BCs against a grid a few millimetres
+        // across, and a support anywhere else on the part maps to no node there
+        // and fails outright.
+        let open = if head.is_some() { plan.open } else { [false; 6] };
+        let excl: Vec<bool> = match head {
+            Some(h) => (0..grid.cell_count())
+                .map(|ci| grid.scale[ci] > 0.0 && !h.score.get(ci).copied().unwrap_or(true))
+                .collect(),
+            None => self.bc_exclusion(grid, &[&self.bcs])?,
+        };
+        let scored = sh::scored_tris(
+            grid,
+            &tris,
+            plan.lo,
+            plan.hi,
+            open,
+            2.0 * grid.h,
+            (!excl.is_empty()).then_some(&excl[..]),
+        );
+        Ok(ShellState { sel, field, scored, opts, on_submodel: head.is_some() })
+    }
+
+    /// The JSON the card reads. Three quantities (§27 dec. 13) — σ₁, von Mises
+    /// and safety factor — each with its band and its global counterpart over
+    /// the same region of space, plus the two diagnostics and the attribution
+    /// split. `|u|` deliberately is NOT among them: the box's displacement is
+    /// imposed by the driver, so its peak is the global's interpolated, and it
+    /// appears as `driverSlip` instead.
+    fn refine_report(
+        &self,
+        mode: RefineMode,
+        plan: &filasim_core::submodel::BoxPlan,
+        head: Option<&filasim_core::submodel::RefineRun>,
+        inherit: Option<&filasim_core::submodel::RefineRun>,
+        shell: Option<&ShellState>,
+        live_kind: &str,
+    ) -> Result<String, JsValue> {
+        use filasim_core::submodel as sm;
+        let mut fields = Vec::new();
+        let mut headline: Option<(f64, f64)> = None; // (refined, global) of the live kind
+        if let Some(head) = head {
+            for kind in ["s1", "vm", "sf"] {
+                let f = self.refine_one_field(plan, head, kind)?;
+                if kind == normalize_refine_kind(live_kind) {
+                    headline = Some((f.0, f.1));
+                }
+                fields.push(f.2);
+            }
+        }
+        let shell_json = match shell {
+            Some(sh) => self.refine_shell_report(plan, sh)?,
+            None => serde_json::Value::Null,
+        };
+        // Attribution (§27 dec. 6): the inherit run isolates resolution, the
+        // gap between the two is what resolving the wall did.
+        let attribution = match (head, inherit) {
+            (Some(head), Some(inh)) => {
+                let live = normalize_refine_kind(live_kind);
+                let (rederive, global, _) = self.refine_one_field(plan, head, live)?;
+                let (inherited, _, _) = self.refine_one_field(plan, inh, live)?;
+                let pct = |a: f64, b: f64| {
+                    if b.abs() > 1e-12 {
+                        (a - b) / b.abs() * 100.0
+                    } else {
+                        0.0
+                    }
+                };
+                let res = pct(inherited, global);
+                let wall = pct(rederive, inherited);
+                // The two runs disagreeing by much more than the correction
+                // itself means the cut faces are sitting in re-derived material
+                // the driver never saw — i.e. the box is too small.
+                let disagree = (rederive - inherited).abs()
+                    > 2.0 * (inherited - global).abs().max(1e-12);
+                serde_json::json!({
+                    "inherit": inherited,
+                    "resolutionPct": res,
+                    "wallPct": wall,
+                    "disagree": disagree,
+                })
+            }
+            _ => serde_json::Value::Null,
+        };
+        let diag = match head {
+            Some(head) => {
+                let d = &head.diag;
+                serde_json::json!({
+                    "drivenNodes": d.driven_nodes,
+                    "undrivenNodes": d.undriven_nodes,
+                    "driverSlip": d.driver_slip,
+                    "faceStress": d.face_stress,
+                    "faceOk": d.face_ok(),
+                    "excludedCells": d.excluded_cells,
+                    "scoredCells": d.scored_cells,
+                    "peakNearFace":
+                        self.refine_peak_near_face(head, normalize_refine_kind(live_kind))?,
+                })
+            }
+            None => serde_json::Value::Null,
+        };
+        Ok(serde_json::json!({
+            "mode": mode.as_str(),
+            "box": {
+                "lo": plan.lo, "hi": plan.hi, "h": plan.h, "cells": plan.cells,
+            },
+            "fields": fields,
+            "shell": shell_json,
+            "headline": headline.map(|(a, b)| serde_json::json!({ "refined": a, "global": b })),
+            "attribution": attribution,
+            "diag": diag,
+            "solve": head.map(|h| serde_json::json!({
+                "iterations": h.iterations, "converged": h.converged,
+            })),
+            "surfaceRecovery": self.surface_recovery,
+            "faceDisagreeLimit": sm::FACE_DISAGREE,
+            "gap": self.gap_box_json(plan.lo, plan.hi),
+        })
+        .to_string())
+    }
+
+    /// The `shell` block of the report: the surface reading of each quantity,
+    /// against the CELL reading of the same quantity over the same box, plus the
+    /// mesh-quality numbers that stand in for a solve residual.
+    ///
+    /// A surface shell has no iterations and no driver, so its trustworthiness
+    /// lives entirely in these: how many elements reported, how they sit against
+    /// the cell size, and the traction residual (which must be ~0 — it is zero
+    /// by construction, so a non-zero one means the frame arithmetic is wrong,
+    /// not that the part is loaded oddly).
+    fn refine_shell_report(
+        &self,
+        plan: &filasim_core::submodel::BoxPlan,
+        sh: &ShellState,
+    ) -> Result<serde_json::Value, JsValue> {
+        let q = &sh.field.quality;
+        let scored = sh.scored.iter().filter(|k| **k).count();
+        let mut fields = Vec::new();
+        for kind in ["s1", "vm", "sf"] {
+            let is_sf = kind == "sf";
+            let vals = sh.field.values(kind, &sh.opts);
+            let mut best: Option<f64> = None;
+            let mut sorted: Vec<f64> = Vec::new();
+            for (v, &k) in vals.iter().zip(&sh.scored) {
+                if !k || !v.is_finite() {
+                    continue;
+                }
+                let v = *v as f64;
+                sorted.push(v);
+                best = Some(match best {
+                    Some(b) if (is_sf && b <= v) || (!is_sf && b >= v) => b,
+                    _ => v,
+                });
+            }
+            let Some(value) = best else { continue };
+            // The extreme over thousands of elements is an extreme-value
+            // statistic. Report the 99.9th percentile beside it so a headline
+            // resting on ONE element is visible as one — the surface analogue of
+            // the cell path's recovered-vs-raw band.
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let idx = if is_sf {
+                ((sorted.len() as f64 * 0.001) as usize).min(sorted.len() - 1)
+            } else {
+                ((sorted.len() as f64 * 0.999) as usize).min(sorted.len() - 1)
+            };
+            let robust = sorted[idx];
+            // What the CELLS say about the same quantity over the same box —
+            // the number the rest of the app is showing.
+            let cells = self.refine_cells_in_box(plan, kind, is_sf);
+            fields.push(serde_json::json!({
+                "kind": kind,
+                "value": value,
+                "robust": robust,
+                "global": cells,
+                "deltaPct": if cells.is_finite() && cells.abs() > 1e-12 {
+                    (value - cells) / cells.abs() * 100.0
+                } else {
+                    f64::NAN
+                },
+            }));
+        }
+        Ok(serde_json::json!({
+            "onSubmodel": sh.on_submodel,
+            "fields": fields,
+            "trisTotal": q.tris_total,
+            "trisOk": q.tris_ok,
+            "trisScored": scored,
+            "skippedSliver": q.skipped_sliver,
+            "skippedUnsupported": q.skipped_unsupported,
+            "shifted": q.shifted,
+            "shiftMax": q.shift_max,
+            "edgeHMin": q.edge_h_min,
+            "edgeHMean": q.edge_h_mean,
+            "edgeHMax": q.edge_h_max,
+            "tractionResidual": q.traction_residual,
+        }))
+    }
+
+    /// The GLOBAL cell reading of one quantity over the refinement box — the
+    /// baseline every refined number is quoted against.
+    fn refine_cells_in_box(
+        &self,
+        plan: &filasim_core::submodel::BoxPlan,
+        kind: &str,
+        is_sf: bool,
+    ) -> f64 {
+        let Ok(cells) = self.cell_values(kind) else { return f64::NAN };
+        let Some((grid, _)) = self.grid.as_ref() else { return f64::NAN };
+        let mut best: Option<f64> = None;
+        for ci in 0..grid.cell_count() {
+            if grid.scale[ci] <= 0.0 {
+                continue;
+            }
+            let (cx, cy, cz) = (ci % grid.nx, (ci / grid.nx) % grid.ny, ci / (grid.nx * grid.ny));
+            let c = [
+                grid.origin[0] + (cx as f64 + 0.5) * grid.h,
+                grid.origin[1] + (cy as f64 + 0.5) * grid.h,
+                grid.origin[2] + (cz as f64 + 0.5) * grid.h,
+            ];
+            if !(0..3).all(|d| c[d] >= plan.lo[d] && c[d] <= plan.hi[d]) {
+                continue;
+            }
+            let v = cells[ci] as f64;
+            if !v.is_finite() {
+                continue;
+            }
+            best = Some(match best {
+                Some(b) if (is_sf && b <= v) || (!is_sf && b >= v) => b,
+                _ => v,
+            });
+        }
+        best.unwrap_or(f64::NAN)
+    }
+
+    /// One quantity: the refined extreme over the SCORED cells, its band, its
+    /// provenance, and the global's reading of the same quantity over the same
+    /// box. Returns `(refined, global, json)`.
+    fn refine_one_field(
+        &self,
+        plan: &filasim_core::submodel::BoxPlan,
+        run: &filasim_core::submodel::RefineRun,
+        kind: &str,
+    ) -> Result<(f64, f64, serde_json::Value), JsValue> {
+        // A safety factor is a MINIMUM; a stress is a maximum.
+        let is_sf = kind == "sf";
+        // The BAND is always recovered-vs-raw — it is the gap between the two
+        // conventions, so it cannot be read off whichever one is on screen. The
+        // headline still follows the display (§27 dec. 11), which is now the
+        // raw reading by default.
+        let recovered = self.run_cell_values(run, kind, true);
+        let raw = self.run_cell_values(run, kind, false);
+        let shown: &[f32] = if self.surface_recovery { &recovered } else { &raw };
+        let pick = |v: &[f32]| -> Option<(f64, usize)> {
+            v.iter()
+                .zip(&run.score)
+                .enumerate()
+                .filter(|(_, (x, &k))| k && x.is_finite())
+                .map(|(i, (x, _))| (*x as f64, i))
+                .fold(None, |best: Option<(f64, usize)>, c| match best {
+                    Some(b) if (is_sf && b.0 <= c.0) || (!is_sf && b.0 >= c.0) => Some(b),
+                    _ => Some(c),
+                })
+        };
+        let (value, at) = pick(shown).ok_or_else(|| {
+            err("the refinement scored no cells — the box is entirely boundary shell")
+        })?;
+        // The band: recovered vs un-recovered, measured over the SAME scored
+        // set as the peak, so the number and its uncertainty describe the same
+        // cells. Safety factors carry no band — `surface_band` is defined on the
+        // stress extreme, and the SF field is the criterion's own reduction.
+        let band = (!is_sf)
+            .then(|| {
+                filasim_core::stress::surface_band_where(
+                    &run.grid,
+                    &raw,
+                    &recovered,
+                    &run.score,
+                )
+            })
+            .flatten();
+        // The global's reading of the same quantity, over the same region.
+        let gcells = self.cell_values(kind)?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let mut gbest: Option<f64> = None;
+        for ci in 0..grid.cell_count() {
+            if grid.scale[ci] <= 0.0 {
+                continue;
+            }
+            let (cx, cy, cz) = (ci % grid.nx, (ci / grid.nx) % grid.ny, ci / (grid.nx * grid.ny));
+            let c = [
+                grid.origin[0] + (cx as f64 + 0.5) * grid.h,
+                grid.origin[1] + (cy as f64 + 0.5) * grid.h,
+                grid.origin[2] + (cz as f64 + 0.5) * grid.h,
+            ];
+            if !(0..3).all(|d| c[d] >= plan.lo[d] && c[d] <= plan.hi[d]) {
+                continue;
+            }
+            let v = gcells[ci] as f64;
+            if !v.is_finite() {
+                continue;
+            }
+            gbest = Some(match gbest {
+                Some(b) if (is_sf && b <= v) || (!is_sf && b >= v) => b,
+                _ => v,
+            });
+        }
+        let global = gbest.unwrap_or(f64::NAN);
+        let (nx, ny) = (run.grid.nx, run.grid.ny);
+        let (ax, ay, az) = (at % nx, (at / nx) % ny, at / (nx * ny));
+        Ok((
+            value,
+            global,
+            serde_json::json!({
+                "kind": kind,
+                "value": value,
+                "global": global,
+                "deltaPct": if global.is_finite() && global.abs() > 1e-12 {
+                    (value - global) / global.abs() * 100.0
+                } else {
+                    f64::NAN
+                },
+                "bound": band.map(|b| b.bound),
+                "band": band.map(|b| b.band),
+                "quality": band.map(|b| b.quality.as_str()),
+                // §27 dec. 7: a peak inside infill is a homogenized-continuum
+                // value at a scale far below the infill's own period — it is not
+                // the stress in any printed filament and must not be quoted as
+                // one.
+                "inWall": run.skin.get(at).copied().unwrap_or(true),
+                "at": {
+                    "x": run.grid.origin[0] + (ax as f64 + 0.5) * run.grid.h,
+                    "y": run.grid.origin[1] + (ay as f64 + 0.5) * run.grid.h,
+                    "z": run.grid.origin[2] + (az as f64 + 0.5) * run.grid.h,
+                },
+            }),
+        ))
+    }
+
+    /// Is the scored peak sitting within [`PEAK_NEAR_FACE_CELLS`] of the driven
+    /// shell? The box centres exactly where the user clicked (§27 dec. 3), so a
+    /// click a couple of mm off the fillet root can put the concentration
+    /// against a face, where part of it lies outside the box entirely.
+    fn refine_peak_near_face(
+        &self,
+        run: &filasim_core::submodel::RefineRun,
+        kind: &str,
+    ) -> Result<bool, JsValue> {
+        use filasim_core::submodel::PEAK_NEAR_FACE_CELLS as R;
+        let is_sf = kind == "sf";
+        let v = self.run_cell_values(run, kind, self.surface_recovery);
+        let Some((_, at)) = v
+            .iter()
+            .zip(&run.score)
+            .enumerate()
+            .filter(|(_, (x, &k))| k && x.is_finite())
+            .map(|(i, (x, _))| (*x as f64, i))
+            .fold(None, |best: Option<(f64, usize)>, c| match best {
+                Some(b) if (is_sf && b.0 <= c.0) || (!is_sf && b.0 >= c.0) => Some(b),
+                _ => Some(c),
+            })
+        else {
+            return Ok(false);
+        };
+        let (nx, ny, nz) = (run.grid.nx, run.grid.ny, run.grid.nz);
+        let (cx, cy, cz) = ((at % nx) as i64, ((at / nx) % ny) as i64, (at / (nx * ny)) as i64);
+        let r = R as i64;
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (x, y, z) = (cx + dx, cy + dy, cz + dz);
+                    if x < 0 || y < 0 || z < 0 {
+                        continue;
+                    }
+                    let (x, y, z) = (x as usize, y as usize, z as usize);
+                    if x >= nx || y >= ny || z >= nz {
+                        continue;
+                    }
+                    if run.face_shell[run.grid.cell_index(x, y, z)] {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Per-cell field of ONE refinement run, through the same chain and in the
+    /// same order as the shipping display path (`cell_values_opt`): material
+    /// stress factor, directional cut decoupling, then surface recovery.
+    fn run_cell_values(
+        &self,
+        run: &filasim_core::submodel::RefineRun,
+        kind: &str,
+        recover_on: bool,
+    ) -> Vec<f32> {
+        let g = &run.grid;
+        let factor_owned;
+        let factor: &[f32] = if self.material_stress {
+            factor_owned = material_factor(g, &run.eps);
+            &factor_owned
+        } else {
+            &run.eps
+        };
+        let ti_owned;
+        let ti: Option<(&[f32], &filasim_core::ti::TiRatios)> = match &run.ti {
+            Some((i, r)) => {
+                let f: &[f32] = if self.material_stress {
+                    ti_owned = material_factor(g, i);
+                    &ti_owned
+                } else {
+                    i
+                };
+                Some((f, r))
+            }
+            None => None,
+        };
+        let solid_owned;
+        let stress_factor: &[f32] = match ti {
+            Some((i, _)) => {
+                solid_owned = factor.iter().zip(i).map(|(t, x)| (t - x).max(0.0)).collect::<Vec<f32>>();
+                &solid_owned
+            }
+            None => factor,
+        };
+        let cut = cut_normals(g);
+        let cut_stress: Option<&[[f32; 3]]> = self.material_stress.then_some(&cut[..]);
+        let cells = if kind == "sf" {
+            let spec = filasim_core::strength::StrengthSpec {
+                measure: filasim_core::strength::SfMeasure::Both,
+                strength: self.strength,
+                strength_z: self.strength_z,
+                shear_z: self.shear_strength_z_eff(),
+            };
+            let mask: Vec<bool> = g.scale.iter().map(|&s| s > 0.0).collect();
+            filasim_core::strength::sf_cells_ti(
+                g,
+                &run.u,
+                self.settings.e0,
+                self.settings.nu,
+                factor,
+                ti,
+                &mask,
+                &spec,
+            )
+        } else {
+            let k = FieldKind::parse(kind).unwrap_or(FieldKind::S1);
+            cell_field_cut(
+                g,
+                &run.u,
+                self.settings.e0,
+                self.settings.nu,
+                stress_factor,
+                ti,
+                [0.0; 3],
+                k,
+                cut_stress,
+            )
+        };
+        if recover_on {
+            // Same material gate as the global path — a submodel of a printed
+            // part carries the same skin/infill step.
+            recover_surface_material(g, &cells, Some(&material_factor(g, &run.eps)))
+        } else {
+            cells
+        }
+    }
+
+    /// The refined box's own voxel hull + cell edges, for the viewport. Drawn
+    /// in place inside the box with the global surface ghosted (§27 dec. 15).
+    /// `[positions, edges, displacements, edgeDisplacements]` — the same shape
+    /// `voxel_results` returns, so the box deflects with the part instead of
+    /// hanging at the rest pose while the surface around it moves.
+    pub fn refine_hull(&self) -> Result<js_sys::Array, JsValue> {
+        let st = self.refine.as_ref().ok_or_else(|| err("no local refinement"))?;
+        let head = st.head.as_ref().ok_or_else(|| {
+            err("this refinement has no sub grid — a surface reading has no voxel hull to draw")
+        })?;
+        let g = &head.grid;
+        let (tris, edges) = g.surface_mesh();
+        // Hull vertices and cell-edge endpoints lie exactly ON sub-grid nodes.
+        let at_nodes = |points: &[f32]| -> Vec<f32> {
+            let (mx, my, mz) = (g.nx + 1, g.ny + 1, g.nz + 1);
+            let (h, o) = (g.h, g.origin);
+            let mut out = Vec::with_capacity(points.len());
+            for p in points.chunks_exact(3) {
+                let x = (((p[0] as f64 - o[0]) / h).round() as usize).min(mx - 1);
+                let y = (((p[1] as f64 - o[1]) / h).round() as usize).min(my - 1);
+                let z = (((p[2] as f64 - o[2]) / h).round() as usize).min(mz - 1);
+                let n = (z * my + y) * mx + x;
+                out.extend_from_slice(&head.u[3 * n..3 * n + 3]);
+            }
+            out
+        };
+        let tri_disp = at_nodes(&tris);
+        let edge_disp = at_nodes(&edges);
+        Ok(js_sys::Array::of4(
+            &js_sys::Float32Array::from(tris.as_slice()),
+            &js_sys::Float32Array::from(edges.as_slice()),
+            &js_sys::Float32Array::from(tri_disp.as_slice()),
+            &js_sys::Float32Array::from(edge_disp.as_slice()),
+        ))
+    }
+
+    /// The PART SURFACE inside the box, carrying the refined field: the CAD
+    /// triangles clipped to the box, sampled off the sub grid exactly the way
+    /// `result_field` samples the global one.
+    ///
+    /// Why clip rather than select whole triangles: tessellation has nothing to
+    /// do with the box. One flat CAD face can be two triangles spanning the
+    /// whole part, and a whole-triangle test would then show an empty box —
+    /// or, taking any triangle that touches, paint refined colour far outside
+    /// the region that was actually refined.
+    ///
+    /// `[positions, values, displacements]`, flat f32, 3 vertices per triangle.
+    pub fn refine_surface(&self, kind: &str) -> Result<js_sys::Array, JsValue> {
+        let st = self.refine.as_ref().ok_or_else(|| err("no local refinement"))?;
+        if let Some(sh) = st.shell.as_ref() {
+            return self.refine_shell_surface(st, sh, kind);
+        }
+        if let Some(dp) = st.deep.as_ref() {
+            return self.refine_deep_surface(st, dp, kind);
+        }
+        let run = st
+            .head
+            .as_ref()
+            .ok_or_else(|| err("this refinement produced neither a sub grid nor a surface"))?;
+        let g = &run.grid;
+        let (lo, hi) = (st.plan.lo, st.plan.hi);
+        // Half a sub-cell of slack: a surface vertex exactly on the box face
+        // must not be dropped by floating-point noise.
+        let eps = 1e-6 * g.h.max(1.0);
+        let tris = clip_tris_to_box(&self.mesh.tris, lo, hi, eps);
+        if tris.is_empty() {
+            return Err(err("no part surface inside the refinement box"));
+        }
+        let cells = self.run_cell_values(run, normalize_refine_kind(kind), self.surface_recovery);
+        // §27 dec. 12: the excluded shell is blanked to NaN (mask grey), exactly
+        // as `refine_field` does for the hull and `result_field` does for the
+        // criterion fields — the picture must show the cells the number is
+        // allowed to come from, and no others.
+        let scored = |ci: usize| run.score.get(ci).copied().unwrap_or(false);
+        let mut values = if self.smooth_stress {
+            let nodal = recover_nodal_where(g, &cells, &|ci| g.scale[ci] > 0.0 && scored(ci));
+            sample_nodal_values(&tris, g, &nodal, &cells)
+        } else {
+            sample_cell_values(&tris, g, &cells)
+        };
+        let flags: Vec<f32> =
+            (0..g.cell_count()).map(|ci| if scored(ci) { 0.0 } else { 1.0 }).collect();
+        for (v, f) in values.iter_mut().zip(sample_cell_values(&tris, g, &flags)) {
+            if f > 0.5 {
+                *v = f32::NAN;
+            }
+        }
+        // Displacement at the true surface point (the vertices are NOT on grid
+        // nodes here), through the submodel's own active-node-weighted
+        // interpolation — the one the cut-face driver is built on.
+        let act = filasim_core::solve::active_nodes(g);
+        let mut disp = Vec::with_capacity(tris.len() * 9);
+        for t in &tris {
+            for v in 0..3 {
+                let p = [t[3 * v] as f64, t[3 * v + 1] as f64, t[3 * v + 2] as f64];
+                let u = filasim_core::submodel::sample_u(g, &run.u, &act, p).unwrap_or([0.0; 3]);
+                disp.extend_from_slice(&[u[0] as f32, u[1] as f32, u[2] as f32]);
+            }
+        }
+        let flat: Vec<f32> = tris.iter().flat_map(|t| t.iter().copied()).collect();
+        Ok(js_sys::Array::of3(
+            &js_sys::Float32Array::from(flat.as_slice()),
+            &js_sys::Float32Array::from(values.as_slice()),
+            &js_sys::Float32Array::from(disp.as_slice()),
+        ))
+    }
+
+    /// `refine_surface` for a §28 deep-probe reading: the box surface clipped
+    /// to the deepest box, the scored triangles carrying A1eq's corner values
+    /// (linear across each triangle — the recovery is a point reading at the
+    /// corners), everything else mask grey. The scored triangles lie wholly
+    /// inside the box, so `max(drawn) = reported` exactly.
+    fn refine_deep_surface(&self, st: &RefineState, dp: &DeepState, kind: &str) -> Result<js_sys::Array, JsValue> {
+        let run = st.head.as_ref().ok_or_else(|| err("no sub grid"))?;
+        let mesh = dp.surface.as_ref().map_or(&self.mesh, |s| &s.mesh);
+        let (lo, hi) = (st.plan.lo, st.plan.hi);
+        let eps = 1e-6 * st.plan.h.max(1.0);
+        let (tris, parent) = clip_tris_to_box_parents(&mesh.tris, lo, hi, eps);
+        if tris.is_empty() {
+            return Err(err("no part surface inside the refinement box"));
+        }
+        let pk = match normalize_refine_kind(kind) {
+            "vm" => filasim_core::deepprobe::PeakKind::VonMises,
+            "sf" => filasim_core::deepprobe::PeakKind::Sf(dp.spec),
+            _ => filasim_core::deepprobe::PeakKind::S1,
+        };
+        let mut slot = std::collections::HashMap::with_capacity(dp.tris.len());
+        for (j, &t) in dp.tris.iter().enumerate() {
+            slot.insert(t, j);
+        }
+        let mut values = Vec::with_capacity(tris.len() * 3);
+        for (frag, &p) in tris.iter().zip(&parent) {
+            let corner = slot.get(&p).map(|&j| dp.corners[j]);
+            let src = &mesh.tris[p as usize];
+            for v in 0..3 {
+                let val = match corner {
+                    Some(c) => {
+                        // Barycentric weights of the fragment vertex in its parent.
+                        let q = [frag[3 * v] as f64, frag[3 * v + 1] as f64, frag[3 * v + 2] as f64];
+                        let w = barycentric(src, q);
+                        let mut acc = 0f64;
+                        let mut ok = true;
+                        for k in 0..3 {
+                            match c[k] {
+                                Some(cc) => acc += w[k] * pk.value(cc.sigma),
+                                None => ok = false,
+                            }
+                        }
+                        if ok { acc as f32 } else { f32::NAN }
+                    }
+                    None => f32::NAN,
+                };
+                values.push(val);
+            }
+        }
+        let act = filasim_core::solve::active_nodes(&run.grid);
+        let mut disp = Vec::with_capacity(tris.len() * 9);
+        for t in &tris {
+            for v in 0..3 {
+                let p = [t[3 * v] as f64, t[3 * v + 1] as f64, t[3 * v + 2] as f64];
+                let u = filasim_core::submodel::sample_u(&run.grid, &run.u, &act, p).unwrap_or([0.0; 3]);
+                disp.extend_from_slice(&[u[0] as f32, u[1] as f32, u[2] as f32]);
+            }
+        }
+        let flat: Vec<f32> = tris.iter().flat_map(|t| t.iter().copied()).collect();
+        Ok(js_sys::Array::of3(
+            &js_sys::Float32Array::from(flat.as_slice()),
+            &js_sys::Float32Array::from(values.as_slice()),
+            &js_sys::Float32Array::from(disp.as_slice()),
+        ))
+    }
+
+    /// `refine_surface` for a SURFACE-SHELL reading: the part's own triangles,
+    /// clipped to the box, each fragment carrying its PARENT element's stress.
+    ///
+    /// Flat by construction — one constant-strain element, one value — and
+    /// deliberately not smoothed. The cell path's nodal recovery exists to undo
+    /// a piecewise-constant *cell* field; averaging here would blur across the
+    /// CAD's own feature edges, where the stress really is discontinuous, and
+    /// would put a value on screen that no element ever reported.
+    fn refine_shell_surface(
+        &self,
+        st: &RefineState,
+        sh: &ShellState,
+        kind: &str,
+    ) -> Result<js_sys::Array, JsValue> {
+        let (lo, hi) = (st.plan.lo, st.plan.hi);
+        let eps = 1e-6 * st.plan.h.max(1.0);
+        let src: Vec<[f32; 9]> = sh.sel.iter().map(|&i| self.mesh.tris[i as usize]).collect();
+        let (tris, parent) = clip_tris_to_box_parents(&src, lo, hi, eps);
+        if tris.is_empty() {
+            return Err(err("no part surface inside the refinement box"));
+        }
+        // Elements the reading may not come from are blanked to NaN — mask grey —
+        // so the picture and the number describe the same set (§27 dec. 12).
+        let vals = sh.field.values(normalize_refine_kind(kind), &sh.opts);
+        let mut values = Vec::with_capacity(tris.len() * 3);
+        for &p in &parent {
+            let v = if sh.scored.get(p as usize).copied().unwrap_or(false) {
+                vals[p as usize]
+            } else {
+                f32::NAN
+            };
+            values.extend_from_slice(&[v, v, v]);
+        }
+        // Deflection comes off whichever grid the shell was read from, through
+        // the same weighted interpolation the rest of the overlay uses.
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let sol = self.solution.as_ref().ok_or_else(|| err("no solution"))?;
+        let (g, u) = match st.head.as_ref() {
+            Some(h) => (&h.grid, &h.u),
+            None => (grid, &sol.u),
+        };
+        let act = filasim_core::solve::active_nodes(g);
+        let mut disp = Vec::with_capacity(tris.len() * 9);
+        for t in &tris {
+            for v in 0..3 {
+                let p = [t[3 * v] as f64, t[3 * v + 1] as f64, t[3 * v + 2] as f64];
+                let d = filasim_core::submodel::sample_u(g, u, &act, p).unwrap_or([0.0; 3]);
+                disp.extend_from_slice(&[d[0] as f32, d[1] as f32, d[2] as f32]);
+            }
+        }
+        let flat: Vec<f32> = tris.iter().flat_map(|t| t.iter().copied()).collect();
+        Ok(js_sys::Array::of3(
+            &js_sys::Float32Array::from(flat.as_slice()),
+            &js_sys::Float32Array::from(values.as_slice()),
+            &js_sys::Float32Array::from(disp.as_slice()),
+        ))
+    }
+
+    /// Field on the refined hull: one value per hull vertex (3 per triangle),
+    /// same convention as `voxel_result_field` so the box shades like the
+    /// global surface it sits in — and, per §27 dec. 15, is coloured on the
+    /// GLOBAL legend range by the caller.
+    ///
+    /// Cells the reading is NOT allowed to come from — the driven-face shell and
+    /// the BC singularity zone (§27 dec. 12) — come back NaN, which the renderer
+    /// draws in its neutral mask grey. Same idiom as the §20 criterion fields,
+    /// and it is what makes the picture and the reported number describe the
+    /// same cells: colouring the excluded shell put values on screen that are
+    /// above anything the card is willing to report.
+    pub fn refine_field(&self, kind: &str) -> Result<Vec<f32>, JsValue> {
+        let st = self.refine.as_ref().ok_or_else(|| err("no local refinement"))?;
+        let run = st.head.as_ref().ok_or_else(|| {
+            err("this refinement has no sub grid — a surface reading has no voxel hull to draw")
+        })?;
+        let cells = self.run_cell_values(run, normalize_refine_kind(kind), self.surface_recovery);
+        let g = &run.grid;
+        let (tris, _edges, cell_of_tri) = g.surface_mesh_where(&|_| true);
+        let scored = |ci: usize| run.score.get(ci).copied().unwrap_or(false);
+        if self.smooth_stress {
+            // Excluded cells stay out of the recovery too, so they cannot drag
+            // their scored neighbours before being blanked.
+            let nodal = recover_nodal_where(g, &cells, &|ci| g.scale[ci] > 0.0 && scored(ci));
+            let (mx, my, mz) = (g.nx + 1, g.ny + 1, g.nz + 1);
+            let (h, o) = (g.h, g.origin);
+            let mut out = Vec::with_capacity(tris.len() / 3);
+            for (t, p) in tris.chunks_exact(3).enumerate() {
+                if !scored(cell_of_tri[t / 3] as usize) {
+                    out.push(f32::NAN);
+                    continue;
+                }
+                let x = (((p[0] as f64 - o[0]) / h).round() as usize).min(mx - 1);
+                let y = (((p[1] as f64 - o[1]) / h).round() as usize).min(my - 1);
+                let z = (((p[2] as f64 - o[2]) / h).round() as usize).min(mz - 1);
+                out.push(nodal[(z * my + y) * mx + x]);
+            }
+            Ok(out)
+        } else {
+            let mut out = Vec::with_capacity(cell_of_tri.len() * 3);
+            for &ci in &cell_of_tri {
+                let v = if scored(ci as usize) { cells[ci as usize] } else { f32::NAN };
+                out.extend_from_slice(&[v, v, v]);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Drop the refinement. A reading, not a result: the front end calls this
+    /// on every input change (§27 dec. 16), and the engine drops it whenever
+    /// the grid or the result roster does.
+    pub fn clear_refine(&mut self) {
+        self.refine = None;
+    }
+
     /// DESIGN §15 — begin an orientation sweep: build the compact per-cell
     /// stress-tensor field (one entry per surviving cell across all folded
     /// results) and the pitch/roll hemisphere grid. `ids` are result-stash ids
@@ -3767,6 +5283,19 @@ impl Model {
             }
         }
         Ok(folds)
+    }
+
+    fn has_one_sided_support(&self) -> bool {
+        self.bcs.iter().any(|b| matches!(b.kind, BcKind::PressOnly(_)))
+    }
+
+    /// Only the plain solve lets go of a wall that would have to pull. Everything else would silently glue the part to it.
+    fn refuse_one_sided(&self) -> Result<(), JsValue> {
+        let one_sided = |bcs: &[BcSpec]| bcs.iter().any(|b| matches!(b.kind, BcKind::PressOnly(_)));
+        if one_sided(&self.bcs) || self.load_cases.iter().any(|(bcs, ..)| one_sided(bcs)) {
+            return Err(err("press-only supports work in check mode only"));
+        }
+        Ok(())
     }
 
     /// Constraint-ring mask for the current grid + BCs (rigid constraints
@@ -3864,12 +5393,27 @@ impl Model {
         self.bc_exclusion(grid, &[&self.bcs]).unwrap_or_default()
     }
 
+    /// Reads the criterion at the part's surface too, where bending is largest
+    /// (`surfshell::lower_to_surface`). Returns the share of it that is unreadable.
+    fn lower_to_surface(
+        &self,
+        grid: &VoxelGrid,
+        u: &[f32],
+        mask: &[bool],
+        spec: &filasim_core::strength::StrengthSpec,
+        sf: &mut [f32],
+    ) -> f64 {
+        use filasim_core::surfshell as sh;
+        let (tris, _) = sh::condition_sliced(&self.mesh_orig.tris, grid.h);
+        sh::lower_to_surface(grid, u, self.settings.e0, self.settings.nu, &tris, mask, spec, sf)
+    }
+
     /// The §17/§20 criterion of ONE displacement field on the analysis grid:
-    /// `sf_cells → smooth_masked → sf_min` over the BC-excluded mask — i.e.
+    /// `sf_cells → smooth_masked → surface → sf_min` over the BC-excluded mask — i.e.
     /// the MINIMUM of exactly the field `result_field("sfx")` plots.
-    /// Returns (SF_crit, smoothed field, mask, exclusion-dropped).
+    /// Returns (SF_crit, smoothed field, mask, exclusion-dropped, unread surface share).
     ///
-    /// The last flag is `true` when the support exclusion covered every cell
+    /// The flag is `true` when the support exclusion covered every cell
     /// and had to be dropped to keep the criterion meaningful — see
     /// `strength::criterion_mask_checked`. It travels with the number because
     /// the fallback is a WEAKER criterion than the caller asked for, and
@@ -3882,7 +5426,7 @@ impl Model {
         eps: &[f32],
         measure: filasim_core::strength::SfMeasure,
         bc_excl: &[bool],
-    ) -> (f64, Vec<f32>, Vec<bool>, bool) {
+    ) -> (f64, Vec<f32>, Vec<bool>, bool, f64) {
         use filasim_core::strength as sg;
         let spec = sg::StrengthSpec {
             measure,
@@ -3892,9 +5436,10 @@ impl Model {
         };
         let (mask, dropped) = sg::criterion_mask_checked(grid, &[], &[], false, bc_excl);
         let cells = sg::sf_cells(grid, u, self.settings.e0, self.settings.nu, eps, &mask, &spec);
-        let sm = sg::smooth_masked(grid, &cells, &mask);
+        let mut sm = sg::smooth_masked(grid, &cells, &mask);
+        let unread = self.lower_to_surface(grid, u, &mask, &spec, &mut sm);
         let crit = sg::sf_min(grid, &sm, &mask);
-        (crit, sm, mask, dropped)
+        (crit, sm, mask, dropped, unread)
     }
 
     /// World position + value of the WORST scored cell of a smoothed criterion
@@ -3953,7 +5498,7 @@ impl Model {
         let excl = self.bc_exclusion_live();
         let m = filasim_core::strength::SfMeasure::parse(measure)
             .unwrap_or(filasim_core::strength::SfMeasure::Both);
-        let (crit, sm, mask, excl_dropped) = self.criterion_of(grid, &sol.u, eps, m, &excl);
+        let (crit, sm, mask, excl_dropped, unread) = self.criterion_of(grid, &sol.u, eps, m, &excl);
         let worst = Self::worst_scored_cell(grid, &sm, &mask);
         // How peaked the field is at the binding cell (§17 dec. 4, 2026-07-25):
         // ~1 = a broad weak region, SF_crit is a converged property of the
@@ -3967,11 +5512,21 @@ impl Model {
         // gap is how much of the safety factor is staircase. Purely additive —
         // `sf` itself is untouched, so no result moves.
         let sf_stable = {
-            let rec = filasim_core::stress::recover_surface(grid, &sm);
+            let rec = filasim_core::stress::recover_surface_material(
+                grid,
+                &sm,
+                Some(&material_factor(grid, eps)),
+            );
             filasim_core::strength::sf_min(grid, &rec, &mask)
         };
+        // The number a verdict can rest on: a sharp edge lowers it by what breaks there, not by the mesh
+        let local = filasim_core::strength::sf_local(grid, &sm, &mask, filasim_core::strength::LOCAL_RADIUS);
         let sf_band = if sf_stable > 0.0 { ((sf_stable - crit) / sf_stable).max(0.0) } else { 0.0 };
-        let quality = if sf_band < filasim_core::stress::BAND_RESOLVED {
+        // Where the surface cannot be read the part is thinner than about 1.5
+        // cells, and the cell value alone is far too favourable in bending
+        let quality = if unread > UNREAD_LIMIT {
+            filasim_core::stress::MeshQuality::Unresolved
+        } else if sf_band < filasim_core::stress::BAND_RESOLVED {
             filasim_core::stress::MeshQuality::Resolved
         } else if sf_band < filasim_core::stress::BAND_MARGINAL {
             filasim_core::stress::MeshQuality::Marginal
@@ -3987,8 +5542,16 @@ impl Model {
             // The mesh-stable companion to `sf` and how far apart they are;
             // `sf` stays the number a verdict is taken from.
             "sfStable": sf_stable,
+            // Stress averaged over a fixed length in mm, and the cell in the middle of it
+            "sfLocal": local.map_or(crit, |(_, v)| v),
+            "localAt": local.map(|(ci, _)| {
+                let at = [ci % grid.nx, ci / grid.nx % grid.ny, ci / (grid.nx * grid.ny)];
+                let [x, y, z]: [f64; 3] = std::array::from_fn(|a| grid.origin[a] + (at[a] as f64 + 0.5) * grid.h);
+                serde_json::json!({ "x": x, "y": y, "z": z })
+            }),
             "sfBand": sf_band,
             "meshQuality": quality.as_str(),
+            "surfaceUnread": unread,
             "excludedCells": excl.iter().filter(|&&e| e).count(),
             "scoredCells": mask.iter().filter(|&&m| m).count(),
             // The support exclusion covered the whole part and was dropped:
@@ -4274,6 +5837,7 @@ impl Model {
             }
             _ => st::density_grid(),
         };
+        let surface = filasim_core::surfshell::condition_sliced(&self.mesh_orig.tris, grid.h).0;
         let cfg = st::SweepCfg {
             walls: &walls,
             densities: &densities,
@@ -4295,6 +5859,7 @@ impl Model {
                 shear_z: self.shear_strength_z_eff(),
             },
             bc_excl: &bc_excl,
+            surface: Some(&surface),
             material_density: self.density,
         };
         let full_map = opts.mode.as_deref() == Some("full");
@@ -4340,7 +5905,7 @@ impl Model {
             })
             .to_string();
             let u32f: Vec<f32> = u.iter().map(|&v| v as f32).collect();
-            let (_, sm, _, _) = self.criterion_of(grid, &u32f, eps, measure, &bc_excl);
+            let (_, sm, _, _, _) = self.criterion_of(grid, &u32f, eps, measure, &bc_excl);
             let field = if smooth {
                 let nodal = recover_nodal(grid, &sm);
                 sample_nodal_values(mesh_tris, grid, &nodal, &sm)
@@ -4428,7 +5993,7 @@ impl Model {
         if let Some(w) = winner.as_ref() {
             let (_c, u, eps) = sweep.evaluate_keep(w.wall_index, w.density_index).map_err(err)?;
             let u32f: Vec<f32> = u.iter().map(|&v| v as f32).collect();
-            let (_, sm, mask, _) = self.criterion_of(grid, &u32f, &eps, measure, &bc_excl);
+            let (_, sm, mask, _, _) = self.criterion_of(grid, &u32f, &eps, measure, &bc_excl);
             if let Some((p, v)) = Self::worst_scored_cell(grid, &sm, &mask) {
                 worst_json = serde_json::json!({"x": p[0], "y": p[1], "z": p[2], "sf": v});
                 raw_min = v;
@@ -4808,7 +6373,8 @@ impl Model {
             tb,
             tb,
             self.composite_skin,
-        );
+        )
+        .with_solid(grid, &self.solid_rods);
         let uniform = (infill_pct / 100.0).clamp(0.0, 1.0);
         let opt_density = self.opt.as_ref().map(|o| &o.cell_density);
         // Element density = occupancy × (wall fraction + infill share): a
@@ -5223,6 +6789,121 @@ fn fill_nodal_gaps(nodal: &mut [f32], mx: usize, my: usize, mz: usize) {
     }
 }
 
+/// Clip a triangle soup to an axis-aligned box, returning the pieces still
+/// inside as triangles (DESIGN §27 — the part surface a refinement covers).
+///
+/// Sutherland–Hodgman against the six half-spaces, then a triangle fan over the
+/// surviving convex polygon. Every output vertex is either an original vertex or
+/// a point on an original edge, so the clipped surface lies exactly on the CAD
+/// surface — no shrinking, no gaps against the geometry it is drawn over.
+fn clip_tris_to_box(tris: &[[f32; 9]], lo: [f64; 3], hi: [f64; 3], eps: f64) -> Vec<[f32; 9]> {
+    clip_tris_to_box_parents(tris, lo, hi, eps).0
+}
+
+/// [`clip_tris_to_box`] that also reports, per output triangle, which INPUT
+/// triangle it came from.
+///
+/// The surface-shell read-back needs both halves: the stress is computed on the
+/// whole original triangles (clipping a good CAD mesh against a box makes
+/// slivers, and a sliver's constant-strain gradient is noise — `surfshell`
+/// drops them outright), while the picture has to stop at the box face. The
+/// parent map is what lets one triangle's reading paint its own fragments.
+/// Barycentric weights of `q` (on or near the plane of `t`) in triangle `t`,
+/// clamped to the triangle — exact for a vertex of `t`.
+fn barycentric(t: &[f32; 9], q: [f64; 3]) -> [f64; 3] {
+    let v = |k: usize| [t[3 * k] as f64, t[3 * k + 1] as f64, t[3 * k + 2] as f64];
+    let (a, b, c) = (v(0), v(1), v(2));
+    let sub = |x: [f64; 3], y: [f64; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
+    let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let (e0, e1, e2) = (sub(b, a), sub(c, a), sub(q, a));
+    let (d00, d01, d11, d20, d21) = (dot(e0, e0), dot(e0, e1), dot(e1, e1), dot(e2, e0), dot(e2, e1));
+    let den = d00 * d11 - d01 * d01;
+    if den.abs() < 1e-30 {
+        return [1.0 / 3.0; 3];
+    }
+    let wv = ((d11 * d20 - d01 * d21) / den).clamp(0.0, 1.0);
+    let ww = ((d00 * d21 - d01 * d20) / den).clamp(0.0, 1.0 - wv);
+    [1.0 - wv - ww, wv, ww]
+}
+
+fn clip_tris_to_box_parents(
+    tris: &[[f32; 9]],
+    lo: [f64; 3],
+    hi: [f64; 3],
+    eps: f64,
+) -> (Vec<[f32; 9]>, Vec<u32>) {
+    let (lo, hi) = ([lo[0] - eps, lo[1] - eps, lo[2] - eps], [hi[0] + eps, hi[1] + eps, hi[2] + eps]);
+    let mut out = Vec::new();
+    let mut parent: Vec<u32> = Vec::new();
+    let mut poly: Vec<[f64; 3]> = Vec::with_capacity(16);
+    let mut next: Vec<[f64; 3]> = Vec::with_capacity(16);
+    for (ti, t) in tris.iter().enumerate() {
+        // Reject on the bounding box first — the overwhelming majority of a
+        // part's triangles are nowhere near the box.
+        let mut tlo = [f64::MAX; 3];
+        let mut thi = [f64::MIN; 3];
+        for v in 0..3 {
+            for d in 0..3 {
+                let c = t[3 * v + d] as f64;
+                tlo[d] = tlo[d].min(c);
+                thi[d] = thi[d].max(c);
+            }
+        }
+        if (0..3).any(|d| thi[d] < lo[d] || tlo[d] > hi[d]) {
+            continue;
+        }
+        // Wholly inside: keep it verbatim (the common case, and exact).
+        if (0..3).all(|d| tlo[d] >= lo[d] && thi[d] <= hi[d]) {
+            out.push(*t);
+            parent.push(ti as u32);
+            continue;
+        }
+        poly.clear();
+        for v in 0..3 {
+            poly.push([t[3 * v] as f64, t[3 * v + 1] as f64, t[3 * v + 2] as f64]);
+        }
+        for d in 0..3 {
+            for upper in [false, true] {
+                // Signed distance, positive inside the half-space.
+                let side = |p: &[f64; 3]| if upper { hi[d] - p[d] } else { p[d] - lo[d] };
+                next.clear();
+                for i in 0..poly.len() {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    let (sa, sb) = (side(&a), side(&b));
+                    if sa >= 0.0 {
+                        next.push(a);
+                    }
+                    if (sa >= 0.0) != (sb >= 0.0) {
+                        let f = sa / (sa - sb);
+                        next.push([
+                            a[0] + f * (b[0] - a[0]),
+                            a[1] + f * (b[1] - a[1]),
+                            a[2] + f * (b[2] - a[2]),
+                        ]);
+                    }
+                }
+                std::mem::swap(&mut poly, &mut next);
+                if poly.len() < 3 {
+                    break;
+                }
+            }
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        for i in 1..poly.len().saturating_sub(1) {
+            let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
+            out.push([
+                a[0] as f32, a[1] as f32, a[2] as f32,
+                b[0] as f32, b[1] as f32, b[2] as f32,
+                c[0] as f32, c[1] as f32, c[2] as f32,
+            ]);
+            parent.push(ti as u32);
+        }
+    }
+    (out, parent)
+}
+
 /// Nodal displacement for xyz points that lie ON grid nodes (voxel hull
 /// vertices and cell-edge endpoints) — exact lookup, no interpolation.
 fn node_displacements(points: &[f32], grid: &VoxelGrid, sol: &Solution) -> Vec<f32> {
@@ -5381,4 +7062,1320 @@ pub extern "C" fn bench_solve(nx: u32, ny: u32, nz: u32, h: f64) -> f64 {
     let kappa = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
     let exact = f * l.powi(3) / (3.0 * e0 * inertia) + f * l / (kappa * g * area);
     tip[2] / exact
+}
+
+// ======================= multi-material fork (mm_*) ==========================
+
+/// Material ids of the last multi-material run, with the grid they live on.
+struct MmField {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    h: f64,
+    origin: [f64; 3],
+    scale: Vec<f32>,
+    id: Vec<u8>,
+}
+
+/// Shares of a coarse run mapped onto a finer grid: every fine solid cell takes
+/// the shares of the coarse cell holding its centre (nearest solid coarse cell
+/// within two cells if that one is void, uniform otherwise).
+fn mm_prolong(coarse: &VoxelGrid, shares: &[f64], fine: &VoxelGrid, nm: usize) -> Vec<f64> {
+    let mut out = vec![1.0 / nm as f64; fine.cell_count() * nm];
+    for ci in 0..fine.cell_count() {
+        if fine.scale[ci] <= 0.0 {
+            continue;
+        }
+        let (cx, cy, cz) = (ci % fine.nx, (ci / fine.nx) % fine.ny, ci / (fine.nx * fine.ny));
+        let p = [
+            fine.origin[0] + (cx as f64 + 0.5) * fine.h,
+            fine.origin[1] + (cy as f64 + 0.5) * fine.h,
+            fine.origin[2] + (cz as f64 + 0.5) * fine.h,
+        ];
+        let ix = ((p[0] - coarse.origin[0]) / coarse.h).floor() as i64;
+        let iy = ((p[1] - coarse.origin[1]) / coarse.h).floor() as i64;
+        let iz = ((p[2] - coarse.origin[2]) / coarse.h).floor() as i64;
+        let at = |x: i64, y: i64, z: i64| -> Option<usize> {
+            if x < 0 || y < 0 || z < 0 || x >= coarse.nx as i64 || y >= coarse.ny as i64 || z >= coarse.nz as i64 {
+                return None;
+            }
+            let k = (z as usize * coarse.ny + y as usize) * coarse.nx + x as usize;
+            if coarse.scale[k] > 0.0 { Some(k) } else { None }
+        };
+        let mut found = at(ix, iy, iz);
+        'r: for r in 1..=2i64 {
+            if found.is_some() {
+                break;
+            }
+            for dz in -r..=r {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if let Some(k) = at(ix + dx, iy + dy, iz + dz) {
+                            found = Some(k);
+                            break 'r;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(k) = found {
+            out[ci * nm..(ci + 1) * nm].copy_from_slice(&shares[k * nm..(k + 1) * nm]);
+        }
+    }
+    out
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MmMaterialOpt {
+    name: String,
+    e: f64,
+    nu: f64,
+    density: f64,
+    #[serde(default)]
+    stress_allow: Option<f64>,
+    #[serde(default)]
+    strain_allow: Option<f64>,
+    /// Allowable tension across the printed layers (layer adhesion, MPa).
+    #[serde(default)]
+    stress_allow_z: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MmOpts {
+    materials: Vec<MmMaterialOpt>,
+    /// Objective weights (normalized by their values at the first iterate).
+    #[serde(default = "mm_one")]
+    w_compliance: f64,
+    #[serde(default = "mm_one")]
+    w_risk: f64,
+    #[serde(default = "mm_q")]
+    risk_exponent: f64,
+    /// Upper bound on each material's volume fraction (`null` = unbounded).
+    #[serde(default)]
+    max_fraction: Vec<Option<f64>>,
+    /// Material that cells at supports/loads are fixed to (default 0).
+    #[serde(default)]
+    keep_material: usize,
+    #[serde(default = "mm_filter")]
+    filter_radius: f64,
+    #[serde(default = "mm_iters")]
+    max_iter: usize,
+    /// Also start from every single material and keep the best design.
+    #[serde(default)]
+    multi_start: bool,
+    /// Solid cells of the grid used for this run (own grid; the model's
+    /// analysis grid and its results are not touched).
+    #[serde(default = "mm_cells")]
+    cells: usize,
+    /// Printed skin (mm): cells closer than this to the surface stay the
+    /// `keep_material`, so the other materials sit INSIDE the part. 0 = off.
+    #[serde(default)]
+    skin_mm: f64,
+    /// Layer-adhesion check across the build direction (grid z).
+    #[serde(default)]
+    layer_adhesion: bool,
+    /// Strength factor of an interface between different materials relative
+    /// to the weaker one (0.05–1).
+    #[serde(default = "mm_bond")]
+    bond_factor: f64,
+}
+fn mm_bond() -> f64 {
+    0.6
+}
+fn mm_cells() -> usize {
+    3000
+}
+fn mm_one() -> f64 {
+    1.0
+}
+fn mm_q() -> f64 {
+    8.0
+}
+fn mm_filter() -> f64 {
+    1.5
+}
+fn mm_iters() -> usize {
+    200
+}
+
+#[wasm_bindgen]
+impl Model {
+    /// Run the general multi-material optimizer on the current setup
+    /// (supports + loads from the normal boundary conditions). Returns JSON
+    /// with the metrics of the optimized design and of every single-material
+    /// baseline; region meshes are fetched with `mm_region_*`.
+    /// `progress` is called as `progress(jsonString)` once per iteration.
+    pub fn mm_run(&mut self, opts_json: &str, progress: &js_sys::Function) -> Result<String, JsValue> {
+        use filasim_core::materials::{MaterialMap, MaterialProps};
+        use filasim_core::mmgen::{optimize_best_of, optimize_multi_material_with, Budget, MgConfig};
+
+        let opts: MmOpts = serde_json::from_str(opts_json).map_err(err)?;
+        if opts.materials.len() < 2 {
+            return Err(err("need at least two materials"));
+        }
+        // One setup for any grid size: used for the coarse and the fine stage.
+        let prep = |cells: usize| -> Result<(VoxelGrid, usize, _, MaterialMap, MgConfig), JsValue> {
+            // Own grid for this run: the multi-material optimizer solves twice per
+            // iteration, so it needs a much coarser grid than the analysis one.
+            let h = self.mm_h_for(cells.clamp(500, 100_000) as f64)?;
+            let raw = VoxelGrid::voxelize(&self.mesh_orig, h);
+            if raw.solid_count() == 0 {
+                return Err(err("voxelization produced no solid cells — model too thin for this resolution"));
+            }
+            let (grid, levels) = pad_for_levels(&raw, self.settings.max_levels);
+            let asm = assemble(&self.mesh, &grid, &self.bcs, None, &self.settings).map_err(err)?;
+            let report = check_problem(&grid, &asm);
+            if !report.ok {
+                return Err(err("model is under-constrained — fix the setup first (run Check)"));
+            }
+            let table: Vec<MaterialProps> = opts
+                .materials
+                .iter()
+                .map(|m| {
+                    MaterialProps::new(&m.name, m.e, m.nu, m.density)
+                        .with_limits(m.stress_allow.unwrap_or(f64::INFINITY), m.strain_allow.unwrap_or(f64::INFINITY))
+                        .with_layer_limit(m.stress_allow_z.unwrap_or(f64::INFINITY))
+                })
+                .collect();
+            let nm = table.len();
+            let keep = opts.keep_material.min(nm - 1);
+            // Reference material = the first one (its E scales the weights).
+            let start = MaterialMap::uniform(&grid, table, 0, 0);
+
+            // Cells touching a support/load node stay `keep` and are left out of
+            // the risk (stress singularities at constraints are not design
+            // information); the risk mask is dilated by one cell.
+            let n = grid.cell_count();
+            let (mx, my) = (grid.nx + 1, grid.ny + 1);
+            let mut fixed = vec![-1i16; n];
+            let mut near_bc = vec![false; n];
+            for nodes in &asm.bc_nodes {
+                for &nd in nodes {
+                    let nd = nd as usize;
+                    let (x, y, z) = (nd % mx, (nd / mx) % my, nd / (mx * my));
+                    for dz in 0..2usize {
+                        for dy in 0..2usize {
+                            for dx in 0..2usize {
+                                if x >= dx && y >= dy && z >= dz {
+                                    let (cx, cy, cz) = (x - dx, y - dy, z - dz);
+                                    if cx < grid.nx && cy < grid.ny && cz < grid.nz {
+                                        let ci = (cz * grid.ny + cy) * grid.nx + cx;
+                                        if grid.scale[ci] > 0.0 {
+                                            fixed[ci] = keep as i16;
+                                            near_bc[ci] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Printed skin: cells within `skin_mm` of the surface (void or the
+            // grid edge) stay the keep material. Chebyshev distance in cells.
+            let skin_cells = if opts.skin_mm > 0.0 { ((opts.skin_mm / grid.h).ceil() as usize).max(1) } else { 0 };
+            if skin_cells > 0 {
+                let r = skin_cells as i64;
+                for cz in 0..grid.nz {
+                    for cy in 0..grid.ny {
+                        for cx in 0..grid.nx {
+                            let ci = (cz * grid.ny + cy) * grid.nx + cx;
+                            if grid.scale[ci] <= 0.0 || fixed[ci] >= 0 {
+                                continue;
+                            }
+                            let mut near_surface = false;
+                            'scan: for dz in -r..=r {
+                                for dy in -r..=r {
+                                    for dx in -r..=r {
+                                        let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
+                                        let outside = x < 0 || y < 0 || z < 0 || x >= grid.nx as i64 || y >= grid.ny as i64 || z >= grid.nz as i64;
+                                        if outside || grid.scale[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] <= 0.0 {
+                                            near_surface = true;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            }
+                            if near_surface {
+                                fixed[ci] = keep as i16;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut excluded = near_bc.clone();
+            for cz in 0..grid.nz {
+                for cy in 0..grid.ny {
+                    for cx in 0..grid.nx {
+                        let ci = (cz * grid.ny + cy) * grid.nx + cx;
+                        if !near_bc[ci] {
+                            continue;
+                        }
+                        for (dx, dy, dz) in [(1i64, 0i64, 0i64), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                            let (x, y, z) = (cx as i64 + dx, cy as i64 + dy, cz as i64 + dz);
+                            if x >= 0 && y >= 0 && z >= 0 && (x as usize) < grid.nx && (y as usize) < grid.ny && (z as usize) < grid.nz {
+                                excluded[(z as usize * grid.ny + y as usize) * grid.nx + x as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let risk_mask: Vec<bool> = (0..n).map(|i| grid.scale[i] > 0.0 && !excluded[i]).collect();
+
+            let total: f64 = (0..n).map(|i| grid.scale[i].max(0.0) as f64).sum();
+            let mut cfg = MgConfig::new();
+            cfg.w_compliance = opts.w_compliance;
+            cfg.w_risk = opts.w_risk;
+            cfg.risk_exponent = opts.risk_exponent.clamp(2.0, 20.0);
+            cfg.filter_radius_cells = opts.filter_radius.clamp(1.0, 4.0);
+            cfg.max_iter = opts.max_iter.clamp(5, 1000);
+            cfg.fixed_material = fixed;
+            cfg.layer_bond = if opts.layer_adhesion { Some(opts.bond_factor.clamp(0.05, 1.0)) } else { None };
+            cfg.risk_mask = risk_mask.clone();
+            for (m, mf) in opts.max_fraction.iter().enumerate().take(nm) {
+                if let Some(f) = mf {
+                    let mut coeff = vec![0.0; nm];
+                    coeff[m] = 1.0;
+                    cfg.budgets.push(Budget { coeff, max: f.clamp(0.0, 1.0) * total });
+                }
+            }
+            Ok((grid, levels, asm, start, cfg))
+        };
+        let nm = opts.materials.len();
+        let keep = opts.keep_material.min(nm - 1);
+        let base = self.settings;
+
+        let mut cb = |it: &filasim_core::mmgen::MgIter| -> bool {
+            let v = serde_json::json!({
+                "iteration": it.iteration, "penalty": it.penalty, "objective": it.objective,
+                "compliance": it.compliance, "risk": it.risk, "meanChange": it.mean_change,
+            });
+            let _ = progress.call1(&JsValue::NULL, &JsValue::from_str(&v.to_string()));
+            true
+        };
+        // Coarse to fine: for a big grid first optimize on ~1/6 of the cells, then
+        // continue on the fine grid from that result at full penalty. Most of the
+        // design is found where each iteration is cheap.
+        let (grid, levels, asm, start, mut cfg) = prep(opts.cells)?;
+        let mut staged = false;
+        if opts.cells >= 2400 && !opts.multi_start {
+            let (cg, cl, casm, cstart, mut ccfg) = prep((opts.cells / 6).max(500))?;
+            ccfg.max_iter = ((opts.max_iter as f64 * 0.6) as usize).clamp(5, 60);
+            let cres = optimize_multi_material_with(&cg, cl, &casm.problem, &cstart, &ccfg, base, &mut cb).map_err(err)?;
+            cfg.init_field = mm_prolong(&cg, &cres.shares, &grid, nm);
+            cfg.penalty_start = cfg.penalty_end;
+            cfg.max_iter = cfg.max_iter.min(40);
+            staged = true;
+        }
+        let res = optimize_best_of(&grid, levels, &asm.problem, &start, &cfg, base, opts.multi_start, &mut cb)
+            .map_err(err)?;
+        let best = &res.best;
+
+        self.mm_field = Some(MmField {
+            nx: grid.nx,
+            ny: grid.ny,
+            nz: grid.nz,
+            h: grid.h,
+            origin: grid.origin,
+            scale: grid.scale.clone(),
+            id: best.map.id.clone(),
+        });
+        // Region meshes per material for the viewport (chosen design).
+        self.mm_regions.clear();
+        for m in 0..nm {
+            if best.metrics.volume_fractions[m] <= 0.0 {
+                continue;
+            }
+            // Each region is blurred and contoured on its own, so neighbouring regions
+            // overlap by a fraction of a cell. Display only: grow the keep material
+            // (it forms the skin) and shrink the others so they cannot poke through it.
+            let iso = if m == keep { 0.40 } else { 0.62 };
+            let mut r = extract_region_smooth(&grid, &|ci| grid.scale[ci] > 0.0 && best.map.id[ci] as usize == m, iso);
+            r.density = m as f64;
+            if !r.indices.is_empty() {
+                self.mm_regions.push((m as u8, r));
+            }
+        }
+        let cand_json = |c: &filasim_core::mmgen::Candidate| {
+            serde_json::json!({
+                "label": c.label, "objective": c.objective, "feasible": c.feasible,
+                "compliance": c.metrics.compliance, "maxDisp": c.metrics.max_disp,
+                "riskMax": c.metrics.risk_max, "riskP": c.metrics.risk_pnorm,
+                "failing": c.metrics.failing_cells, "volumeFractions": c.metrics.volume_fractions,
+            })
+        };
+        let baselines: Vec<_> = res.candidates.iter().filter(|c| c.label.starts_with("all ")).map(cand_json).collect();
+        let mt = &best.metrics;
+        let out = serde_json::json!({
+            "iterations": res.primary.iterations, "converged": res.primary.converged,
+            "grayFraction": res.primary.gray_fraction,
+            "chosen": best.label, "candidates": res.candidates.iter().map(cand_json).collect::<Vec<_>>(),
+            "compliance": mt.compliance, "maxDisp": mt.max_disp, "riskMax": mt.risk_max, "riskP": mt.risk_pnorm,
+            "failing": mt.failing_cells, "volumeFractions": mt.volume_fractions, "massG": mt.mass_g,
+            "baselines": baselines,
+            "materials": opts.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+            "budgetUsage": res.primary.budget_usage,
+            "coarseToFine": staged,
+            "gridCells": grid.solid_count(), "gridH": grid.h,
+        });
+        Ok(out.to_string())
+    }
+
+    /// Mesh view of the analysis grid coloured by the last multi-material
+    /// result: `[hull f32 (9/tri), materialId f32 (3/tri), edges f32]`, cut
+    /// like `voxel_mesh_cut`. Errors if there is no result yet.
+    pub fn voxel_mesh_mm(&mut self, cut: bool, nx: f64, ny: f64, nz: f64, constant: f64) -> Result<js_sys::Array, JsValue> {
+        self.ensure_grid()?;
+        let f = self.mm_field.as_ref().ok_or_else(|| err("no multi-material result"))?;
+        let (grid, _) = self.grid.as_ref().unwrap();
+        let (gnx, gny) = (grid.nx, grid.ny);
+        let (h, o) = (grid.h, grid.origin);
+        let keep = move |ci: usize| -> bool {
+            if !cut {
+                return true;
+            }
+            let (cx, cy, cz) = (ci % gnx, (ci / gnx) % gny, ci / (gnx * gny));
+            nx * (o[0] + (cx as f64 + 0.5) * h) + ny * (o[1] + (cy as f64 + 0.5) * h) + nz * (o[2] + (cz as f64 + 0.5) * h) + constant >= 0.0
+        };
+        let (tris, edges, cell_of_tri) = grid.surface_mesh_where(&keep);
+        // Material of an analysis cell = material of the run-grid cell holding
+        // its centre; a void run-grid cell borrows its nearest solid neighbour.
+        let lookup = |ci: usize| -> f32 {
+            let (cx, cy, cz) = (ci % gnx, (ci / gnx) % gny, ci / (gnx * gny));
+            let p = [o[0] + (cx as f64 + 0.5) * h, o[1] + (cy as f64 + 0.5) * h, o[2] + (cz as f64 + 0.5) * h];
+            let ix = ((p[0] - f.origin[0]) / f.h).floor() as i64;
+            let iy = ((p[1] - f.origin[1]) / f.h).floor() as i64;
+            let iz = ((p[2] - f.origin[2]) / f.h).floor() as i64;
+            let at = |x: i64, y: i64, z: i64| -> Option<u8> {
+                if x < 0 || y < 0 || z < 0 || x >= f.nx as i64 || y >= f.ny as i64 || z >= f.nz as i64 {
+                    return None;
+                }
+                let k = (z as usize * f.ny + y as usize) * f.nx + x as usize;
+                if f.scale[k] > 0.0 { Some(f.id[k]) } else { None }
+            };
+            if let Some(m) = at(ix, iy, iz) {
+                return m as f32;
+            }
+            for r in 1..=2i64 {
+                for dz in -r..=r {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if let Some(m) = at(ix + dx, iy + dy, iz + dz) {
+                                return m as f32;
+                            }
+                        }
+                    }
+                }
+            }
+            0.0
+        };
+        let mut mat = Vec::with_capacity(cell_of_tri.len() * 3);
+        for &c in &cell_of_tri {
+            let m = lookup(c as usize);
+            mat.extend_from_slice(&[m, m, m]);
+        }
+        Ok(js_sys::Array::of3(
+            &js_sys::Float32Array::from(tris.as_slice()),
+            &js_sys::Float32Array::from(mat.as_slice()),
+            &js_sys::Float32Array::from(edges.as_slice()),
+        ))
+    }
+
+    pub fn mm_region_count(&self) -> u32 {
+        self.mm_regions.len() as u32
+    }
+    pub fn mm_region_material(&self, i: u32) -> u32 {
+        self.mm_regions[i as usize].0 as u32
+    }
+    pub fn mm_region_positions(&self, i: u32) -> Vec<f32> {
+        self.mm_regions[i as usize].1.positions.clone()
+    }
+    pub fn mm_region_indices(&self, i: u32) -> Vec<u32> {
+        self.mm_regions[i as usize].1.indices.clone()
+    }
+}
+
+
+/// Progress sink of `Model::optimize_with`: the browser build forwards to a JS
+/// callback, a native driver (see `filasim-native`) prints or ignores.
+pub trait OptSink {
+    /// `{"phase": ...}` JSON: the otherwise-silent pipeline stages.
+    fn phase(&self, json: &str);
+    /// One optimizer iteration: stats JSON plus the live preview buffers.
+    fn iter(
+        &self,
+        json: &str,
+        vertex_density: &[f32],
+        skel_positions: &[f32],
+        skel_indices: &[u32],
+        skel_density: &[f32],
+    );
+}
+
+struct JsSink<'a>(&'a js_sys::Function);
+
+impl OptSink for JsSink<'_> {
+    fn phase(&self, json: &str) {
+        let _ = self.0.call1(&JsValue::NULL, &JsValue::from_str(json));
+    }
+    fn iter(&self, json: &str, vd: &[f32], sp: &[f32], si: &[u32], sd: &[f32]) {
+        let args = js_sys::Array::of5(
+            &JsValue::from_str(json),
+            &js_sys::Float32Array::from(vd),
+            &js_sys::Float32Array::from(sp),
+            &js_sys::Uint32Array::from(si),
+            &js_sys::Float32Array::from(sd),
+        );
+        let _ = self.0.apply(&JsValue::NULL, &args);
+    }
+}
+
+// Not exported to JS: callable from Rust (native driver) with any sink.
+impl Model {
+    /// Hands grid, displacements and the stiffness shares of the current analysis solution to `work`.
+    fn with_solved_material<T>(
+        &self,
+        work: impl FnOnce(
+            &VoxelGrid,
+            &[f32],
+            &[f32],
+            Option<(&[f32], &filasim_core::ti::TiRatios)>,
+            Option<&filasim_core::cutcell::CutStiffness>,
+        ) -> Result<T, JsValue>,
+    ) -> Result<T, JsValue> {
+        let sol =
+            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("cell forces need an analysis solve on the current grid"));
+        }
+        // `solution_eps` stores the TOTAL material share (see solve_printed);
+        // recover the solid share by subtracting the TI infill weights, the
+        // same split the stress readback does.
+        let total: &[f32] = self.solution_eps.as_deref().unwrap_or(&grid.scale);
+        let solid_owned;
+        let (eps_solid, ti): (&[f32], Option<(&[f32], &filasim_core::ti::TiRatios)>) =
+            match &self.solution_ti {
+                Some((ti_eps, ratios)) if ti_eps.len() == grid.cell_count() => {
+                    solid_owned = total
+                        .iter()
+                        .zip(ti_eps)
+                        .map(|(t, i)| (t - i).max(0.0))
+                        .collect::<Vec<f32>>();
+                    (&solid_owned, Some((ti_eps.as_slice(), ratios)))
+                }
+                _ => (total, None),
+            };
+        // Only the plain solid solve works with the exact cells
+        let cut = self.cut_geometry.as_ref().filter(|_| self.solution_eps.is_none() && ti.is_none());
+        let cut = cut.map(|g| g.stiffness(grid, &self.settings));
+        work(grid, &sol.u, eps_solid, ti, cut.as_ref())
+    }
+
+    /// Forces of the current analysis solution at the corners of every filled cell: (cells per axis, cell size, corner of
+    /// the grid, per filled cell its number and 24 forces). Not for the browser: only the command line program uses it.
+    #[allow(clippy::type_complexity)]
+    pub fn cell_forces(&self) -> Result<([usize; 3], f64, [f64; 3], Vec<(usize, [f32; 24])>), JsValue> {
+        self.with_solved_material(|grid, u, eps, ti, cut| {
+            let forces = filasim_core::reaction::cell_forces(grid, u, eps, ti, cut, &self.settings);
+            Ok(([grid.nx, grid.ny, grid.nz], grid.h, grid.origin, forces))
+        })
+    }
+}
+
+impl Model {
+    /// Coarse-to-fine: seed the next `optimize` of this (finer) model with the
+    /// optimized density of `coarse` (solid-mode result). Both models share the
+    /// part's world frame; the coarse field is sampled trilinearly at each fine
+    /// cell centre (anchor/load cells count as 1, void as 0). Returns the number
+    /// of fine cells that received a value, 0 if nothing usable.
+    pub fn warm_start_from(&mut self, coarse: &Model) -> usize {
+        if self.ensure_grid().is_err() {
+            return 0;
+        }
+        let (Some(opt), Some((cg, _))) = (coarse.opt.as_ref(), coarse.grid.as_ref()) else {
+            return 0;
+        };
+        let mut cf = vec![0f64; cg.cell_count()];
+        for &c in &opt.anchor_cells {
+            cf[c as usize] = 1.0;
+        }
+        for (k, &c) in opt.design_cells.iter().enumerate() {
+            cf[c as usize] = opt.x_cont[k];
+        }
+        let Some((fg, _)) = self.grid.as_ref() else { return 0 };
+        let mut out = vec![0f64; fg.cell_count()];
+        let at = |ix: i64, iy: i64, iz: i64| -> f64 {
+            if ix < 0 || iy < 0 || iz < 0 || ix >= cg.nx as i64 || iy >= cg.ny as i64 || iz >= cg.nz as i64 {
+                return 0.0;
+            }
+            cf[(iz as usize * cg.ny + iy as usize) * cg.nx + ix as usize]
+        };
+        let mut n = 0usize;
+        for z in 0..fg.nz {
+            for y in 0..fg.ny {
+                for x in 0..fg.nx {
+                    let p = [
+                        fg.origin[0] + (x as f64 + 0.5) * fg.h,
+                        fg.origin[1] + (y as f64 + 0.5) * fg.h,
+                        fg.origin[2] + (z as f64 + 0.5) * fg.h,
+                    ];
+                    // continuous coarse-cell coordinates, cell centres at integers
+                    let u = [
+                        (p[0] - cg.origin[0]) / cg.h - 0.5,
+                        (p[1] - cg.origin[1]) / cg.h - 0.5,
+                        (p[2] - cg.origin[2]) / cg.h - 0.5,
+                    ];
+                    let (i0, j0, k0) = (u[0].floor() as i64, u[1].floor() as i64, u[2].floor() as i64);
+                    let (tx, ty, tz) = (u[0] - i0 as f64, u[1] - j0 as f64, u[2] - k0 as f64);
+                    let mut v = 0.0;
+                    for (dz, wz) in [(0, 1.0 - tz), (1, tz)] {
+                        for (dy, wy) in [(0, 1.0 - ty), (1, ty)] {
+                            for (dx, wx) in [(0, 1.0 - tx), (1, tx)] {
+                                v += wx * wy * wz * at(i0 + dx, j0 + dy, k0 + dz);
+                            }
+                        }
+                    }
+                    if v > 0.0 {
+                        n += 1;
+                    }
+                    out[(z * fg.ny + y) * fg.nx + x] = v;
+                }
+            }
+        }
+        self.warm_field = Some(out);
+        n
+    }
+
+    /// Mass per cell of an infill design on `grid`; the plain occupancy if the two do not belong together.
+    fn design_mass(&self, grid: &VoxelGrid, opt: &OptOutput) -> Vec<f32> {
+        let split = filasim_core::simp::classify_cells(grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin)
+            .with_solid(grid, &self.solid_rods);
+        let x: Vec<f64> = opt.x_binned.iter().map(|&v| v as f64).collect();
+        if split.design.len() == x.len() {
+            filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x)
+        } else {
+            grid.scale.clone()
+        }
+    }
+
+    /// Keep the mass of the infill design for self-weight: new loads drop the design itself, and without this
+    /// [`Model::solve_optimized`] would weigh the part as if it were solid.
+    pub fn keep_design_mass(&mut self) {
+        if let (Some((grid, _)), Some(opt)) = (self.grid.as_ref(), self.opt.as_ref()) {
+            self.taken_mass = Some(self.design_mass(grid, opt));
+        }
+    }
+
+    /// Take over the printable infill design of `other`, computed on another grid, so that [`Model::solve_optimized`] can
+    /// judge the SAME zones with other cells. Walls and solid layers come from this grid's own geometry; every infill
+    /// cell gets the density printed at its place.
+    pub fn take_design(&mut self, other: &Model) -> Result<(), JsValue> {
+        self.ensure_grid()?;
+        let (Some(opt), Some((from, _))) = (other.opt.as_ref().filter(|o| !o.solid), other.grid.as_ref()) else {
+            return Err(err("no infill design to take over"));
+        };
+        let (grid, _) = self.grid.as_ref().unwrap();
+        let split = filasim_core::simp::classify_cells(grid, opt.wall_mm, opt.tb_mm, opt.tb_mm, self.composite_skin)
+            .with_solid(grid, &self.solid_rods);
+        let n = [from.nx as i64, from.ny as i64, from.nz as i64];
+        let infill = |c: [i64; 3]| {
+            let inside = (0..3).all(|a| (0..n[a]).contains(&c[a]));
+            inside.then(|| opt.cell_density.get(&(((c[2] * n[1] + c[1]) * n[0] + c[0]) as u32)).copied()).flatten()
+        };
+        // Where the other grid has wall, the nearest infill counts; two cells away there is none that belongs here
+        let mut near: Vec<[i64; 3]> =
+            (-2..=2).flat_map(|z| (-2..=2).flat_map(move |y| (-2..=2).map(move |x| [x, y, z]))).collect();
+        near.sort_by_key(|d| d.iter().map(|x| x * x).sum::<i64>());
+        let x: Vec<f64> = split
+            .design
+            .iter()
+            .map(|&ci| {
+                let ci = ci as usize;
+                let cell = [ci % grid.nx, ci / grid.nx % grid.ny, ci / (grid.nx * grid.ny)];
+                let home: [i64; 3] = std::array::from_fn(|a| {
+                    ((grid.origin[a] + (cell[a] as f64 + 0.5) * grid.h - from.origin[a]) / from.h).floor() as i64
+                });
+                let found = near.iter().find_map(|d| infill(std::array::from_fn(|a| home[a] + d[a])));
+                found.unwrap_or(opt.base_density)
+            })
+            .collect();
+        self.taken_mass = Some(filasim_core::simp::build_vfrac(grid, &split.design, &split.skin_frac, &x));
+        self.opt_eps = Some(filasim_core::simp::build_eps(
+            grid, &split.skin, &split.design, &split.skin_frac, &x, opt.eval_exp, opt.eval_coeff,
+        ));
+        Ok(())
+    }
+
+    /// The optimized density field on its grid: (cells per axis, cell size,
+    /// corner, density per cell). Load and support cells count as 1, void as 0.
+    #[allow(clippy::type_complexity)]
+    pub fn density_field(&self) -> Result<([usize; 3], f64, [f64; 3], Vec<f32>), JsValue> {
+        let opt = self.opt.as_ref().ok_or_else(|| err("no optimization result"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let mut field = vec![0f32; grid.cell_count()];
+        for (&c, &x) in opt.design_cells.iter().zip(&opt.x_cont) {
+            field[c as usize] = x as f32;
+        }
+        if opt.solid {
+            for &c in &opt.anchor_cells {
+                field[c as usize] = 1.0;
+            }
+        }
+        Ok(([grid.nx, grid.ny, grid.nz], grid.h, grid.origin, field))
+    }
+
+    /// Smooth, fine-resolution surface of the optimized shape (Part Topo result):
+    /// the continuous density field is re-extracted on a lattice `refine`× finer
+    /// than the FE grid, smoothed, then decimated to `tolerance_mm`.
+    /// Returns (positions, indices, triangles before decimation).
+    pub fn fine_surface(
+        &self,
+        threshold: f64,
+        refine: usize,
+        smooth_passes: usize,
+        tolerance_mm: f64,
+        max_edge_mm: f64,
+    ) -> Result<(Vec<f32>, Vec<u32>, usize), JsValue> {
+        let opt = self.opt.as_ref().ok_or_else(|| err("no optimization result"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        let mut field: std::collections::HashMap<u32, f64> = std::collections::HashMap::with_capacity(opt.design_cells.len());
+        for (i, &c) in opt.design_cells.iter().enumerate() {
+            field.insert(c, opt.x_cont[i]);
+        }
+        if opt.solid {
+            for &c in &opt.anchor_cells {
+                field.insert(c, 1.0);
+            }
+        }
+        let value = |ci: usize| field.get(&(ci as u32)).copied().unwrap_or(0.0);
+        let mut r = filasim_core::bins::extract_iso_fine(grid, &value, threshold.clamp(0.0, 1.0) + 1.3e-4, refine);
+        filasim_core::decimate::weld_vertices(&mut r.positions, &mut r.indices, 1e-5);
+        let before = r.indices.len() / 3;
+        taubin_smooth(&mut r.positions, &r.indices, smooth_passes);
+        filasim_core::decimate::decimate(
+            &mut r.positions,
+            &mut r.indices,
+            &filasim_core::decimate::DecimateOpts { tolerance_mm, max_edge_mm },
+        );
+        Ok((r.positions, r.indices, before))
+    }
+
+    /// Run the density optimization + binning + verification. `opts_json`
+    /// is an OptimizeOpts object; budgetPct is the target mean INFILL
+    /// density of the interior in percent — the number a user compares to a
+    /// slicer's uniform infill setting (the solid skin is on top of it).
+    /// Progress gets
+    /// called per iteration with (jsonString, Float32Array vertexDensity,
+    /// Float32Array skeletonPositions, Uint32Array skeletonIndices) — the
+    /// skeleton is the evolving isosurface of cells denser than 40%.
+    /// The perimeter count is also written into the
+    /// exported 3MF as the PART's wall_loops (modifiers never pin walls), so
+    /// the print matches the analysis assumption.
+    pub fn optimize_with(
+        &mut self,
+        opts_json: &str,
+        progress: &dyn OptSink,
+    ) -> Result<String, JsValue> {
+        self.checked_solid = None;
+        self.refuse_one_sided()?;
+        self.ensure_grid()?;
+        let opts: OptimizeOpts = serde_json::from_str(opts_json).map_err(err)?;
+        // Phase pushes ride the SAME JS progress callback, as a single
+        // `{"phase": ...}` JSON argument with no buffers — the worker forwards
+        // them so the busy chip can narrate the otherwise-silent stages
+        // (assembly, verification, baselines, region extraction).
+        let emit_phase = |v: serde_json::Value| {
+            progress.phase(&v.to_string());
+        };
+        emit_phase(serde_json::json!({"phase": "assemble"}));
+        let solid = opts.solid;
+        // Calibrated pattern law: every stiffness EVALUATION uses this. In SOLID
+        // topology mode the kept material is plain solid plastic, so the eval
+        // law is LINEAR E = ρ — exact at the {void, solid} endpoints.
+        let (eval_exp, eval_coeff) = if solid {
+            (1.0, 1.0)
+        } else {
+            (opts.exponent.clamp(1.0, 3.5), opts.coeff.clamp(0.05, 2.0))
+        };
+        // Optimizer law: binary AND solid modes swap in SIMP penalization p=3 so
+        // the continuous field converges toward the extremes ({floor, solid} for
+        // binary, {void, solid} for topology) before quantization — quantizing a
+        // physically-graded (n≈1.5) field straight to two levels throws away far
+        // more.
+        let (opt_exp, opt_coeff) =
+            if opts.binary || solid { (3.0, 1.0) } else { (eval_exp, eval_coeff) };
+        // SOLID mode lower bound is ersatz VOID (material removed), not a
+        // printability floor; everything else uses the printable band.
+        let floor = if solid { 1e-3 } else { (opts.floor_pct / 100.0).clamp(0.01, 0.5) };
+        let cap = if solid { 1.0 } else { (opts.cap_pct / 100.0).clamp(floor + 0.05, 1.0) };
+        let budget_pct = opts.budget_pct;
+        let (perimeters, wall_mm) = resolve_wall(opts.perimeters, opts.line_width);
+        let smooth_iters = (opts.smooth_iters as usize).min(60);
+        let n_bins = (opts.n_bins as usize).clamp(2, 4);
+
+        // Assemble + check before burning time. MULTI-LOAD (DESIGN §13): when
+        // load cases are registered, the FIRST is the primary (drives the cache
+        // + skin classification) and the rest are weighted extras; the optimizer
+        // minimizes the weighted-sum compliance. No cases ⇒ single-load via
+        // `self.bcs` (the byte-identical path).
+        let (grid, levels) = self.grid.as_ref().unwrap();
+        let primary_bcs: &[BcSpec] =
+            if self.load_cases.is_empty() { &self.bcs } else { &self.load_cases[0].0 };
+        // DESIGN §16 dec. 4: acceleration steps ARE optimized now. Each case's
+        // summed accel drives a MASS-ONLY assemble — remote masses (F = m·a) and
+        // the RBM load flag are realized, but the distributed self-weight FORCE
+        // is left out (empty vfrac) and recomputed from the LIVE density every
+        // SIMP iteration via `LoadSet::{primary,extra}_body`. No accel ⇒
+        // `mass_only_body` is None ⇒ the plain surface-load assembly, byte-
+        // identical to the pre-accel path.
+        let primary_accel =
+            if self.load_cases.is_empty() { self.accel } else { self.load_cases[0].2 };
+        let asm = assemble(
+            &self.mesh,
+            grid,
+            primary_bcs,
+            Self::mass_only_body(primary_accel, self.density),
+            &self.settings,
+        )
+        .map_err(err)?;
+        let report = check_problem(grid, &asm);
+        if !report.ok {
+            return Err(err("model is under-constrained — fix the setup first (run Check)"));
+        }
+        let mut load_set = filasim_core::simp::LoadSet {
+            primary_body: Self::opt_body_accel(primary_accel, self.density),
+            ..Default::default()
+        };
+        if !self.load_cases.is_empty() {
+            load_set.primary_weight = self.load_cases[0].1;
+            for (case_bcs, w, case_accel) in &self.load_cases[1..] {
+                let a = assemble(
+                    &self.mesh,
+                    grid,
+                    case_bcs,
+                    Self::mass_only_body(*case_accel, self.density),
+                    &self.settings,
+                )
+                .map_err(err)?;
+                if !check_problem(grid, &a).ok {
+                    return Err(err("a load case is under-constrained — fix the setup first (run Check)"));
+                }
+                load_set.extra.push((a.problem, *w));
+                load_set.extra_body.push(Self::opt_body_accel(*case_accel, self.density));
+            }
+        }
+        // DESIGN §16 dec. 10: a self-weight-loaded optimization compares designs
+        // that each carry their OWN true weight — surfaced with a fine-print note.
+        let has_self_weight = load_set.has_self_weight();
+        // DESIGN §20 dec. 5/7: the BC singularity exclusion, unioned over EVERY
+        // included step so the envelope scores one consistent cell set. Only the
+        // strength goal reads it (budget/match never build a criterion mask), so
+        // those paths stay byte-identical.
+        let bc_excl = if opts.goal == "strength" {
+            let sets: Vec<&[BcSpec]> = if self.load_cases.is_empty() {
+                vec![&self.bcs]
+            } else {
+                self.load_cases.iter().map(|(b, _, _)| b.as_slice()).collect()
+            };
+            self.bc_exclusion(grid, &sets)?
+        } else {
+            Vec::new()
+        };
+        let bc_excl_cells = bc_excl.iter().filter(|&&e| e).count();
+
+        let params = OptimizeParams {
+            // Budget = target mean INFILL density of the interior — the
+            // engine clamps it to the printable [floor, cap] band.
+            // §26: the frequency goal swaps the OBJECTIVE, not the budget — the
+            // mass constraint stays exactly what the user asked for.
+            objective: if opts.goal == "frequency" {
+                filasim_core::simp::Objective::MaxFundamental
+            } else {
+                filasim_core::simp::Objective::Compliance
+            },
+            budget: (budget_pct / 100.0).clamp(0.01, 1.0),
+            exponent: opt_exp,
+            coeff: opt_coeff,
+            floor,
+            cap,
+            wall_mm,
+            top_mm: (opts.top_bottom_layers.min(20) as f64
+                * opts.layer_height.clamp(0.04, 0.6))
+            .min(5.0),
+            bottom_mm: (opts.top_bottom_layers.min(20) as f64
+                * opts.layer_height.clamp(0.04, 0.6))
+            .min(5.0),
+            composite_skin: self.composite_skin,
+            solid_rods: self.solid_rods.clone(),
+            solid_cells: match &self.solid_body {
+                Some(body) if solid => {
+                    let hi = std::array::from_fn(|a| grid.origin[a] + [grid.nx, grid.ny, grid.nz][a] as f64 * grid.h);
+                    let inside = VoxelGrid::voxelize_in_box(body, grid.h, grid.origin, hi);
+                    (0..grid.cell_count() as u32).filter(|&c| inside.scale[c as usize] >= 0.5).collect()
+                }
+                _ => Vec::new(),
+            },
+            budget_of_part: opts.budget_of_part,
+            symmetry: opts.symmetry.as_ref().and_then(|v| {
+                if v.len() == 4 && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) > 1e-12 {
+                    Some([v[0], v[1], v[2], v[3]])
+                } else {
+                    None
+                }
+            }),
+            // Minimum member size in mm, as wide as the part needs it; the core maps it
+            // to a filter radius and applies its own cell-radius bounds.
+            min_member_mm: opts.min_member_mm.max(0.0),
+            // SOLID topology mode: material removal (no skin). The
+            // self-supporting overhang filter is available in every mode (in
+            // infill modes it shapes the dense regions; unsupported cells fall
+            // to the floor density instead of void).
+            solid_mode: solid,
+            retain_bc: opts.retain_bc,
+            self_support: opts.self_support,
+            overhang_deg: opts.overhang_deg.clamp(0.0, 90.0),
+            layer_weight: if opts.layer_strength {
+                (self.strength_z / self.strength).powi(2).clamp(0.04, 1.0)
+            } else {
+                1.0
+            },
+            // Cap is a safety net; the change-based convergence criterion
+            // normally stops the loop earlier. Raised from 40 — complex parts
+            // can still be moving at 40.
+            projection: opts.projection,
+            max_iter: opts.max_iter.clamp(1, 1000),
+            ..Default::default()
+        };
+
+        // ---- pipeline (core) ----
+        // The orchestration — goal-match budget secant, binning, the binned
+        // verification + uniform/solid reference solves, and region extraction —
+        // lives in filasim_core::pipeline::run_optimization. This adapter resolves
+        // params (above), marshals the per-iteration callback to JS, and
+        // serializes the outcome. The grid/mesh borrows are disjoint fields from
+        // the &mut solver_cache the pipeline takes.
+        let goal_match = opts.goal == "match" && !solid;
+        // Strength goal (§17): all three modes (dec. 7). Allowables are the
+        // material's solid strengths; graded knockdown happens per cell in the
+        // core (same Gibson–Ashby factor as the SF display, so "optimizer says
+        // SF 2.0" matches the plot). Target clamped inside the meaningful band
+        // (≥ SF_CAP would always be infeasible by construction).
+        let strength_goal = (opts.goal == "strength").then(|| filasim_core::pipeline::StrengthGoal {
+            target: opts.sf_target.clamp(1.0, 9.5),
+            spec: filasim_core::strength::StrengthSpec {
+                measure: filasim_core::strength::SfMeasure::parse(&opts.sf_measure)
+                    .unwrap_or(filasim_core::strength::SfMeasure::Both),
+                strength: self.strength,
+                strength_z: self.strength_z,
+                shear_z: self.shear_strength_z_eff(),
+            },
+            local: opts.sf_local,
+        });
+        // Frequency goal (§26): maximize f1 at the user's budget. Force-free —
+        // only the PRIMARY case's supports enter (the modal design note §3 rule,
+        // reused verbatim), so extra load cases are silently irrelevant here and
+        // the UI says so. Remote point masses DO matter and are lumped from the
+        // BCs exactly as `modal_analysis` does, so a motor/battery mount drags
+        // the design the way it drags the real part.
+        let freq_spec = (opts.goal == "frequency").then(|| filasim_core::simp::FreqSpec {
+            density: self.density,
+            extra_mass: filasim_core::attach::point_mass_lumping(&self.mesh, grid, primary_bcs),
+            num_modes: 0, // module default
+            kappa: 0.0,   // module default
+        });
+        let ref_frac = (budget_pct / 100.0).clamp(params.floor, params.cap);
+        // Manual level override (binary {floor,1} or user densities): clamp,
+        // sort, dedup once here; the pipeline takes the list verbatim.
+        let levels_clean: Option<Vec<f64>> = opts.levels_pct.as_ref().and_then(|user| {
+            if user.is_empty() {
+                None
+            } else {
+                let mut l: Vec<f64> = user.iter().map(|&p| (p / 100.0).clamp(0.01, 1.0)).collect();
+                l.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                l.dedup_by(|a, b| (*a - *b).abs() < 0.005);
+                Some(l)
+            }
+        });
+        let warm = self.warm_field.take().filter(|w| w.len() == grid.cell_count());
+        let surface = if strength_goal.is_some() && !solid {
+            filasim_core::surfshell::condition_sliced(&self.mesh_orig.tris, grid.h).0
+        } else {
+            Vec::new()
+        };
+        let cfg = filasim_core::pipeline::PipelineCfg {
+            warm_field: warm.as_deref(),
+            eval: filasim_core::pipeline::EvalLaw { exp: eval_exp, coeff: eval_coeff },
+            goal_match,
+            strength: strength_goal,
+            freq: freq_spec.as_ref(),
+            ref_frac,
+            n_bins,
+            levels_pct: levels_clean.as_deref(),
+            smooth_iters,
+            bc_excl: &bc_excl,
+            // The blank's surface is not the surface of a carved shape
+            surface: (!solid).then_some(surface.as_slice()),
+            checks: filasim_core::pipeline::CheckCfg {
+                verify: opts.verify_design,
+                baselines: opts.baselines,
+                fast_tol: opts.fast_check,
+            },
+        };
+        let tris = &self.mesh.tris;
+        let max_iter = params.max_iter;
+        // Isosurface threshold for the live "shape emerging" preview.
+        const SKEL_DENSITY: f64 = 0.4;
+        let oc = filasim_core::pipeline::run_optimization(
+            &mut self.solver_cache,
+            grid,
+            *levels,
+            &asm.problem,
+            &self.settings,
+            &params,
+            &cfg,
+            &load_set,
+            |upd, x_phys, design_cells| {
+                let mut field: std::collections::HashMap<u32, f64> =
+                    std::collections::HashMap::with_capacity(design_cells.len());
+                for (k, &c) in design_cells.iter().enumerate() {
+                    field.insert(c, x_phys[k]);
+                }
+                // Inline vertex sampling (cannot call &self methods here).
+                let vd = sample_field_static(tris, grid, &field);
+                // Evolving dense-core isosurface on the CONTINUOUS filtered field
+                // (smooth level set; a per-cell binary indicator grows tent spikes
+                // wherever a single cell crosses the threshold).
+                let value = |ci: usize| field.get(&(ci as u32)).copied().unwrap_or(0.0);
+                let mut skel = extract_iso(grid, &value, SKEL_DENSITY);
+                taubin_smooth(&mut skel.positions, &skel.indices, 3);
+                let skel_density = sample_points_static(&skel.positions, grid, &field);
+                let json = serde_json::json!({
+                    "iteration": upd.progress.iteration,
+                    "maxIter": max_iter,
+                    "pass": upd.pass,
+                    "passes": upd.passes,
+                    "budgetNow": upd.budget,
+                    "compliance": upd.progress.compliance,
+                    // §26: the frequency arm solves no static case, so
+                    // `compliance` is 0 there and this is the live headline.
+                    "f1Hz": upd.progress.f1_hz,
+                    "massFrac": upd.progress.mass_frac,
+                    "meanInfill": upd.progress.mean_infill,
+                    "change": upd.progress.change,
+                    "meanChange": upd.progress.mean_change,
+                    "innerIters": upd.progress.inner_iters,
+                    "innerRes": upd.progress.inner_residual,
+                })
+                .to_string();
+                progress.iter(&json, &vd, &skel.positions, &skel.indices, &skel_density);
+            },
+            |phase| {
+                use filasim_core::pipeline::PipelinePhase as P;
+                emit_phase(match phase {
+                    P::ReferenceSolve => serde_json::json!({"phase": "reference"}),
+                    P::Preflight => serde_json::json!({"phase": "preflight"}),
+                    P::SfEval => serde_json::json!({"phase": "sf_eval"}),
+                    P::OptimizePass { pass, passes } => {
+                        serde_json::json!({"phase": "optimize_pass", "pass": pass, "passes": passes})
+                    }
+                    P::Binning => serde_json::json!({"phase": "binning"}),
+                    P::VerifySolve => serde_json::json!({"phase": "verify"}),
+                    P::UniformSolve => serde_json::json!({"phase": "uniform"}),
+                    P::SolidSolve => serde_json::json!({"phase": "solid_ref"}),
+                    P::StressRecovery => serde_json::json!({"phase": "stress"}),
+                    P::Regions => serde_json::json!({"phase": "regions"}),
+                    P::Smoothing => serde_json::json!({"phase": "smoothing"}),
+                });
+            },
+        )
+        .map_err(err)?;
+        // Everything after the pipeline (summary, stress eps, baseline stashes,
+        // and the worker's region/vertex-buffer collection once this returns).
+        emit_phase(serde_json::json!({"phase": "finalize"}));
+
+        // ---- mass + summary (gram conversion needs the material density) ----
+        let cell_vol = grid.h * grid.h * grid.h;
+        let grams =
+            |infill_vol: f64| (oc.vol_skin + oc.sum_f + infill_vol) * cell_vol * self.density * 1e6;
+        let mass_part = grams(oc.infill_vol_binned);
+        let mass_solid = grams(oc.w_sum);
+        let n_solid = oc.vol_skin + oc.sum_f + oc.w_sum;
+        let mass_frac = (oc.vol_skin + oc.sum_f + oc.infill_vol_binned) / n_solid;
+
+        let bin_counts: Vec<usize> = (0..oc.centers.len())
+            .map(|c| oc.bins.iter().filter(|&&b| b as usize == c).count())
+            .collect();
+        let mut summary_v = serde_json::json!({
+            "iterations": oc.total_iters,
+            "converged": oc.design_converged,
+            "verifyIters": oc.verify_iters,
+            "uniformIters": oc.uniform_iters,
+            "solidIters": oc.solid_iters,
+            "bins": oc.centers.iter().zip(&bin_counts).map(|(&d, &n)| serde_json::json!({
+                "density": d, "cells": n,
+            })).collect::<Vec<_>>(),
+            "baseDensity": oc.centers[0],
+            "regionCount": oc.regions.len(),
+            "massGrams": mass_part,
+            "massSolidGrams": mass_solid,
+            "massFrac": mass_frac,
+            // Achieved mean infill of the binned layout — the uniform-print
+            // percentage the comparison card references ("vs X% uniform").
+            "meanInfill": oc.mean_binned,
+            // Requested budget after printable-floor/cap clamping.
+            "targetInfill": oc.effective_budget,
+            // NaN (a skipped baseline) serializes as null; the UI hides the card row.
+            "stiffnessVsSolid": oc.c_solid / oc.c_binned,
+            "gainVsUniform": oc.c_uniform / oc.c_binned - 1.0,
+            "verified": oc.verified,
+            "baselinesSolved": opts.baselines,
+            "maxDisplacement": oc.max_disp,
+            // Max |u| of the equal-mass uniform + fully-solid baseline solves,
+            // for the Results-view provenance card. Baselines are stashed (and
+            // selectable) for infill modes only — see the stash block below.
+            "uniformMaxDisp": oc.max_disp_uniform,
+            "solidMaxDisp": oc.max_disp_solid,
+            "hasBaselines": !solid && opts.baselines,
+            // DESIGN §16 dec. 10: with acceleration active every design carries
+            // its OWN self-weight (the fully-solid baseline is heavier and sags
+            // more) — the comparison card shows a fine-print note.
+            "selfWeight": has_self_weight,
+            "binary": opts.binary,
+            "solid": solid,
+            "goal": if goal_match {
+                "match"
+            } else if strength_goal.is_some() {
+                "strength"
+            } else if freq_spec.is_some() {
+                "frequency"
+            } else {
+                "budget"
+            },
+            "passes": oc.pass_trace.len(),
+        });
+        if freq_spec.is_some() {
+            // Frequency summary (§26). `f1Hz` is the DELIVERED (binned) number —
+            // the continuous field it came from is not printable, so reporting
+            // that one would overstate the result. `f1UniformHz` is the same
+            // mass spent as plain uniform infill: the only honest way to read
+            // the gain, and it is quoted even when negative.
+            let o = summary_v.as_object_mut().unwrap();
+            o.insert("f1Hz".into(), serde_json::json!(oc.f1_binned));
+            o.insert("f1UniformHz".into(), serde_json::json!(oc.f1_uniform));
+            o.insert("f1DesignHz".into(), serde_json::json!(oc.f1_design));
+            o.insert(
+                "f1GainVsUniform".into(),
+                serde_json::json!(if oc.f1_uniform > 0.0 {
+                    oc.f1_binned / oc.f1_uniform - 1.0
+                } else {
+                    0.0
+                }),
+            );
+            // Quantization loss: how much of the optimizer's gain binning gave
+            // back. Large ⇒ the design wanted a grading the level count can't
+            // express, and more bins would help.
+            o.insert(
+                "f1BinningLoss".into(),
+                serde_json::json!(if oc.f1_design > 0.0 {
+                    1.0 - oc.f1_binned / oc.f1_design
+                } else {
+                    0.0
+                }),
+            );
+            // §26 / modal design note §3: the eigenproblem is force-free and
+            // takes ONE support set. Extra load cases contributed nothing, and
+            // silently ignoring them would be the wrong kind of quiet.
+            o.insert(
+                "f1IgnoredLoadCases".into(),
+                serde_json::json!(self.load_cases.len().saturating_sub(1)),
+            );
+        }
+        if let Some(sg) = &strength_goal {
+            // Strength summary (§17): target vs achieved, the pre-flight's
+            // best-achievable ceiling, and the binding-region diagnosis the
+            // infeasibility banner narrates (dec. 6).
+            let o = summary_v.as_object_mut().unwrap();
+            o.insert("sfTarget".into(), serde_json::json!(sg.target));
+            o.insert("sfAchieved".into(), serde_json::json!(oc.sf_crit));
+            o.insert("sfBest".into(), serde_json::json!(oc.sf_crit_cap));
+            o.insert("sfFeasible".into(), serde_json::json!(oc.sf_feasible));
+            o.insert(
+                "sfMeasure".into(),
+                serde_json::json!(match sg.spec.measure {
+                    filasim_core::strength::SfMeasure::Material => "material",
+                    filasim_core::strength::SfMeasure::Layer => "layer",
+                    filasim_core::strength::SfMeasure::Both => "both",
+                }),
+            );
+            o.insert("sfPerStep".into(), serde_json::json!(oc.sf_per_step));
+            o.insert("bindingCellCount".into(), serde_json::json!(oc.binding_cells.len()));
+            o.insert("bindingSkinShare".into(), serde_json::json!(oc.binding_skin_share));
+            // §20 dec. 5/7: how much the criterion stopped scoring, so the
+            // exclusion is never silent.
+            o.insert("bcExcludedCells".into(), serde_json::json!(bc_excl_cells));
+            o.insert(
+                "sfTrace".into(),
+                serde_json::json!(oc.sf_trace
+                    .iter()
+                    .map(|&(b, sf)| serde_json::json!({"budget": b, "sf": sf}))
+                    .collect::<Vec<_>>()),
+            );
+        }
+        if goal_match {
+            let o = summary_v.as_object_mut().unwrap();
+            o.insert("refUniformPct".into(), serde_json::json!(ref_frac * 100.0));
+            o.insert("targetCompliance".into(), serde_json::json!(oc.c_target));
+            o.insert("achievedCompliance".into(), serde_json::json!(oc.c_binned));
+            o.insert("matchDeviation".into(), serde_json::json!(oc.c_binned / oc.c_target - 1.0));
+            // Mass of the uniform reference print (same skin, ref% interior).
+            o.insert(
+                "massUniformRefGrams".into(),
+                serde_json::json!(grams(ref_frac * oc.design_cells.len() as f64)),
+            );
+            o.insert(
+                "passTrace".into(),
+                serde_json::json!(oc.pass_trace
+                    .iter()
+                    .map(|&(b, c)| serde_json::json!({"budget": b, "compliance": c}))
+                    .collect::<Vec<_>>()),
+            );
+        }
+        let summary = summary_v.to_string();
+
+        // ---- deformed-view Solution + stress eps ----
+        let (mx, my, mz) = (grid.nx + 1, grid.ny + 1, grid.nz + 1);
+        self.solution_eps = Some(oc.solution_eps);
+        // Keep the optimized stiffness field for the per-step Results roster: it
+        // survives load-step changes so solve_optimized can re-evaluate this one
+        // design under every load step (DESIGN §13).
+        self.opt_eps = self.solution_eps.clone();
+        self.solution = Some(Solution {
+            u: oc.u_binned.iter().map(|&v| v as f32).collect(),
+            mx,
+            my,
+            mz,
+            h: grid.h,
+            origin: grid.origin,
+            active: active_nodes(grid),
+            // The optimizer's outer count of the final pass (what the progress UI
+            // reports); residual/converged are the binned verification solve's.
+            iterations: oc.design_iters,
+            rel_residual: oc.verify_residual,
+            converged: oc.verify_converged,
+            residuals: Vec::new(),
+        });
+
+        // ---- stash the equal-mass uniform + solid baseline solutions ----
+        // The pipeline already solved these for the comparison card and we now
+        // keep their displacement fields (otherwise discarded). Stashing them
+        // here lets the Results view switch to them instantly (same grid, so a
+        // stash is just the u vector + its eps). Infill modes only: in solid
+        // (Part Topo) mode the baselines live on the full envelope, not the
+        // carved body, so they would be misleading — drop any stale ones.
+        // The optimized solution itself is stashed by the caller (stash_result).
+        if !solid && opts.baselines {
+            let active = active_nodes(grid);
+            let (gh, gorigin) = (grid.h, grid.origin);
+            let mk = |u: &[f64], eps: &[f32]| StashedResult {
+                sol: Solution {
+                    u: u.iter().map(|&v| v as f32).collect(),
+                    mx,
+                    my,
+                    mz,
+                    h: gh,
+                    origin: gorigin,
+                    active: active.clone(),
+                    iterations: 0,
+                    rel_residual: 0.0,
+                    converged: true,
+                    residuals: Vec::new(),
+                },
+                eps: Some(eps.to_vec()),
+            };
+            self.results.insert("uniform".into(), mk(&oc.u_uniform, &oc.eps_uniform));
+            self.results.insert("solid".into(), mk(&oc.u_solid, &oc.eps_solid));
+        } else {
+            self.results.remove("uniform");
+            self.results.remove("solid");
+        }
+
+        // ---- store the optimization result ----
+        let mut field: std::collections::HashMap<u32, f64> = Default::default();
+        for (i, &c) in oc.design_cells.iter().enumerate() {
+            field.insert(c, oc.x_binned[i]);
+        }
+        self.opt = Some(OptOutput {
+            regions: oc.regions,
+            regions_raw: oc.regions_raw,
+            base_density: oc.centers[0],
+            cell_density: field,
+            design_cells: oc.design_cells,
+            x_cont: oc.x_cont,
+            perimeters,
+            top_bottom_layers: opts.top_bottom_layers.min(20),
+            solid_pattern: opts.solid_pattern.clone(),
+            summary: summary.clone(),
+            solid,
+            anchor_cells: oc.skin_cells,
+            iso_threshold: 0.5,
+            bins: oc.bins,
+            centers: oc.centers,
+            x_binned: oc.x_binned.iter().map(|&x| x as f32).collect(),
+            wall_mm,
+            tb_mm: params.top_mm,
+            eval_exp,
+            eval_coeff,
+            smooth_iters: smooth_iters as u32,
+            binary: opts.binary,
+        });
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod checked_solid_tests {
+    use super::*;
+
+    #[test]
+    fn validated_problem_is_single_use_and_tracks_inputs() {
+        let mesh = primitives::boxx([0.; 3], [8., 4., 4.]);
+        let mut model = Model::from_import(mesh, 1, None, "beam");
+        model.set_voxel_size(1.0);
+        let face = |first| model.parents.iter().enumerate()
+            .filter_map(|(i, &p)| (p / 2 == first).then_some(i as u32))
+            .collect::<Vec<_>>();
+        let fixed = face(0);
+        let loaded = face(1);
+        model.add_fixed(&fixed);
+        model.add_force(&loaded, 10., 0., 0.);
+        let check = |m: &mut Model| {
+            m.check().unwrap();
+            assert!(m.checked_solid.is_some());
+        };
+        check(&mut model);
+        let cached = model.solve().unwrap();
+        assert!(model.checked_solid.is_none());
+        model.solver_cache = None;
+        assert_eq!(cached, model.solve().unwrap());
+
+        check(&mut model);
+        model.add_force(&loaded, 10., 0., 0.);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_accel(0., 0., -9810.);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_material(2100., 0.3, 1.2, 50., 30., None);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.set_voxel_size(0.8);
+        assert!(model.checked_solid.is_none());
+        check(&mut model);
+        model.clear_bcs();
+        model.check().unwrap();
+        assert!(model.checked_solid.is_none());
+    }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-25 for smartMaterialGenerator, see NOTICE.md
 
 // Result-surface data + meshes: the analysis voxel hull (+ cell edges +
 // element-density tint), the voxel-result surface (exact nodal displacements,
@@ -44,6 +45,9 @@ export class ResultSurfaceManager {
   meshDensity = false;
   // Force the density ramp on mesh cells (inherent-strain layer view).
   meshFieldColor = false;
+  /** Multi-material fork: palette (hex per material index); when set, the
+   *  per-vertex value channel carries material indices and colours the cells. */
+  meshMaterials: string[] | null = null;
 
   // Build-sim live preview: faint full-hull ghost (deactivated voxels) + a
   // growing deformed active hull (already-printed voxels, exaggeration baked in).
@@ -327,6 +331,29 @@ export class ResultSurfaceManager {
     }
   }
 
+  /** Ghost the voxel-result surface the way the STL ghosts (DESIGN §27
+   *  dec. 15). Without this, turning on the analysis-voxel surface while a
+   *  local refinement is drawn puts the WHOLE part's voxel hull, opaque, over
+   *  the box — so the refined cells are invisible among all the others. */
+  setVoxResGhost(on: boolean) {
+    const vr = this.voxRes;
+    if (!vr) return;
+    for (const c of vr.group.children) {
+      const m = (c as THREE.Mesh).material as THREE.Material | undefined;
+      if (!m || !(m as THREE.MeshStandardMaterial).isMaterial) continue;
+      if (c instanceof THREE.LineSegments) {
+        // The cell edges are the noisiest part of the hull; drop them entirely
+        // rather than ghosting them into a grey haze over the refinement.
+        c.visible = !on;
+        continue;
+      }
+      m.transparent = on;
+      m.opacity = on ? 0.15 : 1;
+      m.depthWrite = !on;
+      m.needsUpdate = true;
+    }
+  }
+
   /** Switch the deformed view between the smooth STL and the voxel hull.
    *  Returns false when unchanged (the facade skips the refresh). */
   setResultSurface(surface: "stl" | "voxel"): boolean {
@@ -338,6 +365,13 @@ export class ResultSurfaceManager {
   /** Voxel result surface currently driving the deformed view. */
   voxResultActive(): boolean {
     return this.host.viewMode() === "deformed" && this.resultSurface === "voxel" && !!this.voxRes;
+  }
+
+  /** Colour the mesh-view cells by material (palette index = material index);
+   *  null returns to the density/flat colouring. */
+  setMeshMaterials(palette: string[] | null) {
+    this.meshMaterials = palette;
+    this.applyMeshTint();
   }
 
   /** Color the mesh-view cells by element density (0–1 ramp). */
@@ -367,8 +401,14 @@ export class ResultSurfaceManager {
     // infill-density legend, plain 0–1 scale (1 = solid skin). Off: the
     // flat chassis gray-blue.
     const c = new THREE.Color();
+    const pal = this.meshMaterials;
     for (let v = 0; v < arr.length / 3; v++) {
-      if ((this.meshDensity || this.meshFieldColor) && density) {
+      if (pal && pal.length && density) {
+        c.set(pal[Math.round(density[v]) % pal.length]);
+        arr[3 * v] = c.r;
+        arr[3 * v + 1] = c.g;
+        arr[3 * v + 2] = c.b;
+      } else if ((this.meshDensity || this.meshFieldColor) && density) {
         c.setRGB(...ramp(Math.min(1, Math.max(0, density[v]))));
         arr[3 * v] = c.r;
         arr[3 * v + 1] = c.g;

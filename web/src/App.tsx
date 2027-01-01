@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-11-02 for smartMaterialGenerator, see NOTICE.md
 
 import { useEffect, useRef, useState } from "react";
 import { TopBar } from "./ui/TopBar";
 import { StepRail } from "./ui/StepRail";
 import { StepPanel } from "./ui/StepPanel";
 import { Inspector, useInspectorPopulated } from "./ui/Inspector";
+import { RefineCard, RefineMenu } from "./ui/RefineCard";
 import { StatusStrip } from "./ui/StatusStrip";
 import { ViewportChips } from "./ui/ViewportChips";
 import { SettingsModal } from "./ui/Settings";
@@ -14,14 +16,14 @@ import { MaterialManagerModal } from "./ui/MaterialManager";
 import { UnitsModal } from "./ui/UnitsModal";
 import { ImportUnitsModal } from "./ui/ImportUnitsModal";
 import { LoadStepsModal } from "./ui/LoadSteps";
-import { ImprintModal } from "./ui/Imprint";
+import { AboutModal } from "./ui/About";
 import { Disclaimer } from "./ui/Disclaimer";
-import { SupportBanner } from "./ui/SupportBanner";
-import { SupportModal } from "./ui/SupportModal";
 import { NerdLog } from "./ui/NerdLog";
 import { TitleTipLayer } from "./ui/HelpTip";
+import { installMmbConfirm } from "./ui/mmb";
 import { Viewer } from "./viewer/Viewer";
 import { useStore } from "./store";
+import { format } from "./units";
 import { engine } from "./engine/EngineClient";
 import { stepImporter } from "./engine/StepImporter";
 
@@ -30,6 +32,8 @@ export function App() {
   const importingStep = useStore((s) => s.importingStep);
   const error = useStore((s) => s.error);
   const notice = useStore((s) => s.notice);
+  const gapAlert = useStore((s) => s.gapAlert);
+  const gapShown = useStore((s) => s.gapShown);
   const model = useStore((s) => s.model);
   const clearError = useStore((s) => s.clearError);
   // Narrow windows only: below the drawer breakpoint the inspector leaves the
@@ -56,19 +60,18 @@ export function App() {
     if (!s.sampleSkipped) void s.loadSampleModel();
   }, []);
 
+  // Middle-click confirms whatever is waiting (ui/mmb.tsx).
+  useEffect(() => installMmbConfirm(), []);
+
   // Drag & drop anywhere in the window. Overlays (the empty-state drop card,
   // panels, chips) sit above the viewer canvas, so an element-scoped listener
   // misses drops on them and the browser navigates to the file instead.
   useEffect(() => {
     const onDrop = (ev: DragEvent) => {
       ev.preventDefault();
-      const f = ev.dataTransfer?.files?.[0];
-      if (!f) return;
-      void (async () => {
-        const s = useStore.getState();
-        if (/\.filasim$/i.test(f.name)) await s.openProject(f);
-        else await s.loadFile(f.name, await f.arrayBuffer());
-      })();
+      const files = Array.from(ev.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      void useStore.getState().loadFiles(files);
     };
     const onDrag = (ev: DragEvent) => ev.preventDefault();
     window.addEventListener("drop", onDrop);
@@ -87,7 +90,6 @@ export function App() {
         <StepPanel />
         <div className="stage">
           <Viewer />
-          <SupportBanner />
           <ViewportChips />
           {!model && <DropZone />}
           <NerdLog />
@@ -110,15 +112,47 @@ export function App() {
               )}
             </div>
           )}
-          {error && (
-            <div className="toast" onClick={clearError}>
-              {error}
-              <span className="dim"> — click to dismiss</span>
-            </div>
-          )}
-          {!error && notice && (
-            <div className="toast notice" onClick={clearError}>
-              {notice}
+          {(error || notice || gapAlert) && (
+            <div className="toaststack">
+              {error && (
+                <div className="toast" onClick={clearError}>
+                  {error}
+                  <span className="dim"> — click to dismiss</span>
+                </div>
+              )}
+              {!error && notice && (
+                <div className="toast notice" onClick={clearError}>
+                  {notice}
+                </div>
+              )}
+              {/* DESIGN §28.6: its own colour, and clicking it shows WHERE. */}
+              {gapAlert && (
+                <div
+                  className="toast gapalert"
+                  onClick={() => void useStore.getState().showGapVoxels()}
+                  title="Show the voxels that do not resolve the gap, in red"
+                >
+                  <span className="ga-body">
+                    <b>Thin gap: stresses near it read LOW.</b> The voxel grid has fewer than 3
+                    voxels across a gap in the part (narrowest {format(gapAlert.widthMm ?? 0, "length")}
+                    {gapAlert.bridged ? ", filled in by the voxel model" : ", not resolved"}). A voxel
+                    size of {format(gapAlert.resolvingH ?? 0, "length")} or less resolves it.
+                  </span>
+                  <span className="ga-act">
+                    {gapShown ? `${gapShown.toLocaleString()} voxels in red` : "Show in voxel view"}
+                  </span>
+                  <button
+                    className="ga-x"
+                    title="Dismiss"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useStore.getState().dismissGapAlert();
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -133,6 +167,8 @@ export function App() {
           </button>
         )}
         <Inspector />
+        <RefineCard />
+        <RefineMenu />
       </div>
       <StatusStrip />
       <SettingsModal />
@@ -141,8 +177,7 @@ export function App() {
       <UnitsModal />
       <ImportUnitsModal />
       <LoadStepsModal />
-      <ImprintModal />
-      <SupportModal />
+      <AboutModal />
       <Disclaimer />
       <TitleTipLayer />
     </div>
@@ -151,23 +186,28 @@ export function App() {
 
 /** Empty viewport = an invitation to act: drop target with an open button. */
 function DropZone() {
-  const loadFile = useStore((s) => s.loadFile);
+  const loadFiles = useStore((s) => s.loadFiles);
   const fileRef = useRef<HTMLInputElement>(null);
-  const onFile = async (f: File | undefined) => {
-    if (!f) return;
-    await loadFile(f.name, await f.arrayBuffer());
+  const onFile = async (files: File[]) => {
+    if (files.length > 0) await loadFiles(files);
   };
   return (
     <div className="dropzone">
       <div className="dz-card">
         <b>Drop an STL, 3MF, or STEP here</b>
-        <div className="small">STL units are set on import — the file never leaves your browser.</div>
+        <div className="small">
+          For stress analysis, STEP is recommended: it carries the exact surface.
+          <br />
+          STL units are set on import — the file never leaves your browser. A Fusion simulation export (.sdz) dropped
+          together with its STEP file sets material, loads and supports automatically.
+        </div>
         <input
           ref={fileRef}
           type="file"
-          accept=".stl,.3mf,.step,.stp"
+          accept=".stl,.3mf,.step,.stp,.sdz"
+          multiple
           hidden
-          onChange={(e) => void onFile(e.target.files?.[0])}
+          onChange={(e) => void onFile(Array.from(e.target.files ?? []))}
         />
         <button className="primary" onClick={() => fileRef.current?.click()}>
           Open model…

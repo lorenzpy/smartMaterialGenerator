@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-05 for smartMaterialGenerator, see NOTICE.md
 
 //! The full optimization PIPELINE: the goal-match budget secant, density
 //! binning, the binned verification solve, the uniform/solid reference solves,
@@ -76,6 +77,8 @@ pub struct StrengthGoal {
     pub target: f64,
     /// Which SF measure + solid allowables (§17 dec. 2).
     pub spec: StrengthSpec,
+    /// Aim at [`strength::sf_local`] instead of the peak, so that the material does not follow the mesh at sharp edges.
+    pub local: bool,
 }
 
 /// Fundamental frequency (Hz) of an explicit density field — the §26 goal's
@@ -103,8 +106,7 @@ fn modal_f1(
 ) -> Result<f64, OptimizeError> {
     let eps = crate::simp::build_eps(grid, skin, design, skin_frac, x, exp, coeff);
     let vfrac = crate::simp::build_vfrac(grid, design, skin_frac, x);
-    let cache = SolverCache::prepare(slot, grid, levels, problem, settings, eps.clone());
-    cache.solver.update_eps(eps);
+    let cache = SolverCache::prepare(slot, grid, levels, problem, settings, eps);
     let cfg = crate::modal::ModalConfig::new(fs.resolved_modes());
     let res = crate::modal::analyze(
         &mut cache.solver,
@@ -150,6 +152,38 @@ pub struct PipelineCfg<'a> {
     /// goal, its binding-region view and the §20 settings sweep all score the
     /// same cells. Empty ⇒ no exclusion (the pre-§20 criterion).
     pub bc_excl: &'a [bool],
+    /// Surface of the finished part in elements of about one cell: the strength
+    /// criterion is then read there too (`surfshell::lower_to_surface`). `None` for
+    /// a blank the optimizer still carves.
+    pub surface: Option<&'a [[f32; 9]]>,
+    /// Warm start: density per padded grid cell (`grid.cell_count()` long), e.g.
+    /// resampled from a coarse run (coarse-to-fine). None = uniform start.
+    pub warm_field: Option<&'a [f64]>,
+    /// Optional / cheaper check solves (all default to the full behaviour).
+    pub checks: CheckCfg,
+}
+
+/// Switches for the solves that run AFTER the optimization proper. They only
+/// feed the result cards and views, so each can be switched off or loosened.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckCfg {
+    /// Re-solve the binned (printable) design for its true stiffness. Off ⇒ the
+    /// optimizer's own compliance/displacement of the continuous field is
+    /// reported instead (marked unverified). Ignored (always on) for the match
+    /// / strength / frequency goals, which need the binned solve to steer.
+    pub verify: bool,
+    /// Solve the equal-mass uniform and fully-solid baselines for the
+    /// comparison card and the selectable baseline views.
+    pub baselines: bool,
+    /// Looser residual tolerances for the check solves (compliance is
+    /// insensitive to it; see `tests/zz_tol.rs`).
+    pub fast_tol: bool,
+}
+
+impl Default for CheckCfg {
+    fn default() -> Self {
+        Self { verify: true, baselines: true, fast_tol: false }
+    }
 }
 
 /// Per-iteration update handed to the caller's progress callback. Carries the
@@ -217,6 +251,12 @@ pub struct OptOutcome {
     /// Real convergence of the binned verification solve (not assumed).
     pub verify_converged: bool,
     pub verify_residual: f64,
+    /// MGCG iterations of the verification / uniform / solid solves (diagnostics).
+    pub verify_iters: usize,
+    /// False when the verification re-solve was skipped (`CheckCfg::verify`).
+    pub verified: bool,
+    pub uniform_iters: usize,
+    pub solid_iters: usize,
     pub c_binned: f64,
     pub c_uniform: f64,
     /// §26 frequency goal (all 0.0 when the goal is off): fundamental frequency
@@ -351,10 +391,12 @@ fn strength_eval(
     eval_exp: f64,
     eval_coeff: f64,
     solid_mode: bool,
-    spec: &StrengthSpec,
+    goal: &StrengthGoal,
     bc_excl: &[bool],
+    surface: Option<&[[f32; 9]]>,
     u_primary: &[f64],
 ) -> Result<(f64, Vec<f64>, Vec<f32>, Vec<bool>), OptimizeError> {
+    let spec = &goal.spec;
     let eps = build_eps(grid, skin, design_cells, skin_frac, x, eval_exp, eval_coeff);
     let mask = strength::criterion_mask(grid, design_cells, x, solid_mode, bc_excl);
     let vfrac = if loads.has_self_weight() {
@@ -366,8 +408,13 @@ fn strength_eval(
     let fold_step = |u64: &[f64], folded: &mut Vec<f32>| -> f64 {
         let u: Vec<f32> = u64.iter().map(|&v| v as f32).collect();
         let cells = strength::sf_cells(grid, &u, settings.e0, settings.nu, &eps, &mask, spec);
-        let sm = strength::smooth_masked(grid, &cells, &mask);
-        let crit = strength::sf_min(grid, &sm, &mask);
+        let mut sm = strength::smooth_masked(grid, &cells, &mask);
+        if let Some(t) = surface {
+            crate::surfshell::lower_to_surface(grid, &u, settings.e0, settings.nu, t, &mask, spec, &mut sm);
+        }
+        let peak = strength::sf_min(grid, &sm, &mask);
+        let local = goal.local.then(|| strength::sf_local(grid, &sm, &mask, strength::LOCAL_RADIUS)).flatten();
+        let crit = local.map_or(peak, |(_, v)| v);
         if folded.is_empty() {
             *folded = sm;
         } else {
@@ -443,7 +490,8 @@ pub fn run_optimization(
             params.top_mm,
             params.bottom_mm,
             params.composite_skin,
-        );
+        )
+        .with_solid(grid, &params.solid_rods);
         if split.design.is_empty() {
             return Err(OptimizeError::NoInterior);
         }
@@ -479,7 +527,7 @@ pub fn run_optimization(
         status(PipelinePhase::SfEval);
         let (crit, steps, folded, mask) = strength_eval(
             grid, levels, settings, loads, &split.skin, &split.design, &split.skin_frac, &x_cap,
-            eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl, &u_cap,
+            eval_exp, eval_coeff, solid, sg, cfg.bc_excl, cfg.surface, &u_cap,
         )?;
         sf_cap_crit = crit;
         sf_feasible = crit >= sg.target;
@@ -539,7 +587,7 @@ pub fn run_optimization(
     } else {
         (params.floor, cfg.ref_frac)
     };
-    let mut warm_x: Option<Vec<f64>> = None;
+    let mut warm_x: Option<Vec<f64>> = cfg.warm_field.map(|w| w.to_vec());
     let mut warm_u: Option<Vec<f64>> = None;
     let mut pass_trace: Vec<(f64, f64)> = Vec::new();
     let mut total_iters = 0usize;
@@ -551,7 +599,7 @@ pub fn run_optimization(
             break 'deliver best_feasible.take().unwrap();
         }
         loop {
-        let params_k = OptimizeParams { budget: budget_k, ..*params };
+        let params_k = OptimizeParams { budget: budget_k, ..params.clone() };
         let pass = pass_no;
         let budget = budget_k;
         status(PipelinePhase::OptimizePass { pass, passes: max_passes });
@@ -616,11 +664,37 @@ pub fn run_optimization(
 
         // Verification solve of the binned design (calibrated law), warm-started
         // from the optimizer's displacement; real convergence stats kept.
-        status(PipelinePhase::VerifySolve);
-        let (c_b, _maxd, u_b, stats_b) = evaluate_cached_stats(
-            slot, grid, levels, problem, settings, &result.skin_cells, &result.design_cells,
-            &result.skin_frac, &x_binned, eval_exp, eval_coeff, loads,
-        )?;
+        let must_verify = cfg.checks.verify
+            || cfg.goal_match
+            || cfg.strength.is_some()
+            || cfg.freq.is_some()
+            || result.u.is_empty();
+        let verify_settings = if cfg.checks.fast_tol {
+            SolveSettings { tol: settings.tol.max(1e-3), ..*settings }
+        } else {
+            *settings
+        };
+        let (c_b, _maxd, u_b, stats_b) = if must_verify {
+            status(PipelinePhase::VerifySolve);
+            evaluate_cached_stats(
+                slot, grid, levels, problem, &verify_settings, &result.skin_cells,
+                &result.design_cells, &result.skin_frac, &x_binned, eval_exp, eval_coeff, loads,
+            )?
+        } else {
+            // Skipped: report the optimizer's own (continuous-field) numbers.
+            let maxd = (0..result.u.len() / 3)
+                .map(|n| {
+                    result.u[3 * n].powi(2) + result.u[3 * n + 1].powi(2) + result.u[3 * n + 2].powi(2)
+                })
+                .fold(0f64, f64::max)
+                .sqrt();
+            (
+                result.compliance,
+                maxd,
+                result.u.clone(),
+                crate::mg::SolveStats { iterations: 0, rel_residual: 0.0, converged: false },
+            )
+        };
         pass_trace.push((budget_k, c_b));
 
         // ---- strength goal arm (§17 dec. 3): budget secant against SF_crit ----
@@ -628,8 +702,8 @@ pub fn run_optimization(
             status(PipelinePhase::SfEval);
             let (crit, steps, folded, mask) = strength_eval(
                 grid, levels, settings, loads, &result.skin_cells, &result.design_cells,
-                &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, &sg.spec, cfg.bc_excl,
-                &u_b,
+                &result.skin_frac, &x_binned, eval_exp, eval_coeff, solid, sg, cfg.bc_excl,
+                cfg.surface, &u_b,
             )?;
             sf_trace.push((budget_k, crit));
             let feasible_now = crit >= sg.target;
@@ -790,21 +864,31 @@ pub fn run_optimization(
     // Uniform + solid reference solves at a relaxed tolerance — they only feed
     // the comparison card and compliance converges faster than the residual.
     // (The cache doesn't key on tol, so warm starts survive.)
-    let ref_settings = SolveSettings { tol: settings.tol.max(5e-4), ..*settings };
-    status(PipelinePhase::UniformSolve);
+    let ref_tol = if cfg.checks.fast_tol { 1e-2 } else { 5e-4 };
+    let ref_settings = SolveSettings { tol: settings.tol.max(ref_tol), ..*settings };
     let x_uniform = vec![mean_binned; x_binned.len()];
+    let do_baselines = cfg.checks.baselines;
+    if do_baselines {
+        status(PipelinePhase::UniformSolve);
+    }
     // KEEP the reference solves' displacement fields (they used to be dropped):
     // the equal-mass uniform and fully-solid baselines are surfaced as
     // selectable results in the Results view, and the optimizer already pays
     // for the solves. Their eps (for stress recovery) is rebuilt from x.
-    let (c_uniform, max_disp_uniform, u_uniform) = evaluate_cached(
-        slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
-        &result.skin_frac, &x_uniform, eval_exp, eval_coeff, loads,
-    )?;
-    let eps_uniform = build_eps(
-        grid, &result.skin_cells, &result.design_cells, &result.skin_frac, &x_uniform, eval_exp,
-        eval_coeff,
-    );
+    let skipped_stats = crate::mg::SolveStats { iterations: 0, rel_residual: 0.0, converged: false };
+    let (c_uniform, max_disp_uniform, u_uniform, st_uniform, eps_uniform) = if do_baselines {
+        let (c, md, u, st) = evaluate_cached_stats(
+            slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
+            &result.skin_frac, &x_uniform, eval_exp, eval_coeff, loads,
+        )?;
+        let eps = build_eps(
+            grid, &result.skin_cells, &result.design_cells, &result.skin_frac, &x_uniform,
+            eval_exp, eval_coeff,
+        );
+        (c, md, u, st, eps)
+    } else {
+        (f64::NAN, f64::NAN, Vec::new(), skipped_stats.clone(), Vec::new())
+    };
     // ---- §26 frequency goal: the two numbers that make the result judgeable --
     // `f1_binned` is what the user actually gets (the quantized, printable
     // design — the optimizer's continuous field is not deliverable), and
@@ -829,16 +913,21 @@ pub fn run_optimization(
         None => (0.0, 0.0),
     };
 
-    status(PipelinePhase::SolidSolve);
     let x_solid = vec![1.0; x_binned.len()];
-    let (c_solid, max_disp_solid, u_solid) = evaluate_cached(
-        slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
-        &result.skin_frac, &x_solid, eval_exp, eval_coeff, loads,
-    )?;
-    let eps_solid = build_eps(
-        grid, &result.skin_cells, &result.design_cells, &result.skin_frac, &x_solid, eval_exp,
-        eval_coeff,
-    );
+    let (c_solid, max_disp_solid, u_solid, st_solid, eps_solid) = if do_baselines {
+        status(PipelinePhase::SolidSolve);
+        let (c, md, u, st) = evaluate_cached_stats(
+            slot, grid, levels, problem, &ref_settings, &result.skin_cells, &result.design_cells,
+            &result.skin_frac, &x_solid, eval_exp, eval_coeff, loads,
+        )?;
+        let eps = build_eps(
+            grid, &result.skin_cells, &result.design_cells, &result.skin_frac, &x_solid, eval_exp,
+            eval_coeff,
+        );
+        (c, md, u, st, eps)
+    } else {
+        (f64::NAN, f64::NAN, Vec::new(), skipped_stats.clone(), Vec::new())
+    };
 
     // ---- deformed field + stress eps ----
     status(PipelinePhase::StressRecovery);
@@ -895,6 +984,12 @@ pub fn run_optimization(
         effective_budget: result.effective_budget,
         verify_converged: verify_stats.converged,
         verify_residual: verify_stats.rel_residual,
+        verify_iters: verify_stats.iterations,
+        // A skipped verification reports (0 it, not converged); a real solve is
+        // either converged or has run at least one iteration.
+        verified: verify_stats.converged || verify_stats.iterations > 0,
+        uniform_iters: st_uniform.iterations,
+        solid_iters: st_solid.iterations,
         c_binned,
         c_uniform,
         f1_design: result.f1_hz,
@@ -1095,6 +1190,9 @@ mod tests {
             levels_pct: None,
             smooth_iters: 4,
             bc_excl: &[],
+            surface: None,
+            warm_field: None,
+            checks: CheckCfg::default(),
         };
         let oc = run_optimization(
             &mut None, &grid, levels, &asm.problem, &settings, &params, &cfg, &LoadSet::default(),
@@ -1161,13 +1259,16 @@ mod tests {
             let cfg = PipelineCfg {
                 eval: EvalLaw { exp: 1.5, coeff: 1.0 },
                 goal_match: false,
-                strength: Some(StrengthGoal { target, spec }),
+                strength: Some(StrengthGoal { target, spec, local: false }),
                 freq: None,
                 ref_frac: 0.35,
                 n_bins: 3,
                 levels_pct: None,
                 smooth_iters: 0,
                 bc_excl: &[],
+                surface: None,
+                warm_field: None,
+                checks: CheckCfg::default(),
             };
             run_optimization(
                 &mut None, &grid, levels, &asm.problem, &settings, &params, &cfg,
@@ -1228,6 +1329,9 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            surface: None,
+            warm_field: None,
+            checks: CheckCfg::default(),
         };
         let plain = run_optimization(
             &mut None, &grid, levels, &asm.problem, &settings, &params, &cfg,
@@ -1277,6 +1381,9 @@ mod tests {
             levels_pct: None,
             smooth_iters: 0,
             bc_excl: &[],
+            surface: None,
+            warm_field: None,
+            checks: CheckCfg::default(),
         };
         let run = |loads: &LoadSet| {
             run_optimization(

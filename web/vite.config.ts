@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import pkg from "./package.json";
 
 // Cross-origin isolation unlocks SharedArrayBuffer -> threaded wasm solver.
 // Production hosting must send the same two headers (or ship
@@ -15,6 +16,7 @@ export default defineConfig({
   // Unset in local dev → defaults to '/'.
   base: process.env.VITE_BASE,
   plugins: [react()],
+  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   build: { target: "esnext" },
   worker: { format: "es" },
   esbuild: { target: "esnext" },

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 // Infill property sets (DESIGN §24) — the unit of infill calibration data.
 //
@@ -135,7 +136,7 @@ export const BUILTIN_CUBIC: InfillPropertySet = {
     author: "CNC Kitchen",
     calibratedOn: "PLA, 0.45 mm line / 0.2 mm layer, flow-calibrated toolpath homogenization",
     date: "2026-07-26",
-    license: "Bundled with InFEAll",
+    license: "Part of the filaSim 0.2.0 source code, see NOTICE.md",
   },
   origin: "builtin",
 };

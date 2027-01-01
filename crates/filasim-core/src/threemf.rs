@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! 3MF input/output.
 //!
@@ -1000,7 +1001,7 @@ pub fn export_prusa_3mf(
     model.push_str("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\">\n");
     model.push_str(" <metadata name=\"slic3rpe:Version3mf\">1</metadata>\n");
     model.push_str(&format!(" <metadata name=\"Title\">{}</metadata>\n", xml_escape(part_name)));
-    model.push_str(" <metadata name=\"Application\">filaSim-0.1.0</metadata>\n");
+    model.push_str(" <metadata name=\"Application\">smartMaterialGenerator-0.2.0</metadata>\n");
     model.push_str(" <resources>\n  <object id=\"1\" type=\"model\">\n");
     model.push_str(&mesh_xml(&mesh));
     model.push_str("  </object>\n </resources>\n <build>\n");

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! The bundled sample model: the CNC Kitchen Hook, loaded on startup so
-//! an empty filaSim greets people with something to poke at instead of a bare
+//! an empty app greets people with something to poke at instead of a bare
 //! drop zone. The assets live in public/sample/ (original STEP bytes + the
 //! pre-tessellated mesh cache built by `npm run sample:mesh`), and the canned
 //! loads below bind to CAD-FACE ENTITY IDS — the identity that is stable for

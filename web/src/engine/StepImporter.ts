@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! Main-thread wrapper around the meshStep import worker (DESIGN §18).
 //! One import at a time (the app loads one model at a time); `cancel()`
@@ -28,6 +29,28 @@ export interface StepImportRequest {
   bytes: ArrayBuffer;
   opts?: StepTessOpts;
   cached?: ArrayBuffer;
+  /** DESIGN §28 dec. 8: per-face overrides keyed by STEP ENTITY id (meshStep
+   *  ≥ 0.1.2). Present ⇒ the cache is never used. */
+  faceOverrides?: Record<number, StepFaceOverride>;
+}
+
+/** DESIGN §28 dec. 8: does this meshStep version honour per-face overrides
+ *  (`ImportOptions.faceOverrides`, added in 0.1.2)? An older one ignores the
+ *  option and returns the import's own facets, so the deep probe asks first
+ *  and otherwise reads on the imported facets, saying so. Takes the version
+ *  the import worker reported (`StepMeshPayload.meshstepVersion`), so the main
+ *  thread never bundles meshStep itself. */
+export function meshstepSupportsFaceOverrides(version: string): boolean {
+  const [a, b, c] = version.split(".").map((x) => parseInt(x, 10));
+  if (![a, b, c].every(Number.isFinite)) return false;
+  return a > 0 || b > 1 || (b === 1 && c >= 2);
+}
+
+/** One face's meshStep override (`ImportOptions.faceOverrides`, 0.1.2). */
+export interface StepFaceOverride {
+  normalDeviation?: number;
+  maxEdge?: number;
+  surfaceDeviation?: number;
 }
 
 /** STEP product-structure tree over the DENSE solid ids — the assembly
@@ -129,7 +152,8 @@ class StepImporter {
     bytes: ArrayBuffer,
     onProgress?: StepProgressHandler,
     opts?: StepTessOpts,
-    cached?: ArrayBuffer
+    cached?: ArrayBuffer,
+    faceOverrides?: Record<number, StepFaceOverride>
   ): Promise<StepMeshPayload> {
     if (this.active) this.cancel();
     const id = this.nextId++;
@@ -157,7 +181,7 @@ class StepImporter {
         reject(new Error(ev.message || "STEP import worker crashed"));
       };
       worker.postMessage(
-        { id, bytes, opts, cached } satisfies StepImportRequest,
+        { id, bytes, opts, cached, faceOverrides } satisfies StepImportRequest,
         cached ? [bytes, cached] : [bytes]
       );
     });
@@ -209,7 +233,7 @@ export function stepImportNotices(p: StepMeshPayload): string[] {
   }
   if (p.openSolids.length > 0) {
     out.push(
-      "The file contains open (sheet) bodies. filaSim needs closed solids — open geometry can voxelize wrong. Check the part carefully, or export closed solids from CAD."
+      "The file contains open (sheet) bodies. The solver needs closed solids — open geometry can voxelize wrong. Check the part carefully, or export closed solids from CAD."
     );
   } else if (d.openEdges > 0) {
     out.push(

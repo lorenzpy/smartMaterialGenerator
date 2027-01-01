@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 //! Strength criterion for the SF-target optimization goal (DESIGN §17).
 //!
@@ -244,30 +245,41 @@ pub fn sf_cells_ti(
                     [sxx, syy, szz, sxy, syz, szx] = s;
                 }
 
-                let sf_m = || -> f64 {
-                    let vm = (0.5
-                        * ((sxx - syy).powi(2) + (syy - szz).powi(2) + (szz - sxx).powi(2))
-                        + 3.0 * (sxy * sxy + syz * syz + szx * szx))
-                        .sqrt();
-                    ((spec.strength * factor) / vm.max(1e-9)).min(SF_CAP)
-                };
-                let sf_z = || -> f64 {
-                    let qt = szz.max(0.0) / (spec.strength_z * factor).max(1e-9);
-                    let qs2 = (syz * syz + szx * szx)
-                        / (spec.shear_z * factor).max(1e-9).powi(2);
-                    let q = qt * qt + qs2;
-                    if q <= 1e-18 { SF_CAP } else { (1.0 / q.sqrt()).min(SF_CAP) }
-                };
-                let sf = match spec.measure {
-                    SfMeasure::Material => sf_m(),
-                    SfMeasure::Layer => sf_z(),
-                    SfMeasure::Both => sf_m().min(sf_z()),
-                };
-                out[ci] = sf as f32;
+                out[ci] = sf_from_stress([sxx, syy, szz, sxy, syz, szx], spec, factor) as f32;
             }
         }
     }
     out
+}
+
+/// The §17 safety factor of ONE stress tensor (Voigt [xx, yy, zz, xy, yz, zx]),
+/// against allowables scaled by `factor` — the cell's material share, or 1.0 for
+/// genuinely solid material (a `surfshell` element). Both branches are the
+/// arithmetic `sf_cells_ti` has always used, lifted out unchanged so the cell
+/// field and the surface shell cannot drift apart.
+///
+/// `sf_m` is von Mises against the in-plane tensile strength; `sf_z` is the §15
+/// layer-adhesion interaction (cross-layer tension + interlayer shear, layers
+/// normal to +z). Both cap at [`SF_CAP`].
+pub fn sf_from_stress(s: [f64; 6], spec: &StrengthSpec, factor: f64) -> f64 {
+    let [sxx, syy, szz, sxy, syz, szx] = s;
+    let sf_m = || -> f64 {
+        let vm = (0.5 * ((sxx - syy).powi(2) + (syy - szz).powi(2) + (szz - sxx).powi(2))
+            + 3.0 * (sxy * sxy + syz * syz + szx * szx))
+            .sqrt();
+        ((spec.strength * factor) / vm.max(1e-9)).min(SF_CAP)
+    };
+    let sf_z = || -> f64 {
+        let qt = szz.max(0.0) / (spec.strength_z * factor).max(1e-9);
+        let qs2 = (syz * syz + szx * szx) / (spec.shear_z * factor).max(1e-9).powi(2);
+        let q = qt * qt + qs2;
+        if q <= 1e-18 { SF_CAP } else { (1.0 / q.sqrt()).min(SF_CAP) }
+    };
+    match spec.measure {
+        SfMeasure::Material => sf_m(),
+        SfMeasure::Layer => sf_z(),
+        SfMeasure::Both => sf_m().min(sf_z()),
+    }
 }
 
 /// Criterion mask: solid cells minus (solid-mode) ersatz-void design cells,
@@ -568,6 +580,68 @@ pub fn smooth_masked(grid: &VoxelGrid, cells: &[f32], mask: &[bool]) -> Vec<f32>
         }
     }
     out
+}
+
+/// Radius in mm over which [`sf_local`] averages.
+pub const LOCAL_RADIUS: f64 = 2.3;
+
+/// Lowest safety factor with the stress averaged over a fixed length, and its
+/// cell. At a sharp re-entrant edge the elastic stress has no limit: the finer
+/// the mesh, the higher the peak, so a plain minimum depends on the mesh. What
+/// breaks a printed part is the stress over a few millimetres around the edge
+/// (theory of critical distances; Ahmed & Susmel measured L = 4.6 mm for printed
+/// PLA, ABS lies at 4.1 mm). `radius` stays well below the area of the measured
+/// length, on the safe side.
+///
+/// Cells at the surface are averaged only among each other and inner cells only
+/// among inner ones: bending is largest at the surface, and mixing both would
+/// average away exactly that.
+pub fn sf_local(grid: &VoxelGrid, sf: &[f32], mask: &[bool], radius: f64) -> Option<(usize, f64)> {
+    let n = [grid.nx as isize, grid.ny as isize, grid.nz as isize];
+    let at = |ci: usize| [ci as isize % n[0], ci as isize / n[0] % n[1], ci as isize / (n[0] * n[1])];
+    let index = |c: [isize; 3]| {
+        (0..3).all(|a| (0..n[a]).contains(&c[a])).then(|| ((c[2] * n[1] + c[1]) * n[0] + c[0]) as usize)
+    };
+    let solid = |c: [isize; 3]| index(c).is_some_and(|i| grid.scale[i] > 0.0);
+    let class: Vec<u8> = (0..grid.cell_count())
+        .map(|ci| {
+            if !mask[ci] || grid.scale[ci] <= 0.0 {
+                return 0;
+            }
+            let c = at(ci);
+            let bare = (0..3).any(|a| {
+                [-1, 1].into_iter().any(|s| {
+                    let mut k = c;
+                    k[a] += s;
+                    !solid(k)
+                })
+            });
+            1 + bare as u8
+        })
+        .collect();
+    let r = radius / grid.h;
+    let k = r.floor() as isize;
+    let ball: Vec<[isize; 3]> = (-k..=k)
+        .flat_map(|z| (-k..=k).flat_map(move |y| (-k..=k).map(move |x| [x, y, z])))
+        .filter(|d| (d.iter().map(|x| x * x).sum::<isize>() as f64) <= r * r + 1e-9)
+        .collect();
+    let mut best: Option<(usize, f64)> = None;
+    for ci in (0..grid.cell_count()).filter(|&ci| class[ci] > 0) {
+        let c = at(ci);
+        let (mut sum, mut count) = (0.0, 0usize);
+        for d in &ball {
+            let Some(i) = index([c[0] + d[0], c[1] + d[1], c[2] + d[2]]) else { continue };
+            if class[i] == class[ci] {
+                sum += 1.0 / f64::from(sf[i]).max(1e-6);
+                count += 1;
+            }
+        }
+        let mean = count as f64 / sum;
+        if best.is_none_or(|(_, b)| mean < b) {
+            best = Some((ci, mean));
+        }
+    }
+    best
 }
 
 /// **SF_crit** (§17 dec. 4 as of 2026-07-25): the lowest smoothed safety factor

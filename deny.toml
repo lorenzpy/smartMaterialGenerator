@@ -1,7 +1,6 @@
-# cargo-deny configuration: enforces the dependency license policy from
-# CONTRIBUTING.md. Run: cargo deny check licenses
-# The dual-licensing (AGPL + commercial exceptions) model requires that the
-# core never contains third-party copyleft code — see CONTRIBUTING.md.
+# cargo-deny configuration: licenses of dependencies that fit the AGPL-3.0
+# (CONTRIBUTING.md, section 2). Run: cargo deny check licenses
+# From filaSim by CNC Kitchen. Modified since 2027-01-01 for smartMaterialGenerator, see NOTICE.md
 
 # Check the full dependency graph, including the optional `parallel`
 # (rayon/wasm-bindgen-rayon) feature tree — the wasm production build enables

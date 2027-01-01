@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2026-12-31 for smartMaterialGenerator, see NOTICE.md
 
 //! High-level static solve.
 //!
@@ -49,6 +50,12 @@ pub struct SolveSettings {
     /// the eps field: the tensor is per-pattern and constant, the weights are
     /// per-cell and change every iteration. Same split as `e0` vs `eps`.
     pub ti: Option<crate::ti::TiRatios>,
+    /// Hand surface loads to the corners of the cell in which the surface really lies, by its place in the cell, instead
+    /// of to the nearest node. Needed with exact cut cells: a node that holds on to 2 % of a cell must not carry the
+    /// force of a whole one (measured under a screw head: 0.37 mm instead of 0.03 mm).
+    pub consistent_loads: bool,
+    /// Weight of the layer direction for the layout (`fem::layered_stiffness`); 1 = isotropic.
+    pub layer_weight: f64,
 }
 
 impl Default for SolveSettings {
@@ -58,7 +65,7 @@ impl Default for SolveSettings {
         // preview/normal/fine presets. Fine grids on stiff/ill-conditioned parts
         // can run far longer, so the cap is 2000 (a converging solve stops at
         // `tol` well before this; the cap only bounds non-converging runs).
-        Self { e0: 2400.0, nu: 0.35, tol: 1e-5, max_iter: 2000, max_levels: 5, ti: None }
+        Self { e0: 2400.0, nu: 0.35, tol: 1e-5, max_iter: 2000, max_levels: 5, ti: None, consistent_loads: false, layer_weight: 1.0 }
     }
 }
 
@@ -406,6 +413,7 @@ pub struct SolverCache {
     /// not share a hierarchy — `update_eps` refreshes weights, never the
     /// reference element.
     ti: Option<crate::ti::TiRatios>,
+    layer_weight: f64,
     pub solver: MgSolver,
     /// Displacement of the last solve through this cache.
     pub last_u: Vec<f64>,
@@ -463,7 +471,7 @@ impl SolverCache {
                 problem.springs.clone(),
                 problem.rigid.clone(),
             ),
-            (None, None) => Level::new(
+            (None, None) => Level::new_layered(
                 nx,
                 ny,
                 nz,
@@ -471,6 +479,7 @@ impl SolverCache {
                 eps.solid,
                 s.e0,
                 s.nu,
+                s.layer_weight,
                 &fixed,
                 problem.springs.clone(),
                 problem.rigid.clone(),
@@ -500,6 +509,7 @@ impl SolverCache {
             springs: problem.springs.clone(),
             rigid: problem.rigid.clone(),
             ti: s.ti,
+            layer_weight: s.layer_weight,
             solver,
             last_u: vec![0f64; ndof],
         }
@@ -518,7 +528,7 @@ impl SolverCache {
         // ratios: `ke_infill` is integrated from the tensor at build time and
         // `update_eps` only refreshes weights. Value mismatch forces a cold
         // rebuild; reusing it would silently solve with the old property set.
-        if self.ti != s.ti {
+        if self.ti != s.ti || self.layer_weight != s.layer_weight {
             return false;
         }
         self.nx == grid.nx
