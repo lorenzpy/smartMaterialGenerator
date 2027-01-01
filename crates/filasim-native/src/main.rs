@@ -625,9 +625,16 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
     eprintln!("check done in {:.1}s → {}", t0.elapsed().as_secs_f64(), out_dir.display());
 }
 
+/// Loose pieces without load or support are left out of a check up to this share of the solid cells.
+const IDLE_SHARE: f64 = 0.01;
+
 /// Solve the live setup and report it.
 fn check_case(model: &mut Model, case: &Case, out_dir: &Path) -> Value {
-    let report: Value = serde_json::from_str(&ok(model.check(), "check")).unwrap_or(Value::Null);
+    let mut report: Value = serde_json::from_str(&ok(model.check(), "check")).unwrap_or(Value::Null);
+    if report["ok"] != true && ok(model.drop_idle_islands(IDLE_SHARE), "islands") > 0 {
+        eprintln!("{}: loose shreds without load or support left out", case.name);
+        report = serde_json::from_str(&ok(model.check(), "check")).unwrap_or(Value::Null);
+    }
     if report["ok"].as_bool() != Some(true) {
         std::fs::write(out_dir.join("summary.json"), serde_json::to_string_pretty(&json!({"mode": "check", "ok": false, "case": case.name, "check": report})).unwrap()).unwrap();
         fail(format!("{} model is under-constrained or has floating islands: {report}", case.name));

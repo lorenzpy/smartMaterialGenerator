@@ -10,6 +10,8 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Loose shreds in a check** (`filasim-native`, check mode): pieces without load or support, together at most 1 % of the
+  cells, are left out with a note instead of ending the check.
 - **Material that stays** (`filasim-native`, `"solidBody": "kept.stl"`, `"optimize": {"budgetOfPart": true}`): the layout
   counts material that is added to the shape in any case, in stiffness and in mass.
 - **Layers in the layout** (`filasim-native`, `"optimize": {"layerStrength": true}`): stress across the layers counts as

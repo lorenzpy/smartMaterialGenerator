@@ -870,3 +870,19 @@ fn material_that_stays_counts_in_the_layout() {
         }
     }
 }
+
+#[test]
+fn a_loose_shred_does_not_end_the_check() {
+    // The cantilever with a cube of 3 mm floating above it
+    let d = workdir("shred");
+    let (mut tris, names) = beam();
+    let (cube, _) = beam_of(3.0, 3.0, 3.0);
+    tris.extend(cube.iter().map(|t| Tri { v: t.v.map(|p| [p[0] + 20.0, p[1] + 3.0, p[2] + H as f32 + 4.0]), face: 5 }));
+    write_model(&d, &tris, &names);
+    let setup = json!({ "bcs": [
+        { "kind": "fixed", "select": { "faces": ["x0"] } },
+        { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -10] } ] });
+    let s = run_check(&d, setup, 1.0, 1.2);
+    let i = B * H.powi(3) / 12.0;
+    assert_close("with a shred, mean tip w", mean_disp(&s, 1)[2], tip_force(-10.0, L, i, B * H, kappa_rect()));
+}

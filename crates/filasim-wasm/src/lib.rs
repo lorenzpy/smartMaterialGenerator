@@ -2014,6 +2014,27 @@ impl Model {
         .to_string())
     }
 
+    /// Take out pieces that neither carry a load nor are held, if all of them together are at most `share` of the solid
+    /// cells: a shred that hangs on a neck thinner than a cell says nothing about the part. Returns the cells taken out.
+    /// For the command line; the editor shows such islands instead.
+    pub fn drop_idle_islands(&mut self, share: f64) -> Result<usize, JsValue> {
+        self.ensure_grid()?;
+        let (grid, _) = self.grid.as_ref().unwrap();
+        let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+        let idle: Vec<bool> =
+            check_problem(grid, &asm).components.iter().map(|c| !c.constrained && !c.has_loads).collect();
+        let component = filasim_core::check::islands(grid).cell_component;
+        let gone: Vec<usize> =
+            (0..component.len()).filter(|c| component[*c] != u32::MAX && idle[component[*c] as usize]).collect();
+        if gone.len() as f64 > share * grid.solid_count() as f64 {
+            return Ok(0);
+        }
+        let grid = &mut self.grid.as_mut().unwrap().0;
+        gone.iter().for_each(|c| grid.scale[*c] = 0.0);
+        self.checked_solid = None;
+        Ok(gone.len())
+    }
+
     /// Run the static solve. JSON: { iterations, relResidual, maxDisplacement }.
     pub fn solve(&mut self) -> Result<String, JsValue> {
         self.ensure_grid()?;
