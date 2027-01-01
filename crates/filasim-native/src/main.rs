@@ -44,6 +44,9 @@
 //!   sideways. Check mode only; `pressing` in the result is the share of it that carries.
 //! - `"surface": true` — check mode writes `surface.bin` (positions, 9 f32 per triangle) and per case
 //!   `surface_<number>.bin` (displacement x, y, z in mm and safety factor, 4 f32 per corner; NaN = not judged).
+//! - `"cellForces": true` — check mode writes `cells.u32` (number of every filled cell) and per case
+//!   `cell_forces_<number>.f32` (force x, y, z at its eight corners, 24 f32 per filled cell); `cellForces` in the result
+//!   holds the grid. Summed along the corners both sides of a plane share they give the section force there.
 //! - `"loadCases": [{ "name": "LF1", "weight": 1, "bcs": [...], "accelMmS2": [0,0,0] }]` —
 //!   loads that act at DIFFERENT times. The top-level `bcs` (usually the supports)
 //!   and `accelMmS2` apply to every case. The optimizer weighs the cases against
@@ -566,6 +569,7 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
     let (closed, vol) = mesh_stats_soup(&model.original_positions());
     let density = job["material"]["density"].as_f64().unwrap_or(1.2);
     let mut results: Vec<Value> = Vec::new();
+    let mut grid = Value::Null;
     let surface = job["surface"] == true;
     if surface {
         write_floats(&out_dir.join("surface.bin"), &model.positions());
@@ -575,6 +579,15 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
         results.push(check_case(model, c, out_dir));
         if surface {
             write_floats(&out_dir.join(format!("surface_{i}.bin")), &ok(model.surface_result(), "surface"));
+        }
+        if job["cellForces"] == true {
+            // Number of each filled cell, then the forces at its eight corners per case: what section forces follow from
+            let (n, h, corner, cells) = ok(model.cell_forces(), "cell forces");
+            let forces: Vec<f32> = cells.iter().flat_map(|(_, f)| *f).collect();
+            write_floats(&out_dir.join(format!("cell_forces_{i}.f32")), &forces);
+            let numbers: Vec<u8> = cells.iter().flat_map(|(c, _)| (*c as u32).to_le_bytes()).collect();
+            std::fs::write(out_dir.join("cells.u32"), numbers).unwrap_or_else(|e| fail(format!("cells.u32: {e}")));
+            grid = json!({ "cells": n, "h": h, "corner": corner, "filled": cells.len() });
         }
     }
     // Headline numbers: the case that bends the part most.
@@ -593,6 +606,9 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
     });
     for (k, v) in more.as_object().unwrap() {
         sm[k.as_str()] = v.clone();
+    }
+    if !grid.is_null() {
+        sm["cellForces"] = grid;
     }
     if job.get("loadCases").is_some() {
         sm["cases"] = json!(results);

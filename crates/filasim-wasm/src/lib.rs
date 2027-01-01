@@ -3676,45 +3676,10 @@ impl Model {
     /// difference only shifts the self-weight share of the cells touching a
     /// fixed patch.
     pub fn reaction_forces(&self) -> Result<String, JsValue> {
-        let sol =
-            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
-        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
-        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
-            return Err(err("reaction forces need an analysis solve on the current grid"));
-        }
-        let asm =
-            assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings)
-                .map_err(err)?;
-        // `solution_eps` stores the TOTAL material share (see solve_printed);
-        // recover the solid share by subtracting the TI infill weights, the
-        // same split the stress readback does.
-        let total: &[f32] = self.solution_eps.as_deref().unwrap_or(&grid.scale);
-        let solid_owned;
-        let (eps_solid, ti): (&[f32], Option<(&[f32], &filasim_core::ti::TiRatios)>) =
-            match &self.solution_ti {
-                Some((ti_eps, ratios)) if ti_eps.len() == grid.cell_count() => {
-                    solid_owned = total
-                        .iter()
-                        .zip(ti_eps)
-                        .map(|(t, i)| (t - i).max(0.0))
-                        .collect::<Vec<f32>>();
-                    (&solid_owned, Some((ti_eps.as_slice(), ratios)))
-                }
-                _ => (total, None),
-            };
-        // Only the plain solid solve works with the exact cells
-        let cut = self.cut_geometry.as_ref().filter(|_| self.solution_eps.is_none() && ti.is_none());
-        let cut = cut.map(|g| g.stiffness(grid, &self.settings));
-        let reactions = filasim_core::reaction::support_reactions(
-            grid,
-            &self.bcs,
-            &asm,
-            &sol.u,
-            eps_solid,
-            ti,
-            cut.as_ref(),
-            &self.settings,
-        );
+        let reactions = self.with_solved_material(|grid, u, eps, ti, cut| {
+            let asm = assemble(&self.mesh, grid, &self.bcs, self.body_arg(&grid.scale), &self.settings).map_err(err)?;
+            Ok(filasim_core::reaction::support_reactions(grid, &self.bcs, &asm, u, eps, ti, cut, &self.settings))
+        })?;
         let items: Vec<serde_json::Value> = reactions
             .iter()
             .map(|r| match r {
@@ -7528,6 +7493,58 @@ impl OptSink for JsSink<'_> {
 }
 
 // Not exported to JS: callable from Rust (native driver) with any sink.
+impl Model {
+    /// Hands grid, displacements and the stiffness shares of the current analysis solution to `work`.
+    fn with_solved_material<T>(
+        &self,
+        work: impl FnOnce(
+            &VoxelGrid,
+            &[f32],
+            &[f32],
+            Option<(&[f32], &filasim_core::ti::TiRatios)>,
+            Option<&filasim_core::cutcell::CutStiffness>,
+        ) -> Result<T, JsValue>,
+    ) -> Result<T, JsValue> {
+        let sol =
+            self.solution.as_ref().ok_or_else(|| err("no solution — run Solve or Optimize"))?;
+        let (grid, _) = self.grid.as_ref().ok_or_else(|| err("no grid"))?;
+        if sol.mx != grid.nx + 1 || sol.my != grid.ny + 1 || sol.mz != grid.nz + 1 {
+            return Err(err("cell forces need an analysis solve on the current grid"));
+        }
+        // `solution_eps` stores the TOTAL material share (see solve_printed);
+        // recover the solid share by subtracting the TI infill weights, the
+        // same split the stress readback does.
+        let total: &[f32] = self.solution_eps.as_deref().unwrap_or(&grid.scale);
+        let solid_owned;
+        let (eps_solid, ti): (&[f32], Option<(&[f32], &filasim_core::ti::TiRatios)>) =
+            match &self.solution_ti {
+                Some((ti_eps, ratios)) if ti_eps.len() == grid.cell_count() => {
+                    solid_owned = total
+                        .iter()
+                        .zip(ti_eps)
+                        .map(|(t, i)| (t - i).max(0.0))
+                        .collect::<Vec<f32>>();
+                    (&solid_owned, Some((ti_eps.as_slice(), ratios)))
+                }
+                _ => (total, None),
+            };
+        // Only the plain solid solve works with the exact cells
+        let cut = self.cut_geometry.as_ref().filter(|_| self.solution_eps.is_none() && ti.is_none());
+        let cut = cut.map(|g| g.stiffness(grid, &self.settings));
+        work(grid, &sol.u, eps_solid, ti, cut.as_ref())
+    }
+
+    /// Forces of the current analysis solution at the corners of every filled cell: (cells per axis, cell size, corner of
+    /// the grid, per filled cell its number and 24 forces). Not for the browser: only the command line program uses it.
+    #[allow(clippy::type_complexity)]
+    pub fn cell_forces(&self) -> Result<([usize; 3], f64, [f64; 3], Vec<(usize, [f32; 24])>), JsValue> {
+        self.with_solved_material(|grid, u, eps, ti, cut| {
+            let forces = filasim_core::reaction::cell_forces(grid, u, eps, ti, cut, &self.settings);
+            Ok(([grid.nx, grid.ny, grid.nz], grid.h, grid.origin, forces))
+        })
+    }
+}
+
 impl Model {
     /// Coarse-to-fine: seed the next `optimize` of this (finer) model with the
     /// optimized density of `coarse` (solid-mode result). Both models share the

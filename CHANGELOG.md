@@ -26,6 +26,8 @@ compatibility or simulation results; patch releases are fixes only.
   off is an error. `pressing` reports the share of the support that carries.
 - **Surface results** (`filasim-native`, check mode, `"surface": true`): displacement and safety factor at
   every corner of the working mesh.
+- **Cell forces** (`filasim-native`, check mode, `"cellForces": true`): the forces at the corners of every filled cell,
+  from which the caller reads the section force and moment at any plane, for instance where a part is to be cut.
 - **Principal stresses in the result picker**: σ₁ (max), σ₂ (mid) and σ₃ (min)
   join the Stress (MPa) group, ordered by value rather than magnitude — σ₁ is
   the maximum-tension field a textbook Kt and a max-normal-stress (brittle)

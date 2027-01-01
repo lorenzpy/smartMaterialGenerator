@@ -69,6 +69,105 @@ pub fn is_support(kind: &BcKind) -> bool {
     )
 }
 
+/// The element matrices a solve worked with: one place for everything that reads forces back from displacements.
+struct CellOperator<'a> {
+    ke_iso: [[f64; 24]; 24],
+    ke_ti: Option<[[f64; 24]; 24]>,
+    eps_solid: &'a [f32],
+    ti_eps: Option<&'a [f32]>,
+    cut: Option<&'a CutStiffness>,
+}
+
+impl<'a> CellOperator<'a> {
+    fn new(
+        grid: &VoxelGrid,
+        eps_solid: &'a [f32],
+        ti: Option<(&'a [f32], &TiRatios)>,
+        cut: Option<&'a CutStiffness>,
+        settings: &SolveSettings,
+    ) -> Self {
+        let ke_ti = ti.map(|(_, ratios)| {
+            // Mirror of mg::TiOverlay::new — c_unit is normalized to Ep = 1 and
+            // scaled by e0 here; the per-cell weight carries rel(ρ).
+            let mut c = ratios.stiffness();
+            for row in c.iter_mut() {
+                for v in row.iter_mut() {
+                    *v *= settings.e0;
+                }
+            }
+            ke_hex_c(&c, [grid.h; 3])
+        });
+        Self { ke_iso: ke_hex(settings.e0, settings.nu, grid.h), ke_ti, eps_solid, ti_eps: ti.map(|(e, _)| e), cut }
+    }
+
+    fn filled(&self, ci: usize) -> bool {
+        self.eps_solid[ci] > 0.0 || self.ti_eps.is_some_and(|t| t[ci] > 0.0)
+    }
+
+    /// Force the cell takes up at its corner `l` under the corner displacements `ul`.
+    fn corner_force(&self, ci: usize, ul: &[f64; 24], l: usize) -> [f64; 3] {
+        if let Some((ke, _)) = self.cut.and_then(|c| c.get(ci)) {
+            // Relative to one corner, as in the solve: the f32 matrix only nearly gives no force under a shift
+            let rel: [f64; 24] = std::array::from_fn(|j| ul[j] - ul[j % 3]);
+            // Balances the others, so read the first corner from their sum
+            let force = |row: usize| (0..24).map(|j| ke[row][j] as f64 * rel[j]).sum::<f64>();
+            return std::array::from_fn(|d| {
+                if l > 0 { force(3 * l + d) } else { -(1..8).map(|m| force(3 * m + d)).sum::<f64>() }
+            });
+        }
+        let es = self.eps_solid[ci] as f64;
+        let ei = self.ti_eps.map_or(0.0, |t| t[ci] as f64);
+        std::array::from_fn(|d| {
+            let row = 3 * l + d;
+            (0..24)
+                .map(|j| (es * self.ke_iso[row][j] + self.ke_ti.as_ref().map_or(0.0, |k| ei * k[row][j])) * ul[j])
+                .sum()
+        })
+    }
+}
+
+/// Displacements of the eight corners of a cell.
+fn cell_displacement(grid: &VoxelGrid, u: &[f32], [cx, cy, cz]: [usize; 3]) -> [f64; 24] {
+    let (mx, my) = (grid.nx + 1, grid.ny + 1);
+    let mut ul = [0.0f64; 24];
+    for (m, off) in NODE_OFFSETS.iter().enumerate() {
+        let n = ((cz + off[2]) * my + cy + off[1]) * mx + cx + off[0];
+        for d in 0..3 {
+            ul[3 * m + d] = u[3 * n + d] as f64;
+        }
+    }
+    ul
+}
+
+/// Forces every filled cell takes up at its eight corners (`NODE_OFFSETS`), in the order of the filled cells. Summed
+/// over the cells on one side of a plane, at the corners they share with the other side, they are the section force.
+/// Arguments as for [`support_reactions`].
+pub fn cell_forces(
+    grid: &VoxelGrid,
+    u: &[f32],
+    eps_solid: &[f32],
+    ti: Option<(&[f32], &TiRatios)>,
+    cut: Option<&CutStiffness>,
+    settings: &SolveSettings,
+) -> Vec<(usize, [f32; 24])> {
+    let operator = CellOperator::new(grid, eps_solid, ti, cut, settings);
+    (0..grid.cell_count())
+        .filter(|ci| operator.filled(*ci))
+        .map(|ci| {
+            let place = [ci % grid.nx, ci / grid.nx % grid.ny, ci / (grid.nx * grid.ny)];
+            let ul = cell_displacement(grid, u, place);
+            let mut f = [0.0f32; 24];
+            for l in 0..8 {
+                let force = operator.corner_force(ci, &ul, l);
+                for d in 0..3 {
+                    f[3 * l + d] = force[d] as f32;
+                }
+            }
+            (ci, f)
+        })
+        .collect()
+}
+
 /// Per-support reaction recovery. One entry per input BC, `None` for loads.
 ///
 /// `u` is the padded nodal displacement field the solve produced (must match
@@ -101,20 +200,7 @@ pub fn support_reactions(
         ]
     };
 
-    // Element matrices of the solve's material blend (see module docs).
-    let ke_iso = ke_hex(settings.e0, settings.nu, h);
-    let ke_ti = ti.map(|(_, ratios)| {
-        // Mirror of mg::TiOverlay::new — c_unit is normalized to Ep = 1 and
-        // scaled by e0 here; the per-cell weight carries rel(ρ).
-        let mut c = ratios.stiffness();
-        for row in c.iter_mut() {
-            for v in row.iter_mut() {
-                *v *= settings.e0;
-            }
-        }
-        ke_hex_c(&c, [h; 3])
-    });
-    let ti_eps = ti.map(|(e, _)| e);
+    let operator = CellOperator::new(grid, eps_solid, ti, cut, settings);
 
     // A node on a shared edge/corner attaches to every adjacent BC, so two
     // supports can both claim it. Its (single) nodal reaction is split evenly
@@ -174,41 +260,12 @@ pub fn support_reactions(
                 continue;
             }
             let ci = (cz * ny + cy) * nx + cx;
-            let es = eps_solid[ci] as f64;
-            let ei = ti_eps.map_or(0.0, |t| t[ci] as f64);
-            if es <= 0.0 && ei <= 0.0 {
+            if !operator.filled(ci) {
                 continue;
             }
-            let mut ul = [0.0f64; 24];
-            for (m, off) in NODE_OFFSETS.iter().enumerate() {
-                let nn = ((cz + off[2]) * my + cy + off[1]) * mx + cx + off[0];
-                for d in 0..3 {
-                    ul[3 * m + d] = u[3 * nn + d] as f64;
-                }
-            }
-            if let Some((ke, _)) = cut.and_then(|c| c.get(ci)) {
-                // Relative to one corner, as in the solve: the f32 matrix only nearly gives no force under a shift
-                for j in (0..24).rev() {
-                    ul[j] -= ul[j % 3];
-                }
-                // Balances the others, so read the first corner from their sum
-                let force = |row: usize| (0..24).map(|j| ke[row][j] as f64 * ul[j]).sum::<f64>();
-                for (d, o) in out.iter_mut().enumerate() {
-                    *o += if l > 0 { force(3 * l + d) } else { -(1..8).map(|m| force(3 * m + d)).sum::<f64>() };
-                }
-                continue;
-            }
+            let force = operator.corner_force(ci, &cell_displacement(grid, u, [cx, cy, cz]), l);
             for d in 0..3 {
-                let row = 3 * l + d;
-                let mut s = 0.0;
-                for j in 0..24 {
-                    let mut k = es * ke_iso[row][j];
-                    if let Some(kt) = &ke_ti {
-                        k += ei * kt[row][j];
-                    }
-                    s += k * ul[j];
-                }
-                out[d] += s;
+                out[d] += force[d];
             }
         }
         out

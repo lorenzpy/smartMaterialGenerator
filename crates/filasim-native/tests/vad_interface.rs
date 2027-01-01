@@ -8,6 +8,7 @@
 //! same closed form `bench_solve` in filasim-wasm uses. Tolerance ±5 %.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -711,6 +712,68 @@ fn surface_result_covers_every_corner() {
     let largest = values.chunks_exact(4).map(|v| v[..3].iter().map(|x| x * x).sum::<f32>().sqrt()).fold(0.0, f32::max);
     assert_close("largest corner", largest as f64, s["maxSurfaceDisplacement"].as_f64().unwrap());
     assert!(values.chunks_exact(4).any(|v| v[3].is_finite()));
+}
+
+/// Corners of a cell in the order of its forces.
+const CORNERS: [[usize; 3]; 8] =
+    [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]];
+
+/// What the cells on one side of a plane take up at the corners they share with the other side is the section force
+/// there, also across cut cells and for a slanted plane. Cantilever 9.3 mm high, so the top row of cells is cut; 20 N down at the tip.
+#[test]
+fn cell_forces_give_the_section_force() {
+    let (f, h) = (20.0, 9.3);
+    let dir = workdir("cell_forces");
+    let (tris, names) = beam_of(L, B, h);
+    write_model(&dir, &tris, &names);
+    let sum = run_check(
+        &dir,
+        json!({ "exactBoundary": true, "cellForces": true, "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "force", "force": [0, 0, -f], "select": { "faces": ["x1"] } },
+        ] }),
+        1.0,
+        0.0,
+    );
+    let out = dir.join("out");
+    let words = |file: &str| -> Vec<[u8; 4]> {
+        std::fs::read(out.join(file)).unwrap().chunks_exact(4).map(|b| [b[0], b[1], b[2], b[3]]).collect()
+    };
+    let cells: Vec<usize> = words("cells.u32").into_iter().map(|b| u32::from_le_bytes(b) as usize).collect();
+    let forces: Vec<f64> = words("cell_forces_0.f32").into_iter().map(|b| f32::from_le_bytes(b) as f64).collect();
+    let g = &sum["cellForces"];
+    assert_eq!(g["filled"], cells.len());
+    assert_eq!(forces.len(), 24 * cells.len());
+    let n: Vec<usize> = (0..3).map(|i| g["cells"][i].as_u64().unwrap() as usize).collect();
+    let (size, corner) = (g["h"].as_f64().unwrap(), [0, 1, 2].map(|i| g["corner"][i].as_f64().unwrap()));
+    for slant in [0.0, 0.7] {
+        // Plane through (40, 5, 4.65): first the corners of the near side, then the forces beyond at those
+        let (mut shared, mut force, mut moment) = (HashSet::new(), [0.0; 3], 0.0);
+        for beyond in [false, true] {
+            for (i, c) in cells.iter().enumerate() {
+                let place = [c % n[0], c / n[0] % n[1], c / (n[0] * n[1])];
+                let at = |k: usize, off: f64| corner[k] + size * (place[k] as f64 + off);
+                if (at(0, 0.5) - 40.0 + slant * (at(2, 0.5) - 0.5 * h) >= 0.0) != beyond {
+                    continue;
+                }
+                for (l, o) in CORNERS.iter().enumerate() {
+                    let node: [usize; 3] = std::array::from_fn(|k| place[k] + o[k]);
+                    if !beyond {
+                        shared.insert(node);
+                    } else if shared.contains(&node) {
+                        let v = &forces[24 * i + 3 * l..24 * i + 3 * l + 3];
+                        (0..3).for_each(|d| force[d] += v[d]);
+                        // About the y axis through (40, 4.65)
+                        moment += (at(2, o[2] as f64) - 0.5 * h) * v[0] - (at(0, o[0] as f64) - 40.0) * v[2];
+                    }
+                }
+            }
+        }
+        // It holds the tip load in balance
+        assert!(force[0].abs() < 0.01 * f && force[1].abs() < 0.01 * f, "{force:?}");
+        assert_close("shear", force[2], f);
+        assert_close("moment", moment, -f * 60.0);
+    }
 }
 
 #[test]
