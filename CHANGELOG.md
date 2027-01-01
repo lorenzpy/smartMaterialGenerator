@@ -10,6 +10,8 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Material that stays** (`filasim-native`, `"solidBody": "kept.stl"`, `"optimize": {"budgetOfPart": true}`): the layout
+  counts material that is added to the shape in any case, in stiffness and in mass.
 - **Layers in the layout** (`filasim-native`, `"optimize": {"layerStrength": true}`): stress across the layers counts as
   much more as the material is weaker there, so members turn out of that direction while they form.
 - **Safety factor that does not follow the mesh at sharp edges**: `sfLocal` beside `sf`, with the stress averaged over
@@ -20,7 +22,8 @@ compatibility or simulation results; patch releases are fixes only.
 - **Solid zones in infill designs** (`filasim-native`, `"solidRods"`): cylinders that are printed solid, e.g. the material
   clamped by a screw, count as solid in stiffness, strength and mass.
 - **Sharp shape layouts** (`filasim-native`, `"optimize": {"projection": true}`): the filtered field is projected step by
-  step, so the solve sees members that are solid to their edge. `coarseCells` lets the layout form on a coarse grid
+  step, so the solve sees members that are solid to their edge. Members thinner than the minimum size carry nothing
+  while they form and so do not arise; each cell is weighed by what it gives per volume it really adds. `coarseCells` lets the layout form on a coarse grid
   first; `"export": {"field": "density.bin", "formats": []}` writes the density field instead of a mesh.
 - **Press-only supports** (`filasim-native`, check mode): BC kind `press_only`, a wall that pushes but
   never pulls and does not hold sideways. The nodes that would pull are released and the case is solved

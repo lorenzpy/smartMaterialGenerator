@@ -830,3 +830,43 @@ fn sharp_layout_from_a_coarse_start_comes_as_a_field() {
     let (plain, _) = layout(false, Value::Null);
     eprintln!("without projection {plain:.3}");
 }
+
+#[test]
+fn material_that_stays_counts_in_the_layout() {
+    // The same cantilever with a block on top of its tip that stays: 20 x 10 x 20 mm, a tenth of the part, bears no load
+    let d = workdir("solid_body");
+    let (tris, names) = beam_of(100.0, 10.0, 40.0);
+    write_model(&d, &tris, &names);
+    let (block, _) = beam_of(20.0, 10.0, 20.0);
+    let moved: Vec<Tri> =
+        block.iter().map(|t| Tri { v: t.v.map(|p| [p[0] + 78.0, p[1], p[2] + 20.0]), face: 0 }).collect();
+    let stl = d.join("other");
+    std::fs::create_dir_all(&stl).unwrap();
+    write_model(&stl, &moved, &["x0"]);
+    std::fs::rename(stl.join("part.stl"), d.join("kept.stl")).unwrap();
+    let s = run_check(
+        &d,
+        json!({ "mode": "optimize", "solidBody": "kept.stl", "bcs": [
+            { "kind": "fixed", "select": { "faces": ["x0"] } },
+            { "kind": "force", "select": { "faces": ["x1"] }, "force": [0, 0, -50] } ],
+            "optimize": { "solid": true, "budgetPct": 35, "budgetOfPart": true, "projection": true, "baselines": false,
+                          "fastCheck": true, "maxIter": 40 },
+            "export": { "field": "density.bin", "formats": [] } }),
+        2.0,
+        1.2,
+    );
+    let mass = s["massFrac"].as_f64().unwrap();
+    assert!((mass - 0.35).abs() < 0.02, "the budget counts what stays: {mass}");
+    let f = &s["field"];
+    let n: Vec<usize> = f["cells"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+    let corner: Vec<f64> = f["corner"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let data = std::fs::read(d.join("out").join(f["file"].as_str().unwrap())).unwrap();
+    let h = f["h"].as_f64().unwrap();
+    for (c, b) in data.chunks_exact(4).enumerate() {
+        let place = [c % n[0], c / n[0] % n[1], c / (n[0] * n[1])];
+        let p: [f64; 3] = std::array::from_fn(|a| corner[a] + (place[a] as f64 + 0.5) * h);
+        if p[0] > 79.0 && p[0] < 97.0 && p[1] > 1.0 && p[1] < 9.0 && p[2] > 21.0 && p[2] < 39.0 {
+            assert!(f32::from_le_bytes(b.try_into().unwrap()) > 0.99, "{p:?}");
+        }
+    }
+}

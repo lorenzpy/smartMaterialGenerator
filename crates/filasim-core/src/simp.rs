@@ -14,7 +14,6 @@
 //! density filter (radius ~1.6 cells) against checkerboards and slivers.
 
 use crate::eps::EMIN_REL;
-use crate::fem::ke_hex;
 use crate::mg::Level;
 use crate::selfsupport::SelfSupportFilter;
 use crate::solve::{solve_cached, solve_cached_rhs, NodeProblem, SolverCache, SolveSettings};
@@ -95,6 +94,11 @@ pub struct OptimizeParams {
     pub composite_skin: bool,
     /// Cylinders printed solid (infill modes only).
     pub solid_rods: Vec<SolidRod>,
+    /// Solid mode: cells that stay whatever the optimizer finds, besides those under loads and supports, so that the
+    /// layout knows the material its surroundings really have. Cells outside the part are ignored.
+    pub solid_cells: Vec<u32>,
+    /// Solid mode: the budget is the share of the whole part, cells that stay included, not of the free cells.
+    pub budget_of_part: bool,
     /// Planar symmetry constraint: [nx, ny, nz, c] of the plane n·p = c
     /// (world mm, n need not be unit). Mirror-paired design cells are
     /// averaged each iteration (field and sensitivities), so the optimized
@@ -150,6 +154,8 @@ impl Default for OptimizeParams {
             bottom_mm: 1.0,
             composite_skin: false,
             solid_rods: Vec::new(),
+            solid_cells: Vec::new(),
+            budget_of_part: false,
             symmetry: None,
             min_member_mm: 0.0,
             solid_mode: false,
@@ -871,15 +877,21 @@ impl DensityFilter {
 /// Sharpness of the Heaviside projection, step by step (0 = off). Every step
 /// lasts until the design rests or [`PROJECTION_HOLD`] iterations have passed.
 const PROJECTION_STEPS: [f64; 5] = [0.0, 2.0, 4.0, 8.0, 16.0];
-const PROJECTION_HOLD: usize = 12;
-/// A sharpened design rests when its compliance stayed within 0.5 % this many iterations.
+const PROJECTION_HOLD: usize = 25;
+/// A sharpened design rests when its compliance stayed within `STILL_BAND` this many iterations. Members on their way out
+/// carry little: with a wider band their stubs would stay.
 const STILL: usize = 6;
+const STILL_BAND: f64 = 0.0015;
+/// Level of the projection for the stiffness, while the mass is measured at 0.5: every member has to carry with a little
+/// taken off all around. One that is thinner than the minimum size then carries nothing and is not built in the first place
+/// (robust formulation, Wang, Lazarov & Sigmund 2011; for compliance the eroded design alone decides, Lazarov et al. 2016).
+const ERODED: f64 = 0.65;
 
-/// Smoothed Heaviside step at 0.5 and its derivative.
+/// Smoothed Heaviside step at `eta` and its derivative.
 #[inline]
-fn heaviside(x: f64, beta: f64) -> (f64, f64) {
-    let (edge, t) = ((0.5 * beta).tanh(), (beta * (x - 0.5)).tanh());
-    ((edge + t) / (2.0 * edge), beta * (1.0 - t * t) / (2.0 * edge))
+fn heaviside(x: f64, beta: f64, eta: f64) -> (f64, f64) {
+    let (low, all, t) = ((beta * eta).tanh(), (beta * eta).tanh() + (beta * (1.0 - eta)).tanh(), (beta * (x - eta)).tanh());
+    ((low + t) / all, beta * (1.0 - t * t) / all)
 }
 
 /// Forward density projection: design variables → PRINTED densities. The
@@ -895,13 +907,13 @@ fn project(
     x_phys: &mut [f64],
     floor: f64,
     cap: f64,
-    beta: f64,
+    (beta, eta): (f64, f64),
     slope: &mut [f64],
 ) {
     filter.apply(x, x_tilde);
     for (v, d) in x_tilde.iter_mut().zip(slope) {
         if beta > 0.0 {
-            (*v, *d) = heaviside(*v, beta);
+            (*v, *d) = heaviside(*v, beta, eta);
         }
         *v = v.clamp(floor, cap);
     }
@@ -1006,7 +1018,7 @@ pub fn design_split(
     loads: &LoadSet,
 ) -> SkinSplit {
     if params.solid_mode {
-        let frozen = if !params.retain_bc {
+        let mut frozen = if !params.retain_bc {
             Vec::new()
         } else if loads.extra.is_empty() {
             frozen_cells_from_problem(grid, problem)
@@ -1019,6 +1031,7 @@ pub fn design_split(
             f.dedup();
             f
         };
+        frozen.extend(&params.solid_cells);
         build_solid_split(grid, &frozen)
     } else {
         classify_cells(
@@ -1144,7 +1157,12 @@ pub fn optimize_cached(
 
     // The budget IS the target interior mean (infill %), so the result is
     // directly comparable to a uniform print at the same slicer percentage.
-    let target_mean = params.budget.clamp(params.floor, params.cap);
+    let budget = if params.solid_mode && params.budget_of_part {
+        ((params.budget * n_solid - vol_skin) / w_sum.max(1e-12)).max(0.005)
+    } else {
+        params.budget
+    };
+    let target_mean = budget.clamp(params.floor, params.cap);
     let effective_budget = target_mean;
 
     let filter =
@@ -1297,12 +1315,14 @@ pub fn optimize_cached(
     let mut past: Vec<f64> = Vec::new();
     // Slope of the projection at this iteration's filtered field, for the transpose.
     let mut slope = vec![1f64; x.len()];
+    let mut volume = vec![1f64; x.len()];
+    let eroded = if sharpen { ERODED } else { 0.5 };
     // A light design moves less material per step, so its share of cells at rest counts.
-    let rest = 0.005 * (target_mean / 0.3).min(1.0);
+    let rest = if sharpen { 0.0015 } else { 0.005 * (target_mean / 0.3).min(1.0) };
     for it in 0..params.max_iter {
         iterations = it + 1;
         held += 1;
-        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
+        project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, eroded), &mut slope);
         let eps =
             build_eps(grid, &skin, &design_cells, &skin_frac, &x_phys, params.exponent, params.coeff);
         // Multi-load: the same stiffness goes into every group's hierarchy.
@@ -1512,6 +1532,17 @@ pub fn optimize_cached(
             symmetrize(&mut sens, &sym_partner, &mut sym_buf);
         }
 
+        // What a step of each design variable changes in the volume. Under the projection that is far from equal: inside
+        // a member and far outside it nothing changes any more, neither stiffness nor volume, and only their ratio says
+        // whether the cell earns its material.
+        if sharpen {
+            project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, 0.5), &mut slope);
+            project_t(&filter, ss.as_ref(), &x_tilde, &w, &mut sens_tilde, &mut volume, beta, &slope);
+            for (s, v) in sens.iter_mut().zip(&volume) {
+                *s /= v.max(1e-12);
+            }
+        }
+
         // OC update with bisection on the volume multiplier.
         // Move-limit continuation: full steps while the layout forms, then
         // geometric decay. This kills the OC 2-cycle (cells ping-ponging at
@@ -1550,7 +1581,7 @@ pub fn optimize_cached(
             }
             // Volume measured on the PRINTED densities (filter + self-support)
             // for consistency with what the solve and the export will see.
-            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
+            project(&filter, ss.as_ref(), &x_new, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, 0.5), &mut slope);
             for k in 0..x.len() {
                 mean_phys += w[k] * x_phys[k];
             }
@@ -1618,7 +1649,7 @@ pub fn optimize_cached(
         past.push(compliance);
         let still = sharpen
             && held >= STILL
-            && past[past.len() - STILL..].iter().all(|c| (c / compliance - 1.0).abs() < 0.005);
+            && past[past.len() - STILL..].iter().all(|c| (c / compliance - 1.0).abs() < STILL_BAND);
         let rests = still || small_streak >= 2 && it >= 6;
         if sharpen && step + 1 < PROJECTION_STEPS.len() {
             if rests || held >= PROJECTION_HOLD {
@@ -1635,7 +1666,7 @@ pub fn optimize_cached(
     // Final physical field — symmetrized AFTER the projection so the output
     // (and the bins/regions built from it) is exactly mirror-symmetric even
     // when the filter stencil isn't.
-    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, beta, &mut slope);
+    project(&filter, ss.as_ref(), &x, &mut x_tilde, &mut x_phys, params.floor, params.cap, (beta, eroded), &mut slope);
     if !sym_partner.is_empty() {
         symmetrize(&mut x_phys, &sym_partner, &mut sym_buf);
     }
@@ -1819,6 +1850,7 @@ pub fn solve_with_eps_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fem::ke_hex;
 
     #[test]
     fn radius_off_is_the_floor() {

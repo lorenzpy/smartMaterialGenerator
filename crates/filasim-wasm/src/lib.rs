@@ -292,6 +292,8 @@ struct OptimizeOpts {
     /// density-filter radius; 0 = off (numerical floor only). Resolved on the
     /// JS side (defaults to 2× line width when the user leaves it on "auto").
     min_member_mm: f64,
+    /// Solid mode: the budget is the share of the whole part (`OptimizeParams::budget_of_part`).
+    budget_of_part: bool,
     /// Solid mode: sharpen the field step by step (`OptimizeParams::projection`).
     projection: bool,
     /// Iteration cap.
@@ -329,6 +331,7 @@ impl Default for OptimizeOpts {
             top_bottom_layers: 5,
             layer_height: 0.2,
             min_member_mm: 0.0,
+            budget_of_part: false,
             projection: false,
             max_iter: 80,
         }
@@ -680,6 +683,8 @@ pub struct Model {
     composite_skin: bool,
     /// Cylinders printed solid whatever the infill, see `set_solid_rods`.
     solid_rods: Vec<filasim_core::simp::SolidRod>,
+    /// Body whose material stays in solid mode, see `set_solid_body`.
+    solid_body: Option<TriMesh>,
     /// Solid solves integrate the cells at the surface over the material really inside them (`cutcell`), see
     /// `set_exact_boundary`.
     exact_boundary: bool,
@@ -1241,6 +1246,7 @@ impl Model {
             snap_wall: 0.0,
             composite_skin: false,
             solid_rods: Vec::new(),
+            solid_body: None,
             exact_boundary: false,
             cut_geometry: None,
             smooth_stress: false,
@@ -1602,6 +1608,15 @@ impl Model {
             self.opt = None;
             self.opt_eps = None;
         }
+        Ok(())
+    }
+
+    /// Solid mode: the material inside this closed body (STL, coordinates of the part) stays, e.g. the eye of a hook that
+    /// is added to the shape afterwards in any case. Without it the layout would not know that mass and stiffness.
+    pub fn set_solid_body(&mut self, stl: &[u8]) -> Result<(), JsValue> {
+        self.solid_body = Some(TriMesh::from_stl(stl).map_err(err)?);
+        self.opt = None;
+        self.opt_eps = None;
         Ok(())
     }
 
@@ -7873,6 +7888,15 @@ impl Model {
             .min(5.0),
             composite_skin: self.composite_skin,
             solid_rods: self.solid_rods.clone(),
+            solid_cells: match &self.solid_body {
+                Some(body) if solid => {
+                    let hi = std::array::from_fn(|a| grid.origin[a] + [grid.nx, grid.ny, grid.nz][a] as f64 * grid.h);
+                    let inside = VoxelGrid::voxelize_in_box(body, grid.h, grid.origin, hi);
+                    (0..grid.cell_count() as u32).filter(|&c| inside.scale[c as usize] >= 0.5).collect()
+                }
+                _ => Vec::new(),
+            },
+            budget_of_part: opts.budget_of_part,
             symmetry: opts.symmetry.as_ref().and_then(|v| {
                 if v.len() == 4 && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) > 1e-12 {
                     Some([v[0], v[1], v[2], v[3]])
