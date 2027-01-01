@@ -63,6 +63,22 @@ pub fn iso_stiffness(e: f64, nu: f64) -> [[f64; 6]; 6] {
     c
 }
 
+/// Isotropic stiffness in which stress across the layers (σzz, τyz, τzx) counts
+/// `1/√weight` times in the strain energy. With `weight = (strength across / strength
+/// along the layers)²` equal energy means equally close to failure, so a stiffness
+/// optimizer turns its members out of the weak direction. For the layout only:
+/// displacements under it are not those of the part.
+pub fn layered_stiffness(e: f64, nu: f64, weight: f64) -> [[f64; 6]; 6] {
+    let mut c = iso_stiffness(e, nu);
+    let scale = |i: usize| if matches!(i, 2 | 4 | 5) { weight.sqrt() } else { 1.0 };
+    for (i, row) in c.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v *= scale(i) * scale(j);
+        }
+    }
+    c
+}
+
 /// Element stiffness matrix for an ARBITRARY material tensor `c` on a
 /// rectangular brick `hv`. The generalization that lets a cell carry a
 /// transverse-isotropic infill tensor (DESIGN §22) instead of an isotropic one:
@@ -157,4 +173,40 @@ pub fn invert3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     inv[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det;
     inv[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det;
     Some(inv)
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    /// Strain energy per volume under a stress, ½ σᵀ C⁻¹ σ, by Gauss elimination.
+    fn energy(c: &[[f64; 6]; 6], stress: [f64; 6]) -> f64 {
+        let (mut a, mut x) = (*c, stress);
+        for p in 0..6 {
+            for r in 0..6 {
+                if r != p {
+                    let f = a[r][p] / a[p][p];
+                    for k in 0..6 {
+                        a[r][k] -= f * a[p][k];
+                    }
+                    x[r] -= f * x[p];
+                }
+            }
+        }
+        (0..6).map(|i| 0.5 * stress[i] * x[i] / a[i][i]).sum()
+    }
+
+    #[test]
+    fn equal_energy_means_equally_close_to_failure() {
+        // 25 MPa across and 35 MPa along the layers: both at their limit store the same energy
+        let c = layered_stiffness(2681.0, 0.35, (25f64 / 35.0).powi(2));
+        let along = energy(&c, [35.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let across = energy(&c, [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]);
+        assert!((along - 0.5 * 35.0 * 35.0 / 2681.0).abs() < 1e-9 && (across / along - 1.0).abs() < 1e-9);
+        // The same for shear: within the layers as before, between them by the same ratio lower
+        let within = energy(&c, [0.0, 0.0, 0.0, 14.0, 0.0, 0.0]);
+        let between = energy(&c, [0.0, 0.0, 0.0, 0.0, 10.0, 0.0]);
+        assert!((between / within - 1.0).abs() < 1e-9);
+        assert_eq!(layered_stiffness(2681.0, 0.35, 1.0), iso_stiffness(2681.0, 0.35));
+    }
 }

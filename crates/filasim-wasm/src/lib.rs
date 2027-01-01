@@ -260,6 +260,8 @@ struct OptimizeOpts {
     self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
     overhang_deg: f64,
+    /// Turn members out of the weak direction across the layers, as far as the two strengths of the material differ.
+    layer_strength: bool,
     /// Solid-fill pattern for the export in binary mode.
     solid_pattern: Option<String>,
     /// "budget" = stiffest design at the given mean infill (one pass);
@@ -317,6 +319,7 @@ impl Default for OptimizeOpts {
             fast_check: false,
             self_support: false,
             overhang_deg: 45.0,
+            layer_strength: false,
             solid_pattern: None,
             goal: "budget".into(),
             sf_target: 2.0,
@@ -7877,9 +7880,9 @@ impl Model {
                     None
                 }
             }),
-            // Minimum member size: clamp to a sane mm range; the core maps it
+            // Minimum member size in mm, as wide as the part needs it; the core maps it
             // to a filter radius and applies its own cell-radius bounds.
-            min_member_mm: opts.min_member_mm.clamp(0.0, 10.0),
+            min_member_mm: opts.min_member_mm.max(0.0),
             // SOLID topology mode: material removal (no skin). The
             // self-supporting overhang filter is available in every mode (in
             // infill modes it shapes the dense regions; unsupported cells fall
@@ -7888,6 +7891,11 @@ impl Model {
             retain_bc: opts.retain_bc,
             self_support: opts.self_support,
             overhang_deg: opts.overhang_deg.clamp(0.0, 90.0),
+            layer_weight: if opts.layer_strength {
+                (self.strength_z / self.strength).powi(2).clamp(0.04, 1.0)
+            } else {
+                1.0
+            },
             // Cap is a safety net; the change-based convergence criterion
             // normally stops the loop earlier. Raised from 40 — complex parts
             // can still be moving at 40.

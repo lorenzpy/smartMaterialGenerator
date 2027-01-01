@@ -124,6 +124,8 @@ pub struct OptimizeParams {
     pub self_support: bool,
     /// Overhang angle from horizontal for the self-supporting filter (degrees).
     pub overhang_deg: f64,
+    /// Weight of the layer direction while the layout forms (`fem::layered_stiffness`); 1 = off.
+    pub layer_weight: f64,
     /// Heaviside projection of the filtered field (three-field scheme: design →
     /// filter → projection), sharpened step by step. The solve then sees members
     /// that are solid to their edge instead of a grey fringe that the threshold
@@ -154,6 +156,7 @@ impl Default for OptimizeParams {
             retain_bc: true,
             self_support: false,
             overhang_deg: 45.0,
+            layer_weight: 1.0,
             projection: false,
             max_iter: 40,
         }
@@ -790,7 +793,10 @@ struct DensityFilter {
 }
 
 impl DensityFilter {
-    fn build(grid: &VoxelGrid, design_cells: &[u32], radius_cells: f64) -> Self {
+    /// `empty_outside`: the space around the part counts as empty cells. Otherwise the average
+    /// runs over the part alone, and a sheet one cell thick on its boundary passes for a member
+    /// of full size (Clausen & Andreassen 2017, filter boundary conditions).
+    fn build(grid: &VoxelGrid, design_cells: &[u32], radius_cells: f64, empty_outside: bool) -> Self {
         let (nx, ny) = (grid.nx, grid.ny);
         // Dense cell→slot lookup (sentinel u32::MAX): O(1) indexing instead of
         // hashing keeps the (2r+1)³ neighbour sweep affordable at large radii.
@@ -815,18 +821,20 @@ impl DensityFilter {
                         if d > r {
                             continue;
                         }
+                        let w = (1.0 - d / r) as f32;
                         let (x, y, z) = (cx + dx, cy + dy, cz + dz);
-                        if x < 0 || y < 0 || z < 0 {
+                        let inside = |v: i64, n: usize| (0..n as i64).contains(&v);
+                        let cell = (inside(x, nx) && inside(y, ny) && inside(z, grid.nz))
+                            .then(|| (z as usize * ny + y as usize) * nx + x as usize)
+                            .filter(|&c| grid.scale[c] > 0.0);
+                        let Some(cell) = cell else {
+                            if empty_outside {
+                                row_sum[i] += w;
+                            }
                             continue;
-                        }
-                        let (x, y, z) = (x as usize, y as usize, z as usize);
-                        if x >= nx || y >= ny || z >= grid.nz {
-                            continue;
-                        }
-                        let nc = (z * ny + y) * nx + x;
-                        let slot = slot_of[nc];
+                        };
+                        let slot = slot_of[cell];
                         if slot != u32::MAX {
-                            let w = (1.0 - d / r) as f32;
                             neighbors[i].push((slot, w));
                             row_sum[i] += w;
                         }
@@ -1140,7 +1148,7 @@ pub fn optimize_cached(
     let effective_budget = target_mean;
 
     let filter =
-        DensityFilter::build(grid, &design_cells, filter_radius_cells(params.min_member_mm, grid.h));
+        DensityFilter::build(grid, &design_cells, filter_radius_cells(params.min_member_mm, grid.h), params.solid_mode && params.projection);
     // Self-supporting (AM) projection — the always-solid `skin` cells are full
     // supporters. Off unless requested (UI exposes it only in solid mode).
     let ss: Option<SelfSupportFilter> = if params.self_support {
@@ -1148,7 +1156,11 @@ pub fn optimize_cached(
     } else {
         None
     };
-    let ke64 = ke_hex(settings.e0, settings.nu, grid.h);
+    let settings = &SolveSettings { layer_weight: params.layer_weight, ..*settings };
+    let ke64 = crate::fem::ke_hex_c(
+        &crate::fem::layered_stiffness(settings.e0, settings.nu, params.layer_weight),
+        [grid.h; 3],
+    );
 
     let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
     let ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1);
@@ -1285,6 +1297,8 @@ pub fn optimize_cached(
     let mut past: Vec<f64> = Vec::new();
     // Slope of the projection at this iteration's filtered field, for the transpose.
     let mut slope = vec![1f64; x.len()];
+    // A light design moves less material per step, so its share of cells at rest counts.
+    let rest = 0.005 * (target_mean / 0.3).min(1.0);
     for it in 0..params.max_iter {
         iterations = it + 1;
         held += 1;
@@ -1373,14 +1387,10 @@ pub fn optimize_cached(
         // spend real solve effort — otherwise u (and the sensitivities)
         // keep creeping toward the true solution for tens of iterations and
         // the design never becomes stationary.
-        let (tol_i, cap_i) = if last_mean_change >= 0.012 {
-            (5e-4, 15)
-        } else if sharpen && step + 1 < PROJECTION_STEPS.len() {
-            // The next step moves the design again anyway
-            (5e-4, 25)
-        } else {
-            (2e-4, 60)
-        };
+        // The cap must be high enough to reach the tolerance: a slender design
+        // that is cut off early is judged by displacements that are far too small.
+        let forming = last_mean_change >= 2.0 * rest || sharpen && step + 1 < PROJECTION_STEPS.len();
+        let (tol_i, cap_i) = if forming { (1e-2, 60) } else { (1e-3, 100) };
         // DESIGN §16 dec. 4: recompute the design-dependent self-weight from THIS
         // iteration's live density and inject it on top of the density-
         // independent RHS. `vfrac` is empty (and the whole body path skipped)
@@ -1602,7 +1612,7 @@ pub fn optimize_cached(
         // cells oscillate), and the compliance estimate from inexact
         // warm-started solves creeps for many iterations, so the field
         // itself is the only honest signal. The iteration cap is a safety net.
-        small_streak = if mean_change < 0.005 { small_streak + 1 } else { 0 };
+        small_streak = if mean_change < rest { small_streak + 1 } else { 0 };
         // Sharp edges keep a few boundary cells flipping for ever, so a sharpened
         // design also rests once its compliance has stopped moving.
         past.push(compliance);
@@ -1848,7 +1858,7 @@ mod tests {
         let (nx, ny, nz, h) = (25usize, 5usize, 5usize, 0.5);
         let grid = VoxelGrid::solid_box(nx, ny, nz, h);
         let design: Vec<u32> = (0..grid.cell_count() as u32).collect();
-        let filter = DensityFilter::build(&grid, &design, filter_radius_cells(min_member_mm, h));
+        let filter = DensityFilter::build(&grid, &design, filter_radius_cells(min_member_mm, h), false);
         // Floor 0.1 everywhere; a single x-plane (cx = 12) at 1.0 — a thin wall.
         let wall_cx = 12usize;
         let mut x = vec![0.1f64; design.len()];
@@ -1881,7 +1891,7 @@ mod tests {
         // the transpose with the exact adjoint identity <W x, g> == <x, Wᵀ g>.
         let grid = VoxelGrid::solid_box(6, 5, 4, 1.0);
         let design: Vec<u32> = (0..grid.cell_count() as u32).collect();
-        let filter = DensityFilter::build(&grid, &design, 2.3);
+        let filter = DensityFilter::build(&grid, &design, 2.3, true);
         let n = design.len();
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut rng = || {

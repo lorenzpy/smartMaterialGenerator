@@ -10,6 +10,8 @@ compatibility or simulation results; patch releases are fixes only.
 ## [Unreleased]
 
 ### Added
+- **Layers in the layout** (`filasim-native`, `"optimize": {"layerStrength": true}`): stress across the layers counts as
+  much more as the material is weaker there, so members turn out of that direction while they form.
 - **Safety factor that does not follow the mesh at sharp edges**: `sfLocal` beside `sf`, with the stress averaged over
   2.3 mm among surface cells (theory of critical distances; 4.6 mm measured on printed PLA by Ahmed & Susmel). `sf` is
   unchanged.
@@ -174,6 +176,13 @@ compatibility or simulation results; patch releases are fixes only.
 
 ### Fixed
 - Infill zones (`region*.stl`) were never written when the design was verified under its load cases (`filasim-native`).
+- **Light layouts fell apart** (solid mode below about 15 % of the mass). The coarse levels of the multigrid solver held
+  the free faces of every part that ends between coarse nodes, lost supports that no coarse node lies in, and ran on a
+  stiffness floor of 20 %; the optimizer then stopped the solver early and followed displacements that were up to 50
+  times too small. Coarse levels keep only real supports now, small ones as springs, the floor is 1e-4, and the
+  optimizer solves to a residual of 1 %. Fewer solver iterations in all layouts measured.
+- `minMemberMm` was capped at 10 mm without a word, and sheets one cell thick on the boundary passed for members.
+- A light layout could come to rest too early: the limit for the change per step now scales with the mass.
 - Self-weight of an infill design solved under further load cases used the mass of the solid part (`filasim-native`).
 - **A pressure load drew no glyph in the setup view** — it was the only load
   with nothing but a face tint to show for itself: no marker, no value label,

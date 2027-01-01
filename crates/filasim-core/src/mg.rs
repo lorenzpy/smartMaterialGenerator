@@ -268,6 +268,7 @@ pub struct Level {
     /// brick KE (a brick's KE is not a multiple of a cube's).
     e0: f64,
     nu: f64,
+    layer_weight: f64,
     /// Which axes were halved to produce this level from its parent — replayed
     /// by `update_eps` so the eps cascade matches the geometry cascade.
     from_parent: [bool; 3],
@@ -302,6 +303,8 @@ pub struct Level {
     serial_slabs: bool,
     /// Per-DOF mask: Dirichlet-fixed or inactive (no solid neighbor cell).
     pub constrained: Vec<bool>,
+    /// The Dirichlet part of `constrained` alone.
+    clamped: Vec<bool>,
     /// Per-`BLK`-node-block "has an active node" flag — the live set every
     /// node-wise kernel iterates over (see `build_live`).
     live: Vec<bool>,
@@ -396,9 +399,31 @@ impl Level {
         springs: Vec<(u32, [f64; 3], f64)>,
         rigid: Vec<RigidGroup>,
     ) -> Self {
-        // Isotropic entry point (the finest level is always a cube grid).
-        let ke64 = crate::fem::ke_hex(e0, nu, h);
-        Self::new_aniso(nx, ny, nz, [h; 3], e0, nu, eps, ke64, fixed, springs, rigid, [false; 3], None)
+        // The finest level is always a cube grid.
+        Self::new_layered(nx, ny, nz, h, eps, e0, nu, 1.0, fixed, springs, rigid)
+    }
+
+    /// As [`Level::new`] with the layers weighted (`fem::layered_stiffness`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_layered(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        h: f64,
+        eps: Vec<f32>,
+        e0: f64,
+        nu: f64,
+        layer_weight: f64,
+        fixed: &[bool],
+        springs: Vec<(u32, [f64; 3], f64)>,
+        rigid: Vec<RigidGroup>,
+    ) -> Self {
+        let c = crate::fem::layered_stiffness(e0, nu, layer_weight);
+        let ke64 = crate::fem::ke_hex_c(&c, [h; 3]);
+        let mut level =
+            Self::new_aniso(nx, ny, nz, [h; 3], e0, nu, eps, ke64, fixed, springs, rigid, [false; 3], None);
+        level.layer_weight = layer_weight;
+        level
     }
 
     /// As [`Level::new`], plus a transverse-isotropic infill overlay
@@ -461,6 +486,7 @@ impl Level {
             hv,
             e0,
             nu,
+            layer_weight: 1.0,
             from_parent,
             ke,
             ke64: reference_f64(ke64),
@@ -473,6 +499,7 @@ impl Level {
             #[cfg(feature = "parallel")]
             serial_slabs: true,
             constrained: vec![false; ndof],
+            clamped: fixed.to_vec(),
             live: Vec::new(),
             dinv: Vec::new(),
             free_runs: Vec::new(),
@@ -564,7 +591,7 @@ impl Level {
             self.hv[1] * step[1] as f64,
             self.hv[2] * step[2] as f64,
         ];
-        let ke64 = crate::fem::ke_hex_aniso(self.e0, self.nu, hv);
+        let ke64 = crate::fem::ke_hex_c(&crate::fem::layered_stiffness(self.e0, self.nu, self.layer_weight), hv);
         // The TI overlay cascades the SAME way: its weight field is child-
         // averaged and its reference element re-integrated for the (possibly
         // brick) coarse cell — the two tensors must stay on the same geometry
@@ -574,6 +601,9 @@ impl Level {
             TiOverlay::new(&t.c_unit, hv, self.e0, te)
         });
         // Inject fine Dirichlet flags at coincident nodes (step·X, step·Y, step·Z).
+        // Not `constrained`: a coincident node in empty space is masked on the fine
+        // grid, but its coarse cells can be active, and holding it would clamp the
+        // free surface of every part that is not aligned with the coarse grid.
         let (mx, my, mz) = (nx + 1, ny + 1, nz + 1);
         let mut fixed = vec![false; 3 * mx * my * mz];
         for z in 0..mz {
@@ -582,16 +612,33 @@ impl Level {
                     let nf = self.node_index(step[0] * x, step[1] * y, step[2] * z);
                     let nc = (z * my + y) * mx + x;
                     for d in 0..3 {
-                        fixed[3 * nc + d] = self.constrained[3 * nf + d];
+                        fixed[3 * nc + d] = self.clamped[3 * nf + d];
                     }
                 }
             }
         }
         // Springs move to the nearest coarse node (keeps the penalty visible
         // to the preconditioner; exactness is not required there).
+        // A support only a few cells wide can miss every coarse node. The coarse
+        // part would then float, so a clamp that is not injected becomes a spring
+        // of solid stiffness on its nearest coarse node.
+        let lost: Vec<(u32, [f64; 3], f64)> = (0..self.clamped.len())
+            .filter(|&i| self.clamped[i])
+            .filter(|&i| {
+                let n = i / 3;
+                let at = [n % self.mx, n / self.mx % self.my, n / (self.mx * self.my)];
+                (0..3).any(|a| at[a] % step[a] != 0)
+            })
+            .map(|i| {
+                let mut dir = [0.0; 3];
+                dir[i % 3] = 1.0;
+                ((i / 3) as u32, dir, self.e0 * self.hv[0])
+            })
+            .collect();
         let springs = self
             .springs
             .iter()
+            .chain(&lost)
             .map(|&(n, dir, k)| {
                 let n = n as usize;
                 let map = |v: usize, st: usize, lim: usize| {
@@ -606,9 +653,11 @@ impl Level {
         // Rigid couplings are NOT coarsened (DESIGN §16: MG pass-through) — the
         // fine-level smoother handles the stiff local constraint, the coarse
         // grids reduce only the smooth global error.
-        Self::new_aniso(
+        let mut coarse = Self::new_aniso(
             nx, ny, nz, hv, self.e0, self.nu, eps, ke64, &fixed, springs, Vec::new(), c, ti,
-        )
+        );
+        coarse.layer_weight = self.layer_weight;
+        coarse
     }
 
     /// Cut the active cells into z-slabs balanced by active-cell count (cuts
@@ -1785,7 +1834,7 @@ pub struct MgSolver {
 
 /// Stiffness floor (relative to solid) applied to non-void cells INSIDE the
 /// preconditioner hierarchy only. Exactness lives in `eps_exact`.
-const PC_EPS_FLOOR: f32 = 0.20;
+const PC_EPS_FLOOR: f32 = 1e-4;
 
 /// Stream the live residual trace every Nth MGCG iteration (see `progress`).
 /// 4 is dense enough for a smooth preview curve yet keeps the cross-thread
@@ -2230,5 +2279,35 @@ mod cycle_tests {
         assert_eq!(coarse.coarse_iters, coarse.max_iters);
         assert_eq!(coarse.capped, 0);
         assert!(solver.take_cycle_profile().is_none());
+    }
+
+    #[test]
+    fn slender_soft_part_on_a_small_clamp_converges() {
+        // A light layout: 1 : 1400 between design and kept material, screwed on at two holes that no
+        // coarse grid has a node in, and a part that ends between coarse nodes. The coarse levels
+        // used to lose the holes and to hold the free faces; the residual then grew above 1.
+        let (nx, ny, nz) = (72usize, 56usize, 8usize);
+        let cell = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
+        let node = |x: usize, y: usize, z: usize| (z * (ny + 1) + y) * (nx + 1) + x;
+        let ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1);
+        let (mut eps, mut fixed) = (vec![0f32; nx * ny * nz], vec![false; ndof]);
+        for z in 0..7 {
+            for y in 0..51 {
+                for x in 0..65 {
+                    let kept = x < 3 && (y < 5 || y > 45) || x > 60 && (40..46).contains(&y);
+                    eps[cell(x, y, z)] = if kept { 1.0 } else { 7e-4 };
+                }
+            }
+        }
+        for (x, y) in [(1, 3), (1, 47)] {
+            for (dx, dy, z) in (0..2).flat_map(|a| (0..3).flat_map(move |b| (3..7).map(move |z| (a, b, z)))) {
+                fixed[3 * node(x + dx, y - dy, z)..][..3].fill(true);
+            }
+        }
+        let mut rhs = vec![0.0; ndof];
+        rhs[3 * node(63, 43, 3) + 1] = -100.0;
+        let level = Level::new(nx, ny, nz, 10.0, eps, 2400., 0.35, &fixed, vec![], vec![]);
+        let stats = MgSolver::new(level, 5).solve(&rhs, &mut vec![0.0; ndof], 1e-2, 60);
+        assert!(stats.converged, "{} iterations, residual {}", stats.iterations, stats.rel_residual);
     }
 }

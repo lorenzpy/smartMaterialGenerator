@@ -98,13 +98,13 @@ impl OptSink for Stderr {
         }
         let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
         eprintln!(
-            "[{:7.1}s] iter {:>3}/{} pass {}/{}  compliance {:.4}  mass {:.3}  change {:.4}  cg {}",
+            "[{:7.1}s] iter {:>3}/{} pass {}/{}  compliance {:.4}  mass {:.3}  change {:.4}  cg {} res {}",
             self.t0.elapsed().as_secs_f64(),
             v["iteration"], v["maxIter"], v["pass"], v["passes"],
             v["compliance"].as_f64().unwrap_or(f64::NAN),
             v["massFrac"].as_f64().unwrap_or(f64::NAN),
             v["meanChange"].as_f64().unwrap_or(f64::NAN),
-            v["innerIters"],
+            v["innerIters"], v["innerRes"],
         );
     }
 }
