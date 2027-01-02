@@ -886,3 +886,34 @@ fn a_loose_shred_does_not_end_the_check() {
     let i = B * H.powi(3) / 12.0;
     assert_close("with a shred, mean tip w", mean_disp(&s, 1)[2], tip_force(-10.0, L, i, B * H, kappa_rect()));
 }
+
+/// A flat column, clamped at one end and pressed at the other, 9.3 mm thick so that the cells at its surface are cut.
+/// Euler: F = π²·E·I / (4·l²).
+#[test]
+fn a_column_gives_way_at_eulers_load() {
+    let d = workdir("buckling");
+    let (l, b, h) = (160.0, 20.0, 9.3);
+    let (t, n) = beam_of(l, b, h);
+    write_model(&d, &t, &n);
+    let bcs = json!([
+        { "kind": "fixed", "select": { "faces": ["x0"] } },
+        { "kind": "force", "select": { "faces": ["x1"] }, "force": [-100, 0, 0] }
+    ]);
+    let s = run_check(&d, json!({ "bcs": bcs, "buckling": 1, "exactBoundary": true }), 2.0, 1.0);
+    let want = PI * PI * E * b * h.powi(3) / 12.0 / (4.0 * l * l) / 100.0;
+    // Cells with straight edges are too stiff in bending, here by about 3 %
+    assert_close("factor", s["buckling"]["factors"][0].as_f64().unwrap() / 1.03, want);
+    assert!((s["buckling"]["places"][0][0].as_f64().unwrap() - l).abs() < 1.0, "the free end moves most");
+    let data = std::fs::read(d.join("out/buckling_0.f32")).unwrap();
+    let values: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let points: Vec<&[f32]> = values.chunks_exact(9).collect();
+    let area = points.iter().map(|p| p[3] as f64).sum::<f64>();
+    assert_close("surface", area, 2.0 * (l * b + b * h + l * h));
+    // It bends over its thin side: near the clamp the broad faces hold the energy, the narrow ones hardly any
+    let mean = |on: &dyn Fn(&[f32]) -> bool| {
+        let found: Vec<f32> = points.iter().filter(|p| (20.0..40.0).contains(&p[0]) && on(p)).map(|p| p[8]).collect();
+        found.iter().sum::<f32>() / found.len() as f32
+    };
+    let (broad, narrow) = (mean(&|p| p[2] > 9.2), mean(&|p| p[1] > 19.9 && (p[2] - 4.65).abs() < 2.0));
+    assert!(broad > 10.0 * narrow, "{broad} {narrow}");
+}

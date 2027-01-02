@@ -730,6 +730,8 @@ pub struct Model {
     /// Reused solver hierarchy + warm start across solves (self-validating:
     /// falls back to a cold rebuild when grid/material/BCs/topology change).
     solver_cache: Option<SolverCache>,
+    /// See [`Model::buckling_samples`].
+    buckling_samples: Vec<f32>,
     /// Coarse-to-fine warm start: density per grid cell, consumed by the next optimize.
     warm_field: Option<Vec<f64>>,
     /// One-shot handoff from check() to the next plain solid solve. Invalidated
@@ -1255,6 +1257,7 @@ impl Model {
             surface_recovery: false,
             grid: None,
             solver_cache: None,
+            buckling_samples: Vec::new(),
             warm_field: None,
             checked_solid: None,
             solution: None,
@@ -2878,6 +2881,67 @@ impl Model {
             }
         }
         Ok(out)
+    }
+
+    /// Linear buckling of the last plain solve: the `count` smallest factors on the loads. Keeps what the surface says
+    /// about it, see [`Self::buckling_samples`].
+    pub fn buckling(&mut self, count: usize) -> Result<String, JsValue> {
+        use filasim_core::{attach, buckling};
+        let missing = || err("buckling needs a plain solve() of the current part");
+        if self.solution.is_none() || self.solution_eps.is_some() {
+            return Err(missing());
+        }
+        let (grid, _) = self.grid.as_ref().ok_or_else(missing)?;
+        let cache = self.solver_cache.as_mut().ok_or_else(missing)?;
+        let (e0, nu) = (self.settings.e0, self.settings.nu);
+        let u = cache.last_u.clone();
+        let found = buckling::analyze(&mut cache.solver, grid, &u, self.cut_geometry.as_ref(), e0, nu, count)
+            .map_err(err)?;
+        let energy = {
+            let mut force = vec![0.0; u.len()];
+            cache.solver.apply_k(&u, &mut force);
+            filasim_core::par::dot64(&u, &force).max(f64::MIN_POSITIVE)
+        };
+        let loaded: Vec<f64> = u.iter().map(|u| u / energy.sqrt()).collect();
+        let mut fields = vec![&loaded];
+        fields.extend(found.shapes.iter().map(|s| &s.u));
+        let all: Vec<u32> = (0..self.mesh.tris.len() as u32).collect();
+        // One point per cell at the surface: sums of area, area times place, area times normal and area times energy
+        let mut cells = std::collections::BTreeMap::<usize, Vec<f64>>::new();
+        // The lattice of the samples is a tenth of the given size
+        attach::surface_samples(&self.mesh, &all, 5.0 * grid.h, |t, p, area| {
+            let normal = attach::unit_normal(&self.mesh.tris[t as usize]);
+            let Some(corners) = attach::corner_shares(grid, p, normal) else { return };
+            // The first corner of a cell is its lowest node, which has the place of the cell
+            let n = corners[0].0 as usize;
+            let (x, rest) = (n % (grid.nx + 1), n / (grid.nx + 1));
+            let cell = (rest / (grid.ny + 1) * grid.ny + rest % (grid.ny + 1)) * grid.nx + x;
+            let sum = cells.entry(cell).or_insert_with(|| vec![0.0; 7 + fields.len()]);
+            sum[3] += area;
+            (0..3).for_each(|d| sum[d] += area * p[d]);
+            (0..3).for_each(|d| sum[4 + d] += area * normal[d]);
+            let energy = fields.iter().map(|u| buckling::energy_density(grid, u, cell, p, e0, nu));
+            sum[7..].iter_mut().zip(energy).for_each(|(s, e)| *s += area * e);
+        });
+        let mean = |s: &Vec<f64>| -> Vec<f32> {
+            (0..s.len()).map(|i| if i == 3 { s[3] } else { s[i] / s[3] } as f32).collect()
+        };
+        self.buckling_samples = cells.values().flat_map(mean).collect();
+        Ok(serde_json::json!({
+            "factors": found.shapes.iter().map(|s| s.factor).collect::<Vec<_>>(),
+            // Where the part moves most in each shape
+            "places": found.shapes.iter().map(|s| buckling::widest(grid, &s.u)).collect::<Vec<_>>(),
+            "converged": found.converged,
+            "rounds": found.rounds,
+        })
+        .to_string())
+    }
+
+    /// One point per cell at the surface from the last [`Self::buckling`]: place, area in mm² that the point stands for, mean
+    /// outward normal and the elastic energy per volume there (1/mm³, the whole part stores 1/2), first of the part under its loads and then
+    /// of every shape.
+    pub fn buckling_samples(&self) -> Vec<f32> {
+        self.buckling_samples.clone()
     }
 
     /// Snapshot the CURRENT live solution under `id` so the Results view can

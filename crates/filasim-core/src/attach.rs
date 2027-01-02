@@ -615,7 +615,7 @@ const SAMPLE_PITCH: f64 = 0.1;
 const SAMPLE_MAX: usize = 2000;
 
 /// Points on a sub-cell lattice over the selected triangles: `f(tri_index, point, area)`.
-fn surface_samples<F: FnMut(u32, [f64; 3], f64)>(mesh: &TriMesh, sel: &[u32], h: f64, mut f: F) {
+pub fn surface_samples<F: FnMut(u32, [f64; 3], f64)>(mesh: &TriMesh, sel: &[u32], h: f64, mut f: F) {
     for &ti in sel {
         let t = &mesh.tris[ti as usize];
         let mut a = [t[0] as f64, t[1] as f64, t[2] as f64];

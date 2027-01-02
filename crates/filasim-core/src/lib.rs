@@ -12,6 +12,7 @@
 
 pub mod attach;
 pub mod bins;
+pub mod buckling;
 pub mod buildsim;
 pub mod bvh;
 pub mod cancel;

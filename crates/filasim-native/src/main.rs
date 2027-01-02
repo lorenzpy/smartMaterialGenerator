@@ -46,6 +46,10 @@
 //!   sideways. Check mode only; `pressing` in the result is the share of it that carries.
 //! - `"surface": true` — check mode writes `surface.bin` (positions, 9 f32 per triangle) and per case
 //!   `surface_<number>.bin` (displacement x, y, z in mm and safety factor, 4 f32 per corner; NaN = not judged).
+//! - `"buckling": n` — check mode adds `buckling` to every case: the `n` smallest factors on its loads at which the part
+//!   gives way sideways (linear, elastic), with the place that moves most. `buckling_<number>.f32` says where material
+//!   helps: a point per cell at the surface, each with place, area in mm², mean outward normal and elastic energy per
+//!   volume (the whole part stores 1/2), first of the part under its loads and then of every shape; 8 + `factors` f32.
 //! - `"cellForces": true` — check mode writes `cells.u32` (number of every filled cell) and per case
 //!   `cell_forces_<number>.f32` (force x, y, z at its eight corners, 24 f32 per filled cell); `cellForces` in the result
 //!   holds the grid. Summed along the corners both sides of a plane share they give the section force there.
@@ -586,6 +590,12 @@ fn check_run(model: &mut Model, model_path: &Path, job: &Value, cases: &[Case], 
         results.push(check_case(model, c, out_dir));
         if surface {
             write_floats(&out_dir.join(format!("surface_{i}.bin")), &ok(model.surface_result(), "surface"));
+        }
+        if let Some(count) = job["buckling"].as_u64().filter(|n| *n > 0) {
+            let found: Value =
+                serde_json::from_str(&ok(model.buckling(count as usize), "buckling")).unwrap_or(Value::Null);
+            results[i]["buckling"] = found;
+            write_floats(&out_dir.join(format!("buckling_{i}.f32")), &model.buckling_samples());
         }
         if job["cellForces"] == true {
             // Number of each filled cell, then the forces at its eight corners per case: what section forces follow from

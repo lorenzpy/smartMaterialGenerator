@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Stefan Hermann (CNC Kitchen) <stefan@cnckitchen.com>
+// Modified since 2027-01-02 for smartMaterialGenerator, see NOTICE.md
 
 //! Constrained undamped modal analysis (natural frequencies + mode shapes).
 //!
@@ -176,7 +177,7 @@ const RR_CHUNK: usize = 2048;
 /// scalar loops it replaces). ONE blocked pass over the data instead of q²/2
 /// full-length passes: the former per-pair dot loops were the modal
 /// bottleneck (sequential + one cache line per column per element).
-fn gram_sym(cols: &[Vec<f64>], kcols: &[Vec<f64>]) -> Vec<f64> {
+pub(crate) fn gram_sym(cols: &[Vec<f64>], kcols: &[Vec<f64>]) -> Vec<f64> {
     let q = cols.len();
     let n = cols[0].len();
     let mut g = crate::par::map_reduce_ranges(
@@ -217,7 +218,7 @@ fn gram_sym(cols: &[Vec<f64>], kcols: &[Vec<f64>]) -> Vec<f64> {
 /// (outs fully overwritten). One parallel pass over the data; per chunk, every
 /// source column is streamed once and the p accumulators stay in cache —
 /// replaces the per-element j-loop that touched q cache lines per entry.
-fn combine(cols: &[Vec<f64>], coeff: &[f64], stride: usize, j0: usize, k0: usize, outs: &mut [Vec<f64>]) {
+pub(crate) fn combine(cols: &[Vec<f64>], coeff: &[f64], stride: usize, j0: usize, k0: usize, outs: &mut [Vec<f64>]) {
     let n = cols[0].len();
     let slices: Vec<crate::par::UnsafeSlice<f64>> =
         outs.iter_mut().map(|o| crate::par::UnsafeSlice::new(o)).collect();
@@ -268,7 +269,7 @@ fn m_orthonormalize(cols: &mut [Vec<f64>], m: &[f64]) {
 /// Returns eigenvalues ASCENDING and eigenvectors as a row-major `n×n` matrix
 /// whose column `k` is the eigenvector of eigenvalue `k`. `n` is tiny here
 /// (mode count + guard ≤ ~28), so this is cheap and robust.
-fn jacobi_eig(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn jacobi_eig(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut a = a_in.to_vec();
     let mut v = vec![0f64; n * n];
     for i in 0..n {
@@ -336,7 +337,7 @@ fn jacobi_eig(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// Deterministic pseudo-random start vector (reproducible solves), zeroed at
 /// constrained DOFs. `seed` decorrelates columns of the starting block.
-fn random_vec(n: usize, constrained: &[bool], seed: u32) -> Vec<f64> {
+pub(crate) fn random_vec(n: usize, constrained: &[bool], seed: u32) -> Vec<f64> {
     let mut v = vec![0f64; n];
     for (i, vi) in v.iter_mut().enumerate() {
         let mut x = (i as u32)
@@ -413,7 +414,7 @@ pub fn rigid_body_anchor_springs(
 /// (constrained entries of `full` must already be zero and stay zero).
 /// Parallel: free_idx entries are distinct, so writes never collide.
 #[inline]
-fn scatter(free_idx: &[usize], c: &[f64], full: &mut [f64]) {
+pub(crate) fn scatter(free_idx: &[usize], c: &[f64], full: &mut [f64]) {
     let fs = crate::par::UnsafeSlice::new(full);
     crate::par::for_each_range(c.len(), crate::par::CHUNK64, |s, e| {
         for j in s..e {
@@ -425,7 +426,7 @@ fn scatter(free_idx: &[usize], c: &[f64], full: &mut [f64]) {
 
 /// Gather the free DOFs of a full vector into a compact vector.
 #[inline]
-fn gather(free_idx: &[usize], full: &[f64], c: &mut [f64]) {
+pub(crate) fn gather(free_idx: &[usize], full: &[f64], c: &mut [f64]) {
     crate::par::chunks_mut_indexed64(c, crate::par::CHUNK64, |off, cc| {
         for (jj, v) in cc.iter_mut().enumerate() {
             *v = full[free_idx[off + jj]];
